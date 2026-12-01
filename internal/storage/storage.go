@@ -11,9 +11,6 @@ var (
 
 	// ErrIndexGap indicates an entry cannot be appended because of a non-contiguous index gap.
 	ErrIndexGap = errors.New("cannot append log entry with index gap")
-
-	// ErrCorruptedRecord indicates a log record on disk failed checksum or length validation.
-	ErrCorruptedRecord = errors.New("corrupted log record detected")
 )
 
 // Storage defines the interface for persisting and reading the Raft log and hard state.

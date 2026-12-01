@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httputil"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -92,17 +90,9 @@ func (rt *Router) routeWatch(w http.ResponseWriter, r *http.Request) {
 	rt.proxyToNode(w, r, node)
 }
 
-// routeGet routes GET operations: stale reads go to followers, linearizable reads are spread across followers/leader.
+// routeGet routes GET operations across healthy followers/learners (falling back to leader).
 func (rt *Router) routeGet(w http.ResponseWriter, r *http.Request) {
-	stale := r.URL.Query().Get("stale") == "true" || r.URL.Query().Get("consistent") == "false"
-
-	var node *Node
-	if stale {
-		node = rt.tracker.PickForStaleRead()
-	} else {
-		node = rt.tracker.PickForLinearRead()
-	}
-
+	node := rt.tracker.PickForLinearRead()
 	if node == nil {
 		http.Error(w, `{"error":"no healthy nodes available for read"}`, http.StatusServiceUnavailable)
 		return
@@ -151,11 +141,11 @@ func (rt *Router) executeWithLeaderFailover(w http.ResponseWriter, r *http.Reque
 	rec := newResponseRecorder()
 	r.Body = io.NopCloser(bytes.NewReader(body))
 
-	proxy := rt.createProxyForNode(leader, func(rw http.ResponseWriter, req *http.Request, err error) {
+	rp := newReverseProxy(leader.URL, rt.tracker.IngestMetadata, func(_ http.ResponseWriter, _ *http.Request, err error) {
 		rec.headerErr = err
 	})
 
-	proxy.ServeHTTP(rec, r)
+	rp.ServeHTTP(rec, r)
 
 	// If leader succeeded (not 503 Service Unavailable and no connection error)
 	if rec.headerErr == nil && rec.statusCode != http.StatusServiceUnavailable {
@@ -197,33 +187,6 @@ func (rt *Router) proxyToNode(w http.ResponseWriter, r *http.Request, node *Node
 	w.Header().Set("X-Kairo-Target-Role", node.GetRole())
 
 	node.ReverseProxy.ServeHTTP(w, r)
-}
-
-func (rt *Router) createProxyForNode(node *Node, errorHandler func(http.ResponseWriter, *http.Request, error)) *httputil.ReverseProxy {
-	proxy := httputil.NewSingleHostReverseProxy(node.URL)
-	proxy.Transport = upstreamTransport
-	proxy.FlushInterval = -1
-	proxy.ErrorHandler = errorHandler
-	origDirector := proxy.Director
-	proxy.Director = func(req *http.Request) {
-		origDirector(req)
-		req.Header.Set("X-Forwarded-Host", req.Host)
-		req.Header.Set("X-Kairo-Proxied-By", "kairo-proxy")
-	}
-	proxy.ModifyResponse = func(resp *http.Response) error {
-		leaderIDStr := resp.Header.Get("X-Kairo-Leader-Id")
-		termStr := resp.Header.Get("X-Kairo-Term")
-		confRevStr := resp.Header.Get("X-Kairo-Conf-Rev")
-		activePeers := resp.Header.Get("X-Kairo-Active-Peers")
-		if leaderIDStr != "" || activePeers != "" {
-			leaderID, _ := strconv.Atoi(leaderIDStr)
-			term, _ := strconv.ParseUint(termStr, 10, 64)
-			confRev, _ := strconv.ParseUint(confRevStr, 10, 64)
-			rt.tracker.IngestMetadata(leaderID, term, confRev, activePeers)
-		}
-		return nil
-	}
-	return proxy
 }
 
 func (rt *Router) handleProxyStatus(w http.ResponseWriter, _ *http.Request) {

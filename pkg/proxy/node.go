@@ -51,6 +51,47 @@ type Node struct {
 	ReverseProxy *httputil.ReverseProxy
 }
 
+func parseMetadataHeaders(h http.Header) (leaderID int, term, confRev uint64, activePeers string, ok bool) {
+	leaderIDStr := h.Get("X-Kairo-Leader-Id")
+	activePeers = h.Get("X-Kairo-Active-Peers")
+	if leaderIDStr == "" && activePeers == "" {
+		return 0, 0, 0, "", false
+	}
+	leaderID, _ = strconv.Atoi(leaderIDStr)
+	term, _ = strconv.ParseUint(h.Get("X-Kairo-Term"), 10, 64)
+	confRev, _ = strconv.ParseUint(h.Get("X-Kairo-Conf-Rev"), 10, 64)
+	return leaderID, term, confRev, activePeers, true
+}
+
+func newReverseProxy(
+	target *url.URL,
+	onMeta func(leaderID int, term, confRev uint64, activePeers string),
+	errHandler func(http.ResponseWriter, *http.Request, error),
+) *httputil.ReverseProxy {
+	rp := httputil.NewSingleHostReverseProxy(target)
+	rp.Transport = upstreamTransport
+	// FlushInterval = -1 ensures that SSE /watch events are immediately flushed to the client without buffering.
+	rp.FlushInterval = -1
+	if errHandler != nil {
+		rp.ErrorHandler = errHandler
+	}
+
+	origDirector := rp.Director
+	rp.Director = func(req *http.Request) {
+		origDirector(req)
+		req.Header.Set("X-Forwarded-Host", req.Host)
+		req.Header.Set("X-Kairo-Proxied-By", "kairo-proxy")
+	}
+
+	rp.ModifyResponse = func(resp *http.Response) error {
+		if leaderID, term, confRev, activePeers, ok := parseMetadataHeaders(resp.Header); ok && onMeta != nil {
+			onMeta(leaderID, term, confRev, activePeers)
+		}
+		return nil
+	}
+	return rp
+}
+
 // NewNode initializes a Node representation for a given backend URL.
 func NewNode(rawURL string) (*Node, error) {
 	parsed, err := url.Parse(rawURL)
@@ -62,47 +103,20 @@ func NewNode(rawURL string) (*Node, error) {
 	}
 
 	n := &Node{
-		URL:      parsed,
-		RawAddr:  parsed.String(),
-		Role:     "Unknown",
-		LastSeen: time.Time{},
+		URL:     parsed,
+		RawAddr: parsed.String(),
+		Role:    "Unknown",
 	}
 
-	proxy := httputil.NewSingleHostReverseProxy(parsed)
-	proxy.Transport = upstreamTransport
-	// FlushInterval = -1 ensures that SSE /watch events are immediately flushed to the client without buffering.
-	proxy.FlushInterval = -1
-
-	origDirector := proxy.Director
-	proxy.Director = func(req *http.Request) {
-		origDirector(req)
-		req.Header.Set("X-Forwarded-Host", req.Host)
-		req.Header.Set("X-Kairo-Proxied-By", "kairo-proxy")
-	}
-
-	proxy.ModifyResponse = func(resp *http.Response) error {
-		leaderIDStr := resp.Header.Get("X-Kairo-Leader-Id")
-		termStr := resp.Header.Get("X-Kairo-Term")
-		confRevStr := resp.Header.Get("X-Kairo-Conf-Rev")
-		activePeers := resp.Header.Get("X-Kairo-Active-Peers")
-
-		if leaderIDStr != "" || activePeers != "" {
-			leaderID, _ := strconv.Atoi(leaderIDStr)
-			term, _ := strconv.ParseUint(termStr, 10, 64)
-			confRev, _ := strconv.ParseUint(confRevStr, 10, 64)
-
-			n.mu.RLock()
-			cb := n.onMetadata
-			n.mu.RUnlock()
-
-			if cb != nil {
-				cb(leaderID, term, confRev, activePeers)
-			}
+	n.ReverseProxy = newReverseProxy(parsed, func(leaderID int, term, confRev uint64, activePeers string) {
+		n.mu.RLock()
+		cb := n.onMetadata
+		n.mu.RUnlock()
+		if cb != nil {
+			cb(leaderID, term, confRev, activePeers)
 		}
-		return nil
-	}
+	}, nil)
 
-	n.ReverseProxy = proxy
 	return n, nil
 }
 

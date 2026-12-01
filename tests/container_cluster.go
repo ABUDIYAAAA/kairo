@@ -398,13 +398,6 @@ func (cc *ContainerCluster) TriggerSnapshot(ctx context.Context, nodeID int) err
 	return nil
 }
 
-// Size returns the configured cluster size.
-func (cc *ContainerCluster) Size() int {
-	cc.mu.RLock()
-	defer cc.mu.RUnlock()
-	return cc.size
-}
-
 // NewClient returns a Kairo Go Client SDK connected to all cluster nodes or the proxy.
 func (cc *ContainerCluster) NewClient(useProxy bool) (*client.Client, error) {
 	var eps []string
@@ -429,7 +422,7 @@ func (cc *ContainerCluster) Close(ctx context.Context) error {
 
 	var firstErr error
 	if cc.proxyContainer != nil {
-		if err := cc.proxyContainer.Terminate(ctx); err != nil && firstErr == nil {
+		if err := cc.proxyContainer.Terminate(ctx); err != nil {
 			firstErr = err
 		}
 	}

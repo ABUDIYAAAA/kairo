@@ -1,7 +1,6 @@
 package client
 
 import (
-	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -9,7 +8,7 @@ import (
 const endpointCooldownDuration = 500 * time.Millisecond
 
 type endpointStatus struct {
-	addr                 string
+	addr                   string
 	unhealthyUntilUnixNano atomic.Int64
 }
 
@@ -20,21 +19,10 @@ type endpointPool struct {
 	rrIndex   uint64
 }
 
-func normalizeEndpoint(addr string) string {
-	addr = strings.TrimSpace(addr)
-	if strings.HasPrefix(addr, "kairo://") {
-		return "http://" + strings.TrimPrefix(addr, "kairo://")
-	}
-	if strings.HasPrefix(addr, "kairos://") {
-		return "https://" + strings.TrimPrefix(addr, "kairos://")
-	}
-	return addr
-}
-
 func newEndpointPool(addrs []string) *endpointPool {
 	eps := make([]*endpointStatus, len(addrs))
 	for i, a := range addrs {
-		eps[i] = &endpointStatus{addr: normalizeEndpoint(a)}
+		eps[i] = &endpointStatus{addr: a}
 	}
 	return &endpointPool{
 		endpoints: eps,

@@ -118,7 +118,6 @@ type RaftServer struct {
 
 	// Leader heartbeat tracking & topology events
 	peerHealth       map[int]bool
-	peerLastSeen     map[int]time.Time
 	eventSubscribers map[chan ClusterEvent]struct{}
 
 	// Throttle logging for periodic heartbeats
@@ -246,7 +245,6 @@ func NewRaftServer(cfg ServerConfig) (*RaftServer, error) {
 		pendingReads:      make(map[string]chan readIndexResponse),
 		peerChans:         make(map[int]chan Message),
 		peerHealth:        make(map[int]bool),
-		peerLastSeen:      make(map[int]time.Time),
 		eventSubscribers:  make(map[chan ClusterEvent]struct{}),
 		stopCh:            make(chan struct{}),
 	}
@@ -961,9 +959,6 @@ func (s *RaftServer) Get(key string) (state.Item, error) {
 
 // ScanPrefix reads all items whose keys start with prefix directly from local state machine.
 func (s *RaftServer) ScanPrefix(prefix string) map[string]state.Item {
-	if s.kv == nil {
-		return nil
-	}
 	return s.kv.ScanPrefix(prefix)
 }
 
@@ -1068,9 +1063,6 @@ func (s *RaftServer) KV() *state.KVStore {
 
 // MemoryStats returns the tracked memory footprint, max capacity, and eviction policy of the KV store.
 func (s *RaftServer) MemoryStats() (int64, int64, state.EvictionPolicy) {
-	if s.kv == nil {
-		return 0, 0, state.EvictionPolicyReject
-	}
 	return s.kv.MemoryStats()
 }
 
@@ -1139,16 +1131,6 @@ func (s *RaftServer) ClientForward(args *transport.ClientForwardArgs, reply *tra
 		reply.Status = "deleted"
 		return nil
 
-	case "GET":
-		item, err := s.LinearizableGet(args.Key)
-		if err != nil {
-			reply.Error = err.Error()
-			return err
-		}
-		reply.Item = item
-		reply.Status = "ok"
-		return nil
-
 	case "READ_INDEX":
 		readIndex, err := s.LinearizableReadIndex(s.proposeTimeout)
 		if err != nil {
@@ -1178,6 +1160,26 @@ func (s *RaftServer) ClientForward(args *transport.ClientForwardArgs, reply *tra
 	}
 }
 
+func (s *RaftServer) forwardToLeader(args transport.ClientForwardArgs) (transport.ClientForwardReply, error) {
+	leaderID := s.Leader()
+	if leaderID == storage.NoVote {
+		return transport.ClientForwardReply{}, ErrNotLeader
+	}
+
+	s.mu.Lock()
+	leaderAddr, ok := s.peers[leaderID]
+	s.mu.Unlock()
+	if !ok || leaderAddr == "" {
+		return transport.ClientForwardReply{}, fmt.Errorf("leader address for node %d unknown", leaderID)
+	}
+
+	var reply transport.ClientForwardReply
+	if err := s.transport.ClientForward(leaderAddr, &args, &reply); err != nil {
+		return transport.ClientForwardReply{}, fmt.Errorf("failed to forward %s to leader %d: %w", args.Op, leaderID, err)
+	}
+	return reply, nil
+}
+
 // ExecuteOrForwardPut executes a PUT if leader, or transparently forwards to the cluster leader if follower.
 // It supports optional atomic CAS via expectedVersion.
 func (s *RaftServer) ExecuteOrForwardPut(key, value string, expectedVersion *uint64) (state.Item, error) {
@@ -1185,36 +1187,24 @@ func (s *RaftServer) ExecuteOrForwardPut(key, value string, expectedVersion *uin
 		return s.PutWithVersion(key, value, expectedVersion)
 	}
 
-	leaderID := s.Leader()
-	if leaderID == storage.NoVote {
-		return state.Item{}, ErrNotLeader
-	}
-
-	s.mu.Lock()
-	leaderAddr, ok := s.peers[leaderID]
-	s.mu.Unlock()
-	if !ok || leaderAddr == "" {
-		return state.Item{}, fmt.Errorf("leader address for node %d unknown", leaderID)
-	}
-
-	args := transport.ClientForwardArgs{
+	reply, err := s.forwardToLeader(transport.ClientForwardArgs{
 		Op:              "PUT",
 		Key:             key,
 		Value:           value,
 		ExpectedVersion: expectedVersion,
-	}
-	var reply transport.ClientForwardReply
-	if err := s.transport.ClientForward(leaderAddr, &args, &reply); err != nil {
-		return state.Item{}, fmt.Errorf("failed to forward write to leader %d: %w", leaderID, err)
+	})
+	if err != nil {
+		return state.Item{}, err
 	}
 	if reply.Error != "" {
-		if reply.Error == state.ErrVersionMismatch.Error() {
+		switch reply.Error {
+		case state.ErrVersionMismatch.Error():
 			return state.Item{}, state.ErrVersionMismatch
-		}
-		if reply.Error == state.ErrMemoryLimitExceeded.Error() {
+		case state.ErrMemoryLimitExceeded.Error():
 			return state.Item{}, state.ErrMemoryLimitExceeded
+		default:
+			return state.Item{}, errors.New(reply.Error)
 		}
-		return state.Item{}, errors.New(reply.Error)
 	}
 	return reply.Item, nil
 }
@@ -1225,25 +1215,12 @@ func (s *RaftServer) ExecuteOrForwardDelete(key string) (state.Item, error) {
 		return s.Delete(key)
 	}
 
-	leaderID := s.Leader()
-	if leaderID == storage.NoVote {
-		return state.Item{}, ErrNotLeader
-	}
-
-	s.mu.Lock()
-	leaderAddr, ok := s.peers[leaderID]
-	s.mu.Unlock()
-	if !ok || leaderAddr == "" {
-		return state.Item{}, fmt.Errorf("leader address for node %d unknown", leaderID)
-	}
-
-	args := transport.ClientForwardArgs{
+	reply, err := s.forwardToLeader(transport.ClientForwardArgs{
 		Op:  "DELETE",
 		Key: key,
-	}
-	var reply transport.ClientForwardReply
-	if err := s.transport.ClientForward(leaderAddr, &args, &reply); err != nil {
-		return state.Item{}, fmt.Errorf("failed to forward delete to leader %d: %w", leaderID, err)
+	})
+	if err != nil {
+		return state.Item{}, err
 	}
 	if reply.Error != "" {
 		if reply.Error == state.ErrKeyNotFound.Error() {
@@ -1265,25 +1242,9 @@ func (s *RaftServer) ExecuteOrForwardLinearizableGet(key string) (state.Item, er
 		return s.LinearizableGet(key)
 	}
 
-	leaderID := s.Leader()
-	if leaderID == storage.NoVote {
-		return state.Item{}, ErrNotLeader
-	}
-
-	s.mu.Lock()
-	leaderAddr, ok := s.peers[leaderID]
-	s.mu.Unlock()
-	if !ok || leaderAddr == "" {
-		return state.Item{}, fmt.Errorf("leader address for node %d unknown", leaderID)
-	}
-
-	// 1. Ask leader for committed ReadIndex
-	args := transport.ClientForwardArgs{
-		Op: "READ_INDEX",
-	}
-	var reply transport.ClientForwardReply
-	if err := s.transport.ClientForward(leaderAddr, &args, &reply); err != nil {
-		return state.Item{}, fmt.Errorf("failed to get read index from leader %d: %w", leaderID, err)
+	reply, err := s.forwardToLeader(transport.ClientForwardArgs{Op: "READ_INDEX"})
+	if err != nil {
+		return state.Item{}, err
 	}
 	if reply.Error != "" {
 		if reply.Error == ErrNotLeader.Error() {
@@ -1292,7 +1253,6 @@ func (s *RaftServer) ExecuteOrForwardLinearizableGet(key string) (state.Item, er
 		return state.Item{}, errors.New(reply.Error)
 	}
 
-	// 2 & 3. Follower waits for local catch-up up to ReadIndex and reads from its own state machine!
 	return s.waitAppliedAndGet(key, reply.ReadIndex, s.proposeTimeout)
 }
 
@@ -1322,7 +1282,6 @@ func (s *RaftServer) applyConfChangeToServer(cc storage.ConfChange, _ storage.Co
 		}
 		delete(s.peers, cc.NodeID)
 		delete(s.peerHealth, cc.NodeID)
-		delete(s.peerLastSeen, cc.NodeID)
 
 		if cc.NodeID == s.id {
 			slog.Info("node removed from cluster", slog.Int("node_id", s.id))
@@ -1334,18 +1293,15 @@ func (s *RaftServer) applyConfChangeToServer(cc storage.ConfChange, _ storage.Co
 		peersCopy[fmt.Sprintf("%d", id)] = addr
 	}
 	peersCopy[fmt.Sprintf("%d", s.id)] = s.addr
-	leaderID := s.node.raft.lead
-	term := s.node.raft.currentTerm
-	confRev := s.node.raft.confRev
 	s.mu.Unlock()
 
 	s.broadcastClusterEvent(ClusterEvent{
 		Type:     "conf_change",
 		NodeID:   cc.NodeID,
 		Addr:     cc.Addr,
-		LeaderID: leaderID,
-		Term:     term,
-		ConfRev:  confRev,
+		LeaderID: s.Leader(),
+		Term:     s.Term(),
+		ConfRev:  s.ConfRev(),
 		Peers:    peersCopy,
 	})
 }
@@ -1354,11 +1310,7 @@ func (s *RaftServer) updatePeerLiveness(peerID int, healthy bool) {
 	s.mu.Lock()
 	old, exists := s.peerHealth[peerID]
 	s.peerHealth[peerID] = healthy
-	s.peerLastSeen[peerID] = time.Now()
 	addr := s.peers[peerID]
-	leaderID := s.node.raft.lead
-	term := s.node.raft.currentTerm
-	confRev := s.node.raft.confRev
 	s.mu.Unlock()
 
 	if !exists || old != healthy {
@@ -1367,9 +1319,9 @@ func (s *RaftServer) updatePeerLiveness(peerID int, healthy bool) {
 			NodeID:   peerID,
 			Addr:     addr,
 			Healthy:  healthy,
-			LeaderID: leaderID,
-			Term:     term,
-			ConfRev:  confRev,
+			LeaderID: s.Leader(),
+			Term:     s.Term(),
+			ConfRev:  s.ConfRev(),
 		})
 	}
 }
@@ -1391,9 +1343,6 @@ func (s *RaftServer) SubscribeClusterEvents() (<-chan ClusterEvent, func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ch := make(chan ClusterEvent, 128)
-	if s.eventSubscribers == nil {
-		s.eventSubscribers = make(map[chan ClusterEvent]struct{})
-	}
 	s.eventSubscribers[ch] = struct{}{}
 	unsub := func() {
 		s.mu.Lock()
@@ -1484,25 +1433,12 @@ func (s *RaftServer) ExecuteOrForwardConfChange(ctx context.Context, cc storage.
 		return s.node.ConfState(), nil
 	}
 
-	leaderID := s.Leader()
-	if leaderID == storage.NoVote {
-		return storage.ConfState{}, ErrNotLeader
-	}
-
-	s.mu.Lock()
-	leaderAddr, ok := s.peers[leaderID]
-	s.mu.Unlock()
-	if !ok || leaderAddr == "" {
-		return storage.ConfState{}, fmt.Errorf("leader address for node %d unknown", leaderID)
-	}
-
-	args := transport.ClientForwardArgs{
+	reply, err := s.forwardToLeader(transport.ClientForwardArgs{
 		Op:         "CONF_CHANGE",
 		ConfChange: &cc,
-	}
-	var reply transport.ClientForwardReply
-	if err := s.transport.ClientForward(leaderAddr, &args, &reply); err != nil {
-		return storage.ConfState{}, fmt.Errorf("failed to forward conf change to leader %d: %w", leaderID, err)
+	})
+	if err != nil {
+		return storage.ConfState{}, err
 	}
 	if reply.Error != "" {
 		return storage.ConfState{}, errors.New(reply.Error)
@@ -1559,9 +1495,6 @@ func (s *RaftServer) Watch(ctx context.Context, key string, prefix bool, sinceRe
 
 // Revision returns the current applied state machine revision.
 func (s *RaftServer) Revision() uint64 {
-	if s.kv == nil {
-		return 0
-	}
 	return s.kv.Revision()
 }
 

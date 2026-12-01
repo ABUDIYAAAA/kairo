@@ -365,25 +365,7 @@ func (fs *FileStorage) persistState(currentTerm uint64, votedFor int) error {
 
 	tmpPath := filepath.Join(fs.dir, stateFileName+".tmp")
 	statePath := filepath.Join(fs.dir, stateFileName)
-
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	if err != nil {
-		return err
-	}
-
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-
-	if err := os.Rename(tmpPath, statePath); err != nil {
+	if err := writeAndSync(tmpPath, statePath, data); err != nil {
 		return err
 	}
 

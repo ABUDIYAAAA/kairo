@@ -58,12 +58,8 @@ func (c *Client) runWatchStream(
 	lastSeenRev := opts.SinceRevision
 
 	for {
-		select {
-		case <-streamCtx.Done():
+		if streamCtx.Err() != nil {
 			return
-		case <-c.closeCh:
-			return
-		default:
 		}
 
 		ep, idx := c.pool.Pick()
@@ -72,17 +68,8 @@ func (c *Client) runWatchStream(
 			case ch <- WatchResponse{Err: ErrNoHealthyEndpoints}:
 			case <-streamCtx.Done():
 				return
-			case <-c.closeCh:
-				return
 			}
-			timer := time.NewTimer(500 * time.Millisecond)
-			select {
-			case <-timer.C:
-			case <-streamCtx.Done():
-				timer.Stop()
-				return
-			case <-c.closeCh:
-				timer.Stop()
+			if c.sleep(streamCtx, 500*time.Millisecond) != nil {
 				return
 			}
 			continue
@@ -106,14 +93,7 @@ func (c *Client) runWatchStream(
 		req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, reqURL, nil)
 		if err != nil {
 			c.pool.MarkFailed(idx)
-			timer := time.NewTimer(200 * time.Millisecond)
-			select {
-			case <-timer.C:
-			case <-streamCtx.Done():
-				timer.Stop()
-				return
-			case <-c.closeCh:
-				timer.Stop()
+			if c.sleep(streamCtx, 200*time.Millisecond) != nil {
 				return
 			}
 			continue
@@ -128,30 +108,20 @@ func (c *Client) runWatchStream(
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			// Network failure connecting to this node
 			c.pool.MarkFailed(idx)
-			timer := time.NewTimer(200 * time.Millisecond)
-			select {
-			case <-timer.C:
-			case <-streamCtx.Done():
-				timer.Stop()
-				return
-			case <-c.closeCh:
-				timer.Stop()
+			if c.sleep(streamCtx, 200*time.Millisecond) != nil {
 				return
 			}
 			continue
 		}
 
 		if resp.StatusCode == http.StatusGone {
-			// Revision was compacted away
 			_ = resp.Body.Close()
 			if opts.AutoResync {
 				if err := c.resyncWatch(streamCtx, key, opts, ch, &lastSeenRev); err != nil {
 					select {
 					case ch <- WatchResponse{Err: fmt.Errorf("kairo: auto-resync failed: %w", err)}:
 					case <-streamCtx.Done():
-					case <-c.closeCh:
 					}
 					return
 				}
@@ -160,38 +130,18 @@ func (c *Client) runWatchStream(
 			select {
 			case ch <- WatchResponse{Err: ErrCompacted}:
 			case <-streamCtx.Done():
-			case <-c.closeCh:
 			}
 			return
-		}
-
-		if resp.StatusCode == http.StatusTooManyRequests {
-			c.pool.MarkFailed(idx)
-			_ = resp.Body.Close()
-			timer := time.NewTimer(200 * time.Millisecond)
-			select {
-			case <-timer.C:
-			case <-streamCtx.Done():
-				timer.Stop()
-				return
-			case <-c.closeCh:
-				timer.Stop()
-				return
-			}
-			continue
 		}
 
 		if resp.StatusCode != http.StatusOK {
 			c.pool.MarkFailed(idx)
 			_ = resp.Body.Close()
-			timer := time.NewTimer(300 * time.Millisecond)
-			select {
-			case <-timer.C:
-			case <-streamCtx.Done():
-				timer.Stop()
-				return
-			case <-c.closeCh:
-				timer.Stop()
+			backoff := 300 * time.Millisecond
+			if resp.StatusCode == http.StatusTooManyRequests {
+				backoff = 200 * time.Millisecond
+			}
+			if c.sleep(streamCtx, backoff) != nil {
 				return
 			}
 			continue
@@ -214,7 +164,6 @@ func (c *Client) runWatchStream(
 					select {
 					case ch <- WatchResponse{Err: fmt.Errorf("kairo: auto-resync failed: %w", err)}:
 					case <-streamCtx.Done():
-					case <-c.closeCh:
 					}
 					return
 				}
@@ -224,14 +173,7 @@ func (c *Client) runWatchStream(
 		}
 
 		// Connection dropped: brief backoff before transparently reconnecting
-		timer := time.NewTimer(100 * time.Millisecond)
-		select {
-		case <-timer.C:
-		case <-streamCtx.Done():
-			timer.Stop()
-			return
-		case <-c.closeCh:
-			timer.Stop()
+		if c.sleep(streamCtx, 100*time.Millisecond) != nil {
 			return
 		}
 	}
@@ -329,56 +271,40 @@ func (c *Client) resyncWatch(
 	ch chan<- WatchResponse,
 	lastSeenRev *uint64,
 ) error {
+	var kvs []KeyValue
 	if opts.Prefix {
-		kvs, err := c.PrefixScan(ctx, key)
+		var err error
+		kvs, err = c.PrefixScan(ctx, key)
 		if err != nil {
 			return err
 		}
-		for _, kv := range kvs {
-			if kv.ModRevision > *lastSeenRev {
-				*lastSeenRev = kv.ModRevision
+	} else {
+		kv, err := c.Get(ctx, key)
+		if err != nil {
+			if errors.Is(err, ErrKeyNotFound) {
+				return nil
 			}
-			ev := WatchEvent{
-				Type:        WatchSync,
-				Key:         kv.Key,
-				Value:       kv.Value,
-				Version:     kv.Version,
-				ModRevision: kv.ModRevision,
-			}
-			select {
-			case ch <- WatchResponse{Event: ev}:
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-c.closeCh:
-				return ErrClientClosed
-			}
+			return err
 		}
-		return nil
+		kvs = []KeyValue{*kv}
 	}
 
-	kv, err := c.Get(ctx, key)
-	if err != nil {
-		if errors.Is(err, ErrKeyNotFound) {
-			return nil
+	for _, kv := range kvs {
+		if kv.ModRevision > *lastSeenRev {
+			*lastSeenRev = kv.ModRevision
 		}
-		return err
-	}
-	if kv.ModRevision > *lastSeenRev {
-		*lastSeenRev = kv.ModRevision
-	}
-	ev := WatchEvent{
-		Type:        WatchSync,
-		Key:         kv.Key,
-		Value:       kv.Value,
-		Version:     kv.Version,
-		ModRevision: kv.ModRevision,
-	}
-	select {
-	case ch <- WatchResponse{Event: ev}:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-c.closeCh:
-		return ErrClientClosed
+		ev := WatchEvent{
+			Type:        WatchSync,
+			Key:         kv.Key,
+			Value:       kv.Value,
+			Version:     kv.Version,
+			ModRevision: kv.ModRevision,
+		}
+		select {
+		case ch <- WatchResponse{Event: ev}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	return nil
 }

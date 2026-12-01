@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -24,15 +23,6 @@ type StatusResponse struct {
 	LeaderID int    `json:"leader_id"`
 }
 
-// MembersResponse matches the JSON structure returned by Kairo's /members endpoint.
-type MembersResponse struct {
-	LeaderID int            `json:"leader_id"`
-	Term     uint64         `json:"term"`
-	Voters   []int          `json:"voters"`
-	Learners []int          `json:"learners"`
-	Peers    map[string]any `json:"peers"`
-}
-
 // ClusterTracker continuously monitors cluster membership, node roles, and health.
 type ClusterTracker struct {
 	mu           sync.RWMutex
@@ -41,7 +31,6 @@ type ClusterTracker struct {
 	pollInterval time.Duration
 	authUser     string
 	authPassword string
-	rrCounter    atomic.Uint64
 
 	stopCh chan struct{}
 	doneCh chan struct{}
@@ -151,7 +140,7 @@ func (ct *ClusterTracker) pollNode(ctx context.Context, n *Node) {
 	statusURL := fmt.Sprintf("%s/status", n.RawAddr)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, statusURL, nil)
 	if err != nil {
-		ct.markUnhealthy(n)
+		n.SetHealthy(false)
 		return
 	}
 	if ct.authUser != "" || ct.authPassword != "" {
@@ -160,39 +149,74 @@ func (ct *ClusterTracker) pollNode(ctx context.Context, n *Node) {
 
 	resp, err := ct.httpClient.Do(req)
 	if err != nil {
-		ct.markUnhealthy(n)
+		n.SetHealthy(false)
 		return
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		ct.markUnhealthy(n)
+		n.SetHealthy(false)
 		return
 	}
 
-	// Inspect piggybacked headers from status response
-	leaderIDStr := resp.Header.Get("X-Kairo-Leader-Id")
-	termStr := resp.Header.Get("X-Kairo-Term")
-	confRevStr := resp.Header.Get("X-Kairo-Conf-Rev")
-	activePeers := resp.Header.Get("X-Kairo-Active-Peers")
-	if leaderIDStr != "" || activePeers != "" {
-		leaderID, _ := strconv.Atoi(leaderIDStr)
-		term, _ := strconv.ParseUint(termStr, 10, 64)
-		confRev, _ := strconv.ParseUint(confRevStr, 10, 64)
+	if leaderID, term, confRev, activePeers, ok := parseMetadataHeaders(resp.Header); ok {
 		ct.IngestMetadata(leaderID, term, confRev, activePeers)
 	}
 
 	var status StatusResponse
 	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
-		ct.markUnhealthy(n)
+		n.SetHealthy(false)
 		return
 	}
 
 	n.UpdateStatus(status.NodeID, status.Role, status.Term, status.LeaderID)
 }
 
-func (ct *ClusterTracker) markUnhealthy(n *Node) {
-	n.SetHealthy(false)
+func (ct *ClusterTracker) updateLeaderRoleLocked(leaderID int, markHealthy bool) {
+	if leaderID <= 0 {
+		return
+	}
+	for _, n := range ct.nodes {
+		if n.GetID() == leaderID {
+			n.SetRole("Leader")
+			if markHealthy {
+				n.SetHealthy(true)
+			}
+		} else if n.GetRole() == "Leader" {
+			n.SetRole("Follower")
+		}
+	}
+}
+
+func (ct *ClusterTracker) upsertNodeLocked(id int, addr string, leaderID int, source string) {
+	for _, n := range ct.nodes {
+		if n.GetID() == id || strings.Contains(n.RawAddr, addr) || strings.Contains(addr, n.URL.Host) {
+			if n.GetID() <= 0 {
+				n.SetID(id)
+			}
+			n.SetHealthy(true)
+			return
+		}
+	}
+
+	nodeURL := addr
+	if !strings.HasPrefix(nodeURL, "http://") && !strings.HasPrefix(nodeURL, "https://") {
+		nodeURL = "http://" + nodeURL
+	}
+	newNode, err := NewNode(nodeURL)
+	if err != nil {
+		return
+	}
+	newNode.SetID(id)
+	newNode.SetHealthy(true)
+	if id == leaderID {
+		newNode.SetRole("Leader")
+	} else {
+		newNode.SetRole("Follower")
+	}
+	newNode.SetMetadataCallback(ct.IngestMetadata)
+	ct.nodes = append(ct.nodes, newNode)
+	slog.Info("dynamically discovered new node", slog.String("source", source), slog.Int("node_id", id), slog.String("addr", addr))
 }
 
 // IngestMetadata dynamically updates routing state from piggybacked response headers.
@@ -200,22 +224,10 @@ func (ct *ClusterTracker) IngestMetadata(leaderID int, _ uint64, _ uint64, activ
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
 
-	// 1. Update leader role if changed
-	if leaderID > 0 {
-		for _, n := range ct.nodes {
-			if n.GetID() == leaderID {
-				n.SetRole("Leader")
-				n.SetHealthy(true)
-			} else if n.GetRole() == "Leader" {
-				n.SetRole("Follower")
-			}
-		}
-	}
+	ct.updateLeaderRoleLocked(leaderID, true)
 
-	// 2. Parse activePeers if present (e.g. "1=127.0.0.1:8999,2=127.0.0.1:9000")
 	if activePeers != "" {
-		peerItems := strings.Split(activePeers, ",")
-		for _, item := range peerItems {
+		for _, item := range strings.Split(activePeers, ",") {
 			parts := strings.SplitN(strings.TrimSpace(item), "=", 2)
 			if len(parts) != 2 {
 				continue
@@ -224,40 +236,7 @@ func (ct *ClusterTracker) IngestMetadata(leaderID int, _ uint64, _ uint64, activ
 			if err != nil || id <= 0 {
 				continue
 			}
-			addr := parts[1]
-
-			var found *Node
-			for _, n := range ct.nodes {
-				if n.GetID() == id || strings.Contains(n.RawAddr, addr) || strings.Contains(addr, n.URL.Host) {
-					found = n
-					break
-				}
-			}
-
-			if found != nil {
-				if found.GetID() <= 0 {
-					found.SetID(id)
-				}
-				found.SetHealthy(true)
-			} else {
-				nodeURL := addr
-				if !strings.HasPrefix(nodeURL, "http://") && !strings.HasPrefix(nodeURL, "https://") {
-					nodeURL = "http://" + nodeURL
-				}
-				newNode, err := NewNode(nodeURL)
-				if err == nil {
-					newNode.SetID(id)
-					newNode.SetHealthy(true)
-					if id == leaderID {
-						newNode.SetRole("Leader")
-					} else {
-						newNode.SetRole("Follower")
-					}
-					newNode.SetMetadataCallback(ct.IngestMetadata)
-					ct.nodes = append(ct.nodes, newNode)
-					slog.Info("dynamically discovered new node via piggybacked metadata", slog.Int("node_id", id), slog.String("addr", addr))
-				}
-			}
+			ct.upsertNodeLocked(id, parts[1], leaderID, "metadata")
 		}
 	}
 }
@@ -351,6 +330,9 @@ func (ct *ClusterTracker) consumeEventStream(r io.Reader) {
 
 		ct.handleClusterEvent(ev)
 	}
+	if err := scanner.Err(); err != nil {
+		slog.Debug("cluster event stream ended with error", slog.Any("error", err))
+	}
 }
 
 func (ct *ClusterTracker) handleClusterEvent(ev clusterEventPayload) {
@@ -367,63 +349,16 @@ func (ct *ClusterTracker) handleClusterEvent(ev clusterEventPayload) {
 		}
 
 	case "leader_change":
-		if ev.LeaderID > 0 {
-			for _, n := range ct.nodes {
-				if n.GetID() == ev.LeaderID {
-					n.SetRole("Leader")
-					n.SetHealthy(true)
-				} else if n.GetRole() == "Leader" {
-					n.SetRole("Follower")
-				}
-			}
-		}
+		ct.updateLeaderRoleLocked(ev.LeaderID, true)
 
 	case "init", "conf_change":
-		if ev.LeaderID > 0 {
-			for _, n := range ct.nodes {
-				if n.GetID() == ev.LeaderID {
-					n.SetRole("Leader")
-				} else if n.GetRole() == "Leader" {
-					n.SetRole("Follower")
-				}
-			}
-		}
+		ct.updateLeaderRoleLocked(ev.LeaderID, false)
 		for idStr, addr := range ev.Peers {
 			id, _ := strconv.Atoi(idStr)
 			if id <= 0 || addr == "" {
 				continue
 			}
-			var found *Node
-			for _, n := range ct.nodes {
-				if n.GetID() == id || strings.Contains(n.RawAddr, addr) || strings.Contains(addr, n.URL.Host) {
-					found = n
-					break
-				}
-			}
-			if found != nil {
-				if found.GetID() <= 0 {
-					found.SetID(id)
-				}
-				found.SetHealthy(true)
-			} else {
-				nodeURL := addr
-				if !strings.HasPrefix(nodeURL, "http://") && !strings.HasPrefix(nodeURL, "https://") {
-					nodeURL = "http://" + nodeURL
-				}
-				newNode, err := NewNode(nodeURL)
-				if err == nil {
-					newNode.SetID(id)
-					newNode.SetHealthy(true)
-					if id == ev.LeaderID {
-						newNode.SetRole("Leader")
-					} else {
-						newNode.SetRole("Follower")
-					}
-					newNode.SetMetadataCallback(ct.IngestMetadata)
-					ct.nodes = append(ct.nodes, newNode)
-					slog.Info("dynamically added new node from cluster events", slog.Int("node_id", id), slog.String("addr", addr))
-				}
-			}
+			ct.upsertNodeLocked(id, addr, ev.LeaderID, "cluster_events")
 		}
 	}
 }
@@ -455,9 +390,7 @@ func (ct *ClusterTracker) Leader() *Node {
 	return nil
 }
 
-// PickForWatch aggressively selects a healthy non-leader (Follower or Learner) with the lowest active watches.
-// If no non-leaders are available, it falls back to the leader or any healthy node.
-func (ct *ClusterTracker) PickForWatch() *Node {
+func (ct *ClusterTracker) pickNonLeaderOrAny(metricFn func(*Node) int64) *Node {
 	ct.mu.RLock()
 	defer ct.mu.RUnlock()
 
@@ -468,14 +401,10 @@ func (ct *ClusterTracker) PickForWatch() *Node {
 		}
 	}
 
-	// Aggressively favor non-leaders (followers and learners) to isolate long-lived SSE connections
 	if len(nonLeaders) > 0 {
-		return pickLeastLoaded(nonLeaders, func(n *Node) int64 {
-			return n.ActiveWatches.Load()
-		})
+		return pickLeastLoaded(nonLeaders, metricFn)
 	}
 
-	// Fallback to leader or any healthy node
 	for _, n := range ct.nodes {
 		if n.IsHealthy() {
 			return n
@@ -484,60 +413,23 @@ func (ct *ClusterTracker) PickForWatch() *Node {
 	return nil
 }
 
+// PickForWatch aggressively selects a healthy non-leader (Follower or Learner) with the lowest active watches.
+// If no non-leaders are available, it falls back to the leader or any healthy node.
+func (ct *ClusterTracker) PickForWatch() *Node {
+	return ct.pickNonLeaderOrAny(func(n *Node) int64 { return n.ActiveWatches.Load() })
+}
+
 // PickForStaleRead aggressively selects a healthy non-leader with the lowest active reads.
 // Falls back to the leader or any healthy node if non-leaders are unavailable.
 func (ct *ClusterTracker) PickForStaleRead() *Node {
-	ct.mu.RLock()
-	defer ct.mu.RUnlock()
-
-	var nonLeaders []*Node
-	for _, n := range ct.nodes {
-		if n.IsNonLeader() {
-			nonLeaders = append(nonLeaders, n)
-		}
-	}
-
-	if len(nonLeaders) > 0 {
-		return pickLeastLoaded(nonLeaders, func(n *Node) int64 {
-			return n.ActiveReads.Load()
-		})
-	}
-
-	for _, n := range ct.nodes {
-		if n.IsHealthy() {
-			return n
-		}
-	}
-	return nil
+	return ct.pickNonLeaderOrAny(func(n *Node) int64 { return n.ActiveReads.Load() })
 }
 
 // PickForLinearRead selects a healthy node to serve linearizable reads.
 // With Ongaro §6.4.1 Follower ReadIndex implemented, followers can safely serve linearizable reads.
 // We prefer non-leaders to preserve leader bandwidth for mutations, falling back to leader.
 func (ct *ClusterTracker) PickForLinearRead() *Node {
-	ct.mu.RLock()
-	defer ct.mu.RUnlock()
-
-	var nonLeaders []*Node
-	for _, n := range ct.nodes {
-		if n.IsNonLeader() {
-			nonLeaders = append(nonLeaders, n)
-		}
-	}
-
-	if len(nonLeaders) > 0 {
-		return pickLeastLoaded(nonLeaders, func(n *Node) int64 {
-			return n.ActiveReads.Load()
-		})
-	}
-
-	// Fallback to leader or any healthy node
-	for _, n := range ct.nodes {
-		if n.IsHealthy() {
-			return n
-		}
-	}
-	return nil
+	return ct.pickNonLeaderOrAny(func(n *Node) int64 { return n.ActiveReads.Load() })
 }
 
 // Nodes returns a snapshot list of all tracked nodes.

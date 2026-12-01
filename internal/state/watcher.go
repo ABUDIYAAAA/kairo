@@ -49,14 +49,13 @@ type WatchEvent struct {
 
 // Watcher represents a single client subscription stream.
 type Watcher struct {
-	ID      uint64
-	Key     string
-	Prefix  bool
-	Events  chan WatchEvent
-	hub     *WatcherHub
-	closed  atomic.Bool
-	closeCh chan struct{}
-	err     atomic.Pointer[error]
+	ID     uint64
+	Key    string
+	Prefix bool
+	Events chan WatchEvent
+	hub    *WatcherHub
+	closed atomic.Bool
+	err    atomic.Pointer[error]
 }
 
 // Err returns any terminal error that caused the watcher to be evicted.
@@ -70,16 +69,6 @@ func (w *Watcher) Err() error {
 // Close gracefully unregisters and closes the watcher stream.
 func (w *Watcher) Close() {
 	if w.closed.CompareAndSwap(false, true) {
-		close(w.closeCh)
-		w.hub.Unwatch(w.ID)
-	}
-}
-
-// CloseWithError closes the watcher stream and records an eviction error.
-func (w *Watcher) CloseWithError(err error) {
-	if w.closed.CompareAndSwap(false, true) {
-		w.err.Store(&err)
-		close(w.closeCh)
 		w.hub.Unwatch(w.ID)
 	}
 }
@@ -103,7 +92,6 @@ type WatcherHub struct {
 	history     []WatchEvent
 	historyHead int // Index of next write in ring buffer
 	historyLen  int // Current count of stored events in buffer
-	minRev      uint64
 	maxRev      uint64
 	currentRev  uint64
 
@@ -154,7 +142,6 @@ func (h *WatcherHub) Reset(currentRev uint64) {
 		if w.closed.CompareAndSwap(false, true) {
 			err := ErrCompacted
 			w.err.Store(&err)
-			close(w.closeCh)
 			select {
 			case w.Events <- WatchEvent{
 				Type:        EventError,
@@ -177,7 +164,6 @@ func (h *WatcherHub) Reset(currentRev uint64) {
 	h.historyLen = 0
 	h.history = make([]WatchEvent, h.capacity)
 	h.currentRev = currentRev
-	h.minRev = currentRev + 1
 	h.maxRev = currentRev
 }
 
@@ -245,12 +231,11 @@ func (h *WatcherHub) Watch(key string, prefix bool, sinceRev uint64) (*Watcher, 
 
 	h.nextID++
 	w := &Watcher{
-		ID:      h.nextID,
-		Key:     key,
-		Prefix:  prefix,
-		Events:  make(chan WatchEvent, DefaultWatcherChanCap),
-		hub:     h,
-		closeCh: make(chan struct{}),
+		ID:     h.nextID,
+		Key:    key,
+		Prefix: prefix,
+		Events: make(chan WatchEvent, DefaultWatcherChanCap),
+		hub:    h,
 	}
 
 	h.allWatchers[w.ID] = w
@@ -317,13 +302,6 @@ func (h *WatcherHub) Publish(ev WatchEvent) {
 		h.historyLen++
 	}
 
-	if h.minRev == 0 {
-		h.minRev = ev.ModRevision
-	} else if h.historyLen == h.capacity {
-		// Oldest event in ring buffer
-		oldestIdx := h.historyHead
-		h.minRev = h.history[oldestIdx].ModRevision
-	}
 	h.maxRev = ev.ModRevision
 	if ev.ModRevision > h.currentRev {
 		h.currentRev = ev.ModRevision
@@ -358,7 +336,6 @@ func (h *WatcherHub) Publish(ev WatchEvent) {
 			if w.closed.CompareAndSwap(false, true) {
 				slowErr := ErrSlowWatcher
 				w.err.Store(&slowErr)
-				close(w.closeCh)
 				// Best-effort attempt to deliver error notification before closing channel
 				select {
 				case w.Events <- WatchEvent{
@@ -392,7 +369,6 @@ func (h *WatcherHub) Close() {
 
 	for _, w := range h.allWatchers {
 		if w.closed.CompareAndSwap(false, true) {
-			close(w.closeCh)
 			close(w.Events)
 		}
 	}

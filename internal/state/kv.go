@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -51,55 +52,34 @@ func ParseBytes(s string) (int64, error) {
 		return 0, nil
 	}
 
-	var multiplier int64 = 1
-	var numStr string
-
-	if strings.HasSuffix(s, "GB") {
-		multiplier = 1024 * 1024 * 1024
-		numStr = strings.TrimSuffix(s, "GB")
-	} else if strings.HasSuffix(s, "G") {
-		multiplier = 1024 * 1024 * 1024
-		numStr = strings.TrimSuffix(s, "G")
-	} else if strings.HasSuffix(s, "MB") {
-		multiplier = 1024 * 1024
-		numStr = strings.TrimSuffix(s, "MB")
-	} else if strings.HasSuffix(s, "M") {
-		multiplier = 1024 * 1024
-		numStr = strings.TrimSuffix(s, "M")
-	} else if strings.HasSuffix(s, "KB") {
-		multiplier = 1024
-		numStr = strings.TrimSuffix(s, "KB")
-	} else if strings.HasSuffix(s, "K") {
-		multiplier = 1024
-		numStr = strings.TrimSuffix(s, "K")
-	} else if strings.HasSuffix(s, "B") {
-		multiplier = 1
-		numStr = strings.TrimSuffix(s, "B")
-	} else {
-		numStr = s
+	units := []struct {
+		suffix string
+		mult   int64
+	}{
+		{"GB", 1024 * 1024 * 1024},
+		{"G", 1024 * 1024 * 1024},
+		{"MB", 1024 * 1024},
+		{"M", 1024 * 1024},
+		{"KB", 1024},
+		{"K", 1024},
+		{"B", 1},
 	}
 
-	val, err := fmt.Sscanf(strings.TrimSpace(numStr), "%d", &multiplier)
-	_ = val
-	var intVal int64
-	_, err = fmt.Sscan(strings.TrimSpace(numStr), &intVal)
+	var multiplier int64 = 1
+	numStr := s
+	for _, u := range units {
+		if strings.HasSuffix(s, u.suffix) {
+			multiplier = u.mult
+			numStr = strings.TrimSuffix(s, u.suffix)
+			break
+		}
+	}
+
+	intVal, err := strconv.ParseInt(strings.TrimSpace(numStr), 10, 64)
 	if err != nil || intVal < 0 {
 		return 0, fmt.Errorf("invalid byte size %q", s)
 	}
-
-	// Calculate total bytes
-	baseMultiplier := multiplier
-	if strings.HasSuffix(s, "GB") || strings.HasSuffix(s, "G") {
-		baseMultiplier = 1024 * 1024 * 1024
-	} else if strings.HasSuffix(s, "MB") || strings.HasSuffix(s, "M") {
-		baseMultiplier = 1024 * 1024
-	} else if strings.HasSuffix(s, "KB") || strings.HasSuffix(s, "K") {
-		baseMultiplier = 1024
-	} else {
-		baseMultiplier = 1
-	}
-
-	return intVal * baseMultiplier, nil
+	return intVal * multiplier, nil
 }
 
 // Item represents a stored value with versioning metadata.

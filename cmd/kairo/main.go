@@ -47,7 +47,7 @@ func parseLogLevel(levelStr string) slog.Level {
 	switch strings.ToLower(strings.TrimSpace(levelStr)) {
 	case "debug":
 		return slog.LevelDebug
-	case "warn", "warning":
+	case "warn":
 		return slog.LevelWarn
 	case "error":
 		return slog.LevelError
@@ -91,8 +91,7 @@ func main() {
 		if p, err := exec.LookPath("kairo-proxy"); err == nil {
 			_ = syscall.Exec(p, append([]string{"kairo-proxy"}, os.Args[2:]...), os.Environ())
 		}
-	}
-	if os.Getenv("KAIRO_MODE") == "proxy" {
+	} else if os.Getenv("KAIRO_MODE") == "proxy" {
 		if p, err := exec.LookPath("kairo-proxy"); err == nil {
 			_ = syscall.Exec(p, append([]string{"kairo-proxy"}, os.Args[1:]...), os.Environ())
 		}
@@ -213,5 +212,5 @@ func main() {
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	<-sigCh
 
-	slog.Info("shutting down gracefully", "node_id", *nodeID)
+	slog.Info("shutting down gracefully", "node_id", cfg.NodeID)
 }

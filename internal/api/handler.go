@@ -15,20 +15,26 @@ import (
 	"github.com/ABUDIYAAAA/kairo/internal/storage"
 )
 
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
 // NewHandler creates an http.Handler that routes client requests to a RaftServer instance.
 // Authentication is always enabled and mandatory for all operational endpoints.
 func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	})
-
-	mux.HandleFunc("/livez", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	})
+	healthHandler := func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	}
+	mux.HandleFunc("/healthz", healthHandler)
+	mux.HandleFunc("/livez", healthHandler)
 
 	mux.HandleFunc("/openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
@@ -57,7 +63,6 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 	})
 
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
 		var nodeID int
 		var role string
 		var term, confRev uint64
@@ -76,7 +81,7 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 			usedMem, maxMem, evictionPolicy = rs.MemoryStats()
 		}
 
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		writeJSON(w, http.StatusOK, map[string]any{
 			"node_id":           nodeID,
 			"role":              role,
 			"term":              term,
@@ -92,7 +97,7 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 	mux.HandleFunc("/cluster/events", func(w http.ResponseWriter, r *http.Request) {
 		flusher, ok := w.(http.Flusher)
 		if !ok {
-			http.Error(w, `{"error":"streaming unsupported"}`, http.StatusInternalServerError)
+			writeError(w, http.StatusInternalServerError, "streaming unsupported")
 			return
 		}
 
@@ -140,7 +145,7 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 	mux.HandleFunc("/get", func(w http.ResponseWriter, r *http.Request) {
 		key := r.URL.Query().Get("key")
 		if key == "" {
-			http.Error(w, `{"error":"key required"}`, http.StatusBadRequest)
+			writeError(w, http.StatusBadRequest, "key required")
 			return
 		}
 
@@ -155,8 +160,7 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 					"mod_revision": item.ModRevision,
 				})
 			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			writeJSON(w, http.StatusOK, map[string]any{
 				"kvs":          kvs,
 				"mod_revision": rs.Revision(),
 			})
@@ -174,17 +178,17 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 		}
 
 		if err != nil {
-			if errors.Is(err, state.ErrKeyNotFound) {
-				http.Error(w, `{"error":"key not found"}`, http.StatusNotFound)
-			} else if errors.Is(err, raft.ErrNotLeader) {
-				http.Error(w, `{"error":"cluster has no elected leader"}`, http.StatusServiceUnavailable)
-			} else {
-				http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
+			switch {
+			case errors.Is(err, state.ErrKeyNotFound):
+				writeError(w, http.StatusNotFound, "key not found")
+			case errors.Is(err, raft.ErrNotLeader):
+				writeError(w, http.StatusServiceUnavailable, "cluster has no elected leader")
+			default:
+				writeError(w, http.StatusInternalServerError, err.Error())
 			}
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		writeJSON(w, http.StatusOK, map[string]any{
 			"key":          key,
 			"value":        item.Value,
 			"version":      item.Version,
@@ -194,7 +198,7 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 
 	mux.HandleFunc("/put", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, `{"error":"POST required"}`, http.StatusMethodNotAllowed)
+			writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
 		var req struct {
@@ -203,24 +207,24 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 			ExpectedVersion *uint64 `json:"expected_version,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Key == "" {
-			http.Error(w, `{"error":"invalid JSON, key required"}`, http.StatusBadRequest)
+			writeError(w, http.StatusBadRequest, "invalid JSON, key required")
 			return
 		}
 		item, err := rs.ExecuteOrForwardPut(req.Key, req.Value, req.ExpectedVersion)
 		if err != nil {
-			if errors.Is(err, state.ErrVersionMismatch) {
-				http.Error(w, `{"error":"version mismatch"}`, http.StatusConflict)
-			} else if errors.Is(err, state.ErrMemoryLimitExceeded) {
-				http.Error(w, `{"error":"memory limit exceeded: quota exhausted"}`, http.StatusInsufficientStorage)
-			} else if errors.Is(err, raft.ErrNotLeader) {
-				http.Error(w, `{"error":"cluster has no elected leader"}`, http.StatusServiceUnavailable)
-			} else {
-				http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
+			switch {
+			case errors.Is(err, state.ErrVersionMismatch):
+				writeError(w, http.StatusConflict, "version mismatch")
+			case errors.Is(err, state.ErrMemoryLimitExceeded):
+				writeError(w, http.StatusInsufficientStorage, "memory limit exceeded: quota exhausted")
+			case errors.Is(err, raft.ErrNotLeader):
+				writeError(w, http.StatusServiceUnavailable, "cluster has no elected leader")
+			default:
+				writeError(w, http.StatusInternalServerError, err.Error())
 			}
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		writeJSON(w, http.StatusOK, map[string]any{
 			"status":       "ok",
 			"key":          req.Key,
 			"value":        item.Value,
@@ -231,29 +235,29 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 
 	mux.HandleFunc("/delete", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, `{"error":"POST required"}`, http.StatusMethodNotAllowed)
+			writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
 		var req struct {
 			Key string `json:"key"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Key == "" {
-			http.Error(w, `{"error":"invalid JSON, key required"}`, http.StatusBadRequest)
+			writeError(w, http.StatusBadRequest, "invalid JSON, key required")
 			return
 		}
 		item, err := rs.ExecuteOrForwardDelete(req.Key)
 		if err != nil {
-			if errors.Is(err, state.ErrKeyNotFound) {
-				http.Error(w, `{"error":"key not found"}`, http.StatusNotFound)
-			} else if errors.Is(err, raft.ErrNotLeader) {
-				http.Error(w, `{"error":"cluster has no elected leader"}`, http.StatusServiceUnavailable)
-			} else {
-				http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
+			switch {
+			case errors.Is(err, state.ErrKeyNotFound):
+				writeError(w, http.StatusNotFound, "key not found")
+			case errors.Is(err, raft.ErrNotLeader):
+				writeError(w, http.StatusServiceUnavailable, "cluster has no elected leader")
+			default:
+				writeError(w, http.StatusInternalServerError, err.Error())
 			}
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		writeJSON(w, http.StatusOK, map[string]any{
 			"status":       "deleted",
 			"key":          req.Key,
 			"value":        item.Value,
@@ -264,19 +268,16 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 
 	mux.HandleFunc("/snapshot", func(w http.ResponseWriter, r *http.Request) {
 		if err := rs.Snapshot(); err != nil {
-			http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
+			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status": "ok",
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	})
 
 	mux.HandleFunc("/watch", func(w http.ResponseWriter, r *http.Request) {
 		key := r.URL.Query().Get("key")
 		if key == "" {
-			http.Error(w, `{"error":"missing key query param"}`, http.StatusBadRequest)
+			writeError(w, http.StatusBadRequest, "missing key query param")
 			return
 		}
 
@@ -293,12 +294,13 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 
 		eventsCh, replayed, cancel, err := rs.Watch(r.Context(), key, prefix, sinceRev)
 		if err != nil {
-			if errors.Is(err, state.ErrCompacted) {
-				http.Error(w, `{"error":"requested revision has been compacted"}`, http.StatusGone)
-			} else if errors.Is(err, state.ErrMaxWatchersLimit) {
-				http.Error(w, `{"error":"maximum active watchers limit reached"}`, http.StatusTooManyRequests)
-			} else {
-				http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
+			switch {
+			case errors.Is(err, state.ErrCompacted):
+				writeError(w, http.StatusGone, "requested revision has been compacted")
+			case errors.Is(err, state.ErrMaxWatchersLimit):
+				writeError(w, http.StatusTooManyRequests, "maximum active watchers limit reached")
+			default:
+				writeError(w, http.StatusInternalServerError, err.Error())
 			}
 			return
 		}
@@ -315,14 +317,13 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 					return
 				}
 			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(ev)
+			writeJSON(w, http.StatusOK, ev)
 			return
 		}
 
 		flusher, ok := w.(http.Flusher)
 		if !ok {
-			http.Error(w, `{"error":"streaming unsupported"}`, http.StatusInternalServerError)
+			writeError(w, http.StatusInternalServerError, "streaming unsupported")
 			return
 		}
 
@@ -379,8 +380,7 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 
 	mux.HandleFunc("/members", func(w http.ResponseWriter, r *http.Request) {
 		leaderID, term, confState, peers := rs.Members()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		writeJSON(w, http.StatusOK, map[string]any{
 			"leader_id":   leaderID,
 			"term":        term,
 			"conf_rev":    rs.ConfRev(),
@@ -393,7 +393,7 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 
 	mux.HandleFunc("/member/add", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, `{"error":"POST required"}`, http.StatusMethodNotAllowed)
+			writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
 		var req struct {
@@ -401,7 +401,7 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 			Addr string `json:"addr"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID <= 0 || req.Addr == "" {
-			http.Error(w, `{"error":"valid positive id and addr required"}`, http.StatusBadRequest)
+			writeError(w, http.StatusBadRequest, "valid positive id and addr required")
 			return
 		}
 
@@ -412,19 +412,19 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 		}
 		confState, err := rs.ExecuteOrForwardConfChange(r.Context(), cc)
 		if err != nil {
-			if errors.Is(err, raft.ErrPendingConfChange) {
-				http.Error(w, `{"error":"another configuration change is already pending commit"}`, http.StatusConflict)
-			} else if errors.Is(err, raft.ErrNodeExists) {
-				http.Error(w, `{"error":"node already exists in cluster"}`, http.StatusConflict)
-			} else if errors.Is(err, raft.ErrNoCurrentTermEntry) {
-				http.Error(w, `{"error":"leader must commit a current-term entry before membership change"}`, http.StatusServiceUnavailable)
-			} else {
-				http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
+			switch {
+			case errors.Is(err, raft.ErrPendingConfChange):
+				writeError(w, http.StatusConflict, "another configuration change is already pending commit")
+			case errors.Is(err, raft.ErrNodeExists):
+				writeError(w, http.StatusConflict, "node already exists in cluster")
+			case errors.Is(err, raft.ErrNoCurrentTermEntry):
+				writeError(w, http.StatusServiceUnavailable, "leader must commit a current-term entry before membership change")
+			default:
+				writeError(w, http.StatusInternalServerError, err.Error())
 			}
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		writeJSON(w, http.StatusOK, map[string]any{
 			"status":     "learner_added",
 			"node_id":    req.ID,
 			"conf_state": confState,
@@ -433,14 +433,14 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 
 	mux.HandleFunc("/member/promote", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, `{"error":"POST required"}`, http.StatusMethodNotAllowed)
+			writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
 		var req struct {
 			ID int `json:"id"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID <= 0 {
-			http.Error(w, `{"error":"valid positive id required"}`, http.StatusBadRequest)
+			writeError(w, http.StatusBadRequest, "valid positive id required")
 			return
 		}
 
@@ -450,19 +450,19 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 		}
 		confState, err := rs.ExecuteOrForwardConfChange(r.Context(), cc)
 		if err != nil {
-			if errors.Is(err, raft.ErrLearnerNotCaughtUp) {
-				http.Error(w, `{"error":"learner is not caught up with leader log yet"}`, http.StatusBadRequest)
-			} else if errors.Is(err, raft.ErrNodeNotFound) {
-				http.Error(w, `{"error":"learner node not found"}`, http.StatusNotFound)
-			} else if errors.Is(err, raft.ErrPendingConfChange) {
-				http.Error(w, `{"error":"another configuration change is already pending commit"}`, http.StatusConflict)
-			} else {
-				http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
+			switch {
+			case errors.Is(err, raft.ErrLearnerNotCaughtUp):
+				writeError(w, http.StatusBadRequest, "learner is not caught up with leader log yet")
+			case errors.Is(err, raft.ErrNodeNotFound):
+				writeError(w, http.StatusNotFound, "learner node not found")
+			case errors.Is(err, raft.ErrPendingConfChange):
+				writeError(w, http.StatusConflict, "another configuration change is already pending commit")
+			default:
+				writeError(w, http.StatusInternalServerError, err.Error())
 			}
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		writeJSON(w, http.StatusOK, map[string]any{
 			"status":     "promoted",
 			"node_id":    req.ID,
 			"conf_state": confState,
@@ -471,14 +471,14 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 
 	mux.HandleFunc("/member/remove", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, `{"error":"POST required"}`, http.StatusMethodNotAllowed)
+			writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
 		var req struct {
 			ID int `json:"id"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID <= 0 {
-			http.Error(w, `{"error":"valid positive id required"}`, http.StatusBadRequest)
+			writeError(w, http.StatusBadRequest, "valid positive id required")
 			return
 		}
 
@@ -488,17 +488,17 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 		}
 		confState, err := rs.ExecuteOrForwardConfChange(r.Context(), cc)
 		if err != nil {
-			if errors.Is(err, raft.ErrNodeNotFound) {
-				http.Error(w, `{"error":"node not found in cluster"}`, http.StatusNotFound)
-			} else if errors.Is(err, raft.ErrPendingConfChange) {
-				http.Error(w, `{"error":"another configuration change is already pending commit"}`, http.StatusConflict)
-			} else {
-				http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
+			switch {
+			case errors.Is(err, raft.ErrNodeNotFound):
+				writeError(w, http.StatusNotFound, "node not found in cluster")
+			case errors.Is(err, raft.ErrPendingConfChange):
+				writeError(w, http.StatusConflict, "another configuration change is already pending commit")
+			default:
+				writeError(w, http.StatusInternalServerError, err.Error())
 			}
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		writeJSON(w, http.StatusOK, map[string]any{
 			"status":     "removed",
 			"node_id":    req.ID,
 			"conf_state": confState,

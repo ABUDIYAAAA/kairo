@@ -13,27 +13,13 @@ type Config struct {
 	ListenAddr   string
 	Endpoints    []string
 	PollInterval time.Duration
-	ReadTimeout  time.Duration
-	WriteTimeout time.Duration
 	AuthUser     string
 	AuthPassword string
 }
 
-// DefaultConfig returns recommended settings for the proxy.
-func DefaultConfig() Config {
-	return Config{
-		ListenAddr:   ":8999",
-		PollInterval: 1 * time.Second,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-	}
-}
-
 // Server is the top-level Kairo proxy instance.
 type Server struct {
-	cfg     Config
 	tracker *ClusterTracker
-	router  *Router
 	httpSrv *http.Server
 }
 
@@ -57,9 +43,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	return &Server{
-		cfg:     cfg,
 		tracker: tracker,
-		router:  router,
 		httpSrv: httpSrv,
 	}, nil
 }
@@ -74,14 +58,4 @@ func (s *Server) Start() error {
 func (s *Server) Close(ctx context.Context) error {
 	s.tracker.Close()
 	return s.httpSrv.Shutdown(ctx)
-}
-
-// Tracker returns the underlying cluster tracker (for testing and metrics).
-func (s *Server) Tracker() *ClusterTracker {
-	return s.tracker
-}
-
-// Router returns the underlying HTTP router.
-func (s *Server) Router() *Router {
-	return s.router
 }

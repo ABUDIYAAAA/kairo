@@ -14,7 +14,6 @@ type Server struct {
 	mu       sync.Mutex
 	listener net.Listener
 	rpcSrv   *rpc.Server
-	addr     string
 	conns    map[net.Conn]struct{}
 	quit     chan struct{}
 	wg       sync.WaitGroup
@@ -35,7 +34,6 @@ func NewServer(addr string, handler RaftHandler) (*Server, error) {
 	s := &Server{
 		listener: listener,
 		rpcSrv:   rpcSrv,
-		addr:     listener.Addr().String(),
 		conns:    make(map[net.Conn]struct{}),
 		quit:     make(chan struct{}),
 	}
@@ -78,11 +76,6 @@ func (s *Server) trackConn(c net.Conn, add bool) {
 	} else {
 		delete(s.conns, c)
 	}
-}
-
-// Addr returns the address the server is listening on.
-func (s *Server) Addr() string {
-	return s.addr
 }
 
 // Close gracefully stops the RPC server and closes all active client connections.

@@ -32,9 +32,8 @@ type Credentials struct {
 
 // Manager enforces mandatory authentication and persists credentials to volume storage.
 type Manager struct {
-	creds   Credentials
-	dataDir string
-	path    string
+	creds Credentials
+	path  string
 }
 
 // InitOrLoadCredentials checks dataDir for an existing auth.json file.
@@ -58,9 +57,8 @@ func InitOrLoadCredentials(dataDir, envUser, envPass string) (*Manager, error) {
 		if err := json.Unmarshal(data, &existing); err == nil && existing.Username != "" && existing.Password != "" {
 			existing.Source = "persisted"
 			return &Manager{
-				creds:   existing,
-				dataDir: dataDir,
-				path:    authPath,
+				creds: existing,
+				path:  authPath,
 			}, nil
 		}
 	}
@@ -69,18 +67,14 @@ func InitOrLoadCredentials(dataDir, envUser, envPass string) (*Manager, error) {
 	user := strings.TrimSpace(envUser)
 	pass := strings.TrimSpace(envPass)
 	source := "configured"
-
 	if user == "" && pass == "" {
-		user = DefaultUsername
-		pass = DefaultPassword
 		source = "default"
-	} else {
-		if user == "" {
-			user = DefaultUsername
-		}
-		if pass == "" {
-			pass = DefaultPassword
-		}
+	}
+	if user == "" {
+		user = DefaultUsername
+	}
+	if pass == "" {
+		pass = DefaultPassword
 	}
 
 	creds := Credentials{
@@ -101,9 +95,8 @@ func InitOrLoadCredentials(dataDir, envUser, envPass string) (*Manager, error) {
 	}
 
 	return &Manager{
-		creds:   creds,
-		dataDir: dataDir,
-		path:    authPath,
+		creds: creds,
+		path:  authPath,
 	}, nil
 }
 

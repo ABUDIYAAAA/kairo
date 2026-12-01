@@ -141,18 +141,9 @@ func runContainerChaosHarness(
 	fmt.Printf("done in %v\n", time.Since(seedStart).Round(time.Millisecond))
 
 	// 5. Leader Transition Monitor
-	type electionRecord struct {
-		Term      uint64
-		FromNode  int
-		ToNode    int
-		Duration  time.Duration
-		Timestamp time.Time
-	}
-
 	var (
 		transitionsMu      sync.Mutex
 		transitions        []leaderTransition
-		elections          []electionRecord
 		electionStartTime  time.Time
 		inElection         bool
 		lastObservedLeader = initialLeaderID
@@ -202,13 +193,6 @@ func runContainerChaosHarness(
 							Duration:  electionDur,
 						}
 						transitions = append(transitions, tr)
-						elections = append(elections, electionRecord{
-							Term:      curT,
-							FromNode:  lastObservedLeader,
-							ToNode:    curL,
-							Duration:  electionDur,
-							Timestamp: time.Now(),
-						})
 						fmt.Printf("[LEADER ELECTED] Container leadership transfer: Node %d (Term %d) -> Node %d (Term %d) [Election duration: %v]\n",
 							lastObservedLeader, lastObservedTerm, curL, curT, electionDur.Round(time.Millisecond))
 						lastObservedLeader = curL

@@ -527,11 +527,6 @@ func (r *Raft) Step(m Message) error {
 
 	case MsgPreVoteResp:
 		if r.role == state.PreCandidate {
-			if m.Term > r.currentTerm {
-				r.becomeFollower(m.Term, storage.NoVote)
-				return nil
-			}
-
 			if !m.Reject {
 				r.votes[m.From] = true
 			}
@@ -737,10 +732,6 @@ func (r *Raft) Step(m Message) error {
 		r.send(Message{To: m.From, From: r.id, Type: MsgSnapResp, Term: r.currentTerm, Reject: false})
 
 	case MsgSnapResp:
-		if m.Term > r.currentTerm {
-			r.becomeFollower(m.Term, storage.NoVote)
-			return nil
-		}
 		if r.role == state.Leader && m.Term == r.currentTerm && !m.Reject {
 			r.matchIndex[m.From] = r.snapshotIndex
 			r.nextIndex[m.From] = r.snapshotIndex + 1
@@ -787,9 +778,6 @@ func (r *Raft) campaign() {
 }
 
 func (r *Raft) campaignPreVote() {
-	if !r.isVoter(r.id) {
-		return
-	}
 	r.becomePreCandidate()
 	voterPeers := r.VoterPeers()
 	if len(voterPeers) == 0 {
@@ -811,9 +799,6 @@ func (r *Raft) campaignPreVote() {
 }
 
 func (r *Raft) campaignElection() {
-	if !r.isVoter(r.id) {
-		return
-	}
 	r.becomeCandidate()
 	voterPeers := r.VoterPeers()
 	if len(voterPeers) == 0 {
@@ -900,7 +885,7 @@ func (r *Raft) becomeCandidate() {
 	r.unstableHardState = &storage.HardState{CurrentTerm: r.currentTerm, VotedFor: r.votedFor}
 	r.readIndexPending = make(map[string]*readIndexTracker)
 	r.electionElapsed = 0
-	r.resetRandomElectionTimeout(10)
+	r.resetRandomElectionTimeout(r.minElectionTimeout)
 }
 
 func (r *Raft) becomeFollower(term uint64, lead int) {
@@ -911,7 +896,7 @@ func (r *Raft) becomeFollower(term uint64, lead int) {
 	r.unstableHardState = &storage.HardState{CurrentTerm: r.currentTerm, VotedFor: r.votedFor}
 	r.readIndexPending = make(map[string]*readIndexTracker)
 	r.electionElapsed = 0
-	r.resetRandomElectionTimeout(10)
+	r.resetRandomElectionTimeout(r.minElectionTimeout)
 }
 
 func (r *Raft) becomeLeader() {

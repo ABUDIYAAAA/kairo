@@ -106,9 +106,18 @@ func (c *Client) Close() error {
 	return nil
 }
 
-// isClosed returns whether the client has been closed.
-func (c *Client) isClosed() bool {
-	return c.closed.Load()
+// sleep waits for d or until ctx is cancelled or the client is closed.
+func (c *Client) sleep(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.closeCh:
+		return ErrClientClosed
+	}
 }
 
 // doRequest performs an HTTP request against the cluster with automatic endpoint rotation,
@@ -116,7 +125,7 @@ func (c *Client) isClosed() bool {
 func (c *Client) doRequest(ctx context.Context, method, path string, body []byte) ([]byte, int, error) {
 	c.stats.totalOperations.Add(1)
 
-	if c.isClosed() {
+	if c.closed.Load() {
 		c.stats.finalFailures.Add(1)
 		return nil, 0, ErrClientClosed
 	}
@@ -186,17 +195,9 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 			lastErr = err
 
 			if attempt+1 < attempts {
-				timer := time.NewTimer(c.cfg.RetryBackoff * time.Duration(1<<attempt))
-				select {
-				case <-timer.C:
-				case <-reqCtx.Done():
-					timer.Stop()
+				if err := c.sleep(reqCtx, c.cfg.RetryBackoff*time.Duration(1<<attempt)); err != nil {
 					c.stats.finalFailures.Add(1)
-					return nil, 0, reqCtx.Err()
-				case <-c.closeCh:
-					timer.Stop()
-					c.stats.finalFailures.Add(1)
-					return nil, 0, ErrClientClosed
+					return nil, 0, err
 				}
 			}
 			continue
@@ -233,17 +234,9 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 			lastErr = fmt.Errorf("server error (HTTP %d): %s", resp.StatusCode, extractErrorMessage(respBytes))
 
 			if attempt+1 < attempts {
-				timer := time.NewTimer(c.cfg.RetryBackoff * time.Duration(1<<attempt))
-				select {
-				case <-timer.C:
-				case <-reqCtx.Done():
-					timer.Stop()
+				if err := c.sleep(reqCtx, c.cfg.RetryBackoff*time.Duration(1<<attempt)); err != nil {
 					c.stats.finalFailures.Add(1)
-					return nil, 0, reqCtx.Err()
-				case <-c.closeCh:
-					timer.Stop()
-					c.stats.finalFailures.Add(1)
-					return nil, 0, ErrClientClosed
+					return nil, 0, err
 				}
 				continue
 			}
