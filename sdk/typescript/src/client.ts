@@ -1,0 +1,399 @@
+import { ClusterClient } from './cluster.js';
+import {
+  DEFAULT_MAX_OCC_RETRIES,
+  DEFAULT_OCC_BACKOFF_MS,
+  type KairoConfig,
+  resolveConfig,
+} from './config.js';
+import {
+  BadRequestError,
+  ClientClosedError,
+  KairoError,
+  KeyNotFoundError,
+  MaxRetriesExceededError,
+  MemoryLimitExceededError,
+  NoLeaderError,
+  VersionMismatchError,
+} from './errors.js';
+import { extractErrorMessage, HttpTransport, sleepWithSignal } from './transport.js';
+import {
+  type ClientStats,
+  type GetOptions,
+  type JsonKeyValue,
+  type KeyValue,
+  mapKeyValue,
+  type RequestOptions,
+  type UpdateOptions,
+  type WatchOptions,
+  type WireKeyValue,
+} from './types.js';
+import { WatchStream } from './watch.js';
+
+/**
+ * Production-grade TypeScript client for a Kairo distributed key-value cluster.
+ *
+ * Supports linearizable and stale reads, atomic Compare-And-Swap (CAS),
+ * Optimistic Concurrency Control (OCC) retry loops, JSON value helpers,
+ * zero-loss SSE streaming watches, endpoint failover pooling, and full
+ * cluster/admin operations via `client.cluster`.
+ */
+export class KairoClient implements Disposable {
+  private readonly transport: HttpTransport;
+
+  /** Cluster observability, health, snapshot, and dynamic membership API. */
+  readonly cluster: ClusterClient;
+
+  constructor(config: KairoConfig) {
+    const resolved = resolveConfig(config);
+    this.transport = new HttpTransport(resolved);
+    this.cluster = new ClusterClient(this.transport);
+  }
+
+  /**
+   * Retrieves the current value and version metadata for `key`.
+   *
+   * Performs a strictly linearizable Raft §8 ReadIndex read by default.
+   * Pass `{ stale: true }` for sub-millisecond eventual-consistency reads
+   * directly from local node memory.
+   *
+   * Throws `KeyNotFoundError` if the key does not exist.
+   */
+  async get(key: string, options?: GetOptions): Promise<KeyValue> {
+    if (!key) {
+      throw new BadRequestError('kairo: key cannot be empty');
+    }
+
+    const params = new URLSearchParams();
+    params.set('key', key);
+    if (options?.stale) {
+      params.set('stale', 'true');
+    }
+
+    const res = await this.transport.request('GET', `/get?${params.toString()}`, undefined, options);
+
+    if (res.status === 200) {
+      return mapKeyValue(JSON.parse(res.bodyText) as WireKeyValue);
+    }
+    if (res.status === 404) {
+      throw new KeyNotFoundError(key);
+    }
+    if (res.status === 503) {
+      if (res.bodyText.includes('no elected leader')) {
+        throw new NoLeaderError();
+      }
+      throw new KairoError(extractErrorMessage(res.bodyText), { statusCode: 503 });
+    }
+    throw new KairoError(
+      `kairo: get failed with status ${res.status}: ${extractErrorMessage(res.bodyText)}`,
+      { statusCode: res.status },
+    );
+  }
+
+  /**
+   * Convenience wrapper around `get()` that returns `null` instead of throwing
+   * `KeyNotFoundError` when the key does not exist.
+   */
+  async getOrNull(key: string, options?: GetOptions): Promise<KeyValue | null> {
+    try {
+      return await this.get(key, options);
+    } catch (err) {
+      if (err instanceof KeyNotFoundError) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Retrieves all key-value records whose keys start with `prefix`.
+   */
+  async prefixScan(prefix: string, options?: RequestOptions): Promise<KeyValue[]> {
+    if (!prefix) {
+      throw new BadRequestError('kairo: prefix cannot be empty');
+    }
+
+    const params = new URLSearchParams();
+    params.set('key', prefix);
+    params.set('prefix', 'true');
+
+    const res = await this.transport.request('GET', `/get?${params.toString()}`, undefined, options);
+
+    if (res.status !== 200) {
+      throw new KairoError(
+        `kairo: prefixScan failed with status ${res.status}: ${extractErrorMessage(res.bodyText)}`,
+        { statusCode: res.status },
+      );
+    }
+
+    const parsed = JSON.parse(res.bodyText) as { kvs?: WireKeyValue[] | null };
+    return (parsed.kvs ?? []).map(mapKeyValue);
+  }
+
+  /**
+   * Unconditionally creates or replaces `key` with `value` via Raft consensus.
+   */
+  async put(key: string, value: string, options?: RequestOptions): Promise<KeyValue> {
+    return this.putInternal(key, value, undefined, options);
+  }
+
+  /**
+   * Atomically sets `key` to `newValue` only if its current version matches
+   * `expectedVersion`.
+   *
+   * - `expectedVersion === 0`: Creates the key only if it does not already exist.
+   * - `expectedVersion > 0`: Updates the key only if `current.version === expectedVersion`.
+   *
+   * Throws `VersionMismatchError` on HTTP 409 Conflict.
+   */
+  async compareAndSwap(
+    key: string,
+    expectedVersion: number,
+    newValue: string,
+    options?: RequestOptions,
+  ): Promise<KeyValue> {
+    if (!Number.isInteger(expectedVersion) || expectedVersion < 0) {
+      throw new BadRequestError('kairo: expectedVersion must be a non-negative integer');
+    }
+    return this.putInternal(key, newValue, expectedVersion, options);
+  }
+
+  /**
+   * Removes `key` from Kairo via Raft consensus and returns its last known metadata.
+   *
+   * Throws `KeyNotFoundError` if the key does not exist.
+   */
+  async delete(key: string, options?: RequestOptions): Promise<KeyValue> {
+    if (!key) {
+      throw new BadRequestError('kairo: key cannot be empty');
+    }
+
+    const res = await this.transport.request(
+      'POST',
+      '/delete',
+      JSON.stringify({ key }),
+      options,
+    );
+
+    if (res.status === 200) {
+      return mapKeyValue(JSON.parse(res.bodyText) as WireKeyValue);
+    }
+    if (res.status === 404) {
+      throw new KeyNotFoundError(key);
+    }
+    if (res.status === 503) {
+      if (res.bodyText.includes('no elected leader')) {
+        throw new NoLeaderError();
+      }
+      throw new KairoError(extractErrorMessage(res.bodyText), { statusCode: 503 });
+    }
+    throw new KairoError(
+      `kairo: delete failed with status ${res.status}: ${extractErrorMessage(res.bodyText)}`,
+      { statusCode: res.status },
+    );
+  }
+
+  /**
+   * Executes an Optimistic Concurrency Control (OCC) read-modify-CAS loop on `key`.
+   *
+   * 1. Reads the latest `KeyValue` via linearizable `getOrNull` (`null` if absent).
+   * 2. Calls `updateFn(current)`. Any error thrown by `updateFn` aborts immediately.
+   * 3. Proposes an atomic `compareAndSwap` using `current?.version ?? 0`.
+   * 4. On `VersionMismatchError`, sleeps with jittered backoff and retries up to `maxRetries` times.
+   */
+  async update(
+    key: string,
+    updateFn: (current: KeyValue | null) => string | Promise<string>,
+    options?: UpdateOptions,
+  ): Promise<KeyValue> {
+    if (!key) {
+      throw new BadRequestError('kairo: key cannot be empty');
+    }
+
+    const maxRetries =
+      options?.maxRetries && options.maxRetries > 0 ? options.maxRetries : DEFAULT_MAX_OCC_RETRIES;
+    const backoffMs =
+      options?.backoffMs && options.backoffMs > 0 ? options.backoffMs : DEFAULT_OCC_BACKOFF_MS;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (this.transport.isClosed()) {
+        throw new ClientClosedError();
+      }
+      if (options?.signal?.aborted) {
+        throw new KairoError('kairo: update aborted by caller', {
+          code: 'ABORTED',
+          cause: options.signal.reason,
+        });
+      }
+
+      const current = await this.getOrNull(key, options);
+      const nextValue = await updateFn(current);
+      const expectedVersion = current?.version ?? 0;
+
+      try {
+        return await this.compareAndSwap(key, expectedVersion, nextValue, options);
+      } catch (err) {
+        if (err instanceof VersionMismatchError) {
+          this.transport.stats.occRetries += 1;
+          if (attempt < maxRetries) {
+            const jitter = Math.floor(Math.random() * backoffMs);
+            await sleepWithSignal(backoffMs + jitter, options?.signal);
+            continue;
+          }
+          throw new MaxRetriesExceededError(maxRetries);
+        }
+        throw err;
+      }
+    }
+
+    throw new MaxRetriesExceededError(maxRetries);
+  }
+
+  /**
+   * Retrieves `key` and parses its string payload as JSON of type `T`.
+   * Throws `KeyNotFoundError` if the key does not exist.
+   */
+  async getJson<T = unknown>(key: string, options?: GetOptions): Promise<JsonKeyValue<T>> {
+    const kv = await this.get(key, options);
+    try {
+      return {
+        key: kv.key,
+        value: JSON.parse(kv.value) as T,
+        version: kv.version,
+        modRevision: kv.modRevision,
+      };
+    } catch (err) {
+      throw new KairoError(`kairo: failed to parse JSON value for key "${key}"`, {
+        cause: err,
+      });
+    }
+  }
+
+  /**
+   * Serializes `value` with `JSON.stringify` and writes it to `key`.
+   */
+  async putJson<T>(key: string, value: T, options?: RequestOptions): Promise<JsonKeyValue<T>> {
+    const serialized = JSON.stringify(value);
+    const kv = await this.put(key, serialized, options);
+    return {
+      key: kv.key,
+      value,
+      version: kv.version,
+      modRevision: kv.modRevision,
+    };
+  }
+
+  /**
+   * Executes an OCC read-modify-CAS loop on a JSON-encoded value of type `T`.
+   */
+  async updateJson<T>(
+    key: string,
+    updateFn: (current: JsonKeyValue<T> | null) => T | Promise<T>,
+    options?: UpdateOptions,
+  ): Promise<JsonKeyValue<T>> {
+    let lastProduced: T | undefined;
+    const kv = await this.update(
+      key,
+      async (current) => {
+        let parsedCurrent: JsonKeyValue<T> | null = null;
+        if (current !== null) {
+          try {
+            parsedCurrent = {
+              key: current.key,
+              value: JSON.parse(current.value) as T,
+              version: current.version,
+              modRevision: current.modRevision,
+            };
+          } catch (err) {
+            throw new KairoError(`kairo: failed to parse JSON value for key "${key}"`, {
+              cause: err,
+            });
+          }
+        }
+        lastProduced = await updateFn(parsedCurrent);
+        return JSON.stringify(lastProduced);
+      },
+      options,
+    );
+
+    return {
+      key: kv.key,
+      value: lastProduced as T,
+      version: kv.version,
+      modRevision: kv.modRevision,
+    };
+  }
+
+  /**
+   * Subscribes to real-time mutations on `key` (or all keys matching `key` when
+   * `{ prefix: true }` is passed) via Server-Sent Events (SSE).
+   *
+   * Returns a `WatchStream` implementing `AsyncIterable<WatchEvent>` and `AsyncDisposable`.
+   */
+  watch(key: string, options?: WatchOptions): WatchStream {
+    if (this.transport.isClosed()) {
+      throw new ClientClosedError();
+    }
+    return new WatchStream(this.transport, this, key, options);
+  }
+
+  /**
+   * Returns a snapshot of client-side resilience metrics, absorbed failures, and retries.
+   */
+  stats(): ClientStats {
+    return this.transport.snapshotStats();
+  }
+
+  /**
+   * Closes the client and cancels all active requests and streaming watches.
+   */
+  close(): void {
+    this.transport.close();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
+  }
+
+  private async putInternal(
+    key: string,
+    value: string,
+    expectedVersion?: number,
+    options?: RequestOptions,
+  ): Promise<KeyValue> {
+    if (!key) {
+      throw new BadRequestError('kairo: key cannot be empty');
+    }
+
+    const payload: Record<string, unknown> = { key, value };
+    if (expectedVersion !== undefined) {
+      payload.expected_version = expectedVersion;
+    }
+
+    const res = await this.transport.request(
+      'POST',
+      '/put',
+      JSON.stringify(payload),
+      options,
+    );
+
+    if (res.status === 200) {
+      return mapKeyValue(JSON.parse(res.bodyText) as WireKeyValue);
+    }
+    if (res.status === 409) {
+      throw new VersionMismatchError(key, expectedVersion);
+    }
+    if (res.status === 507) {
+      throw new MemoryLimitExceededError();
+    }
+    if (res.status === 503) {
+      if (res.bodyText.includes('no elected leader')) {
+        throw new NoLeaderError();
+      }
+      throw new KairoError(extractErrorMessage(res.bodyText), { statusCode: 503 });
+    }
+    throw new KairoError(
+      `kairo: put failed with status ${res.status}: ${extractErrorMessage(res.bodyText)}`,
+      { statusCode: res.status },
+    );
+  }
+}
