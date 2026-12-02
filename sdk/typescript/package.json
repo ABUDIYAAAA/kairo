@@ -1,5 +1,5 @@
 {
-  "name": "@kairo/sdk",
+  "name": "kairo-js",
   "version": "0.1.0",
   "description": "Zero-dependency TypeScript SDK for the Kairo distributed key-value storage engine",
   "license": "Apache-2.0",
@@ -45,7 +45,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/ABUDIYAAAA/kairo.git",
+    "url": "git+https://github.com/ABUDIYAAAA/kairo.git",
     "directory": "sdk/typescript"
   },
   "devDependencies": {
