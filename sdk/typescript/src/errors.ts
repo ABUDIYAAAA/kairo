@@ -24,7 +24,7 @@ export interface KairoErrorOptions {
 }
 
 /**
- * Base error class for all errors thrown by `kairo-js`.
+ * Base error class for all errors thrown by `@abudiyaaaa/kairo-js`.
  */
 export class KairoError extends Error {
   readonly code: KairoErrorCode;

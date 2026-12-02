@@ -1,6 +1,9 @@
 {
-  "name": "kairo-js",
+  "name": "@abudiyaaaa/kairo-js",
   "version": "0.1.0",
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "Zero-dependency TypeScript SDK for the Kairo distributed key-value storage engine",
   "license": "Apache-2.0",
   "type": "module",

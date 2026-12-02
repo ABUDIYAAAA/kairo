@@ -1,4 +1,4 @@
-# Kairo TypeScript SDK (`kairo-js`)
+# Kairo TypeScript SDK (`@abudiyaaaa/kairo-js`)
 
 A zero-dependency, universal TypeScript SDK for the [Kairo](https://github.com/ABUDIYAAAA/kairo) distributed key-value storage engine.
 
@@ -21,9 +21,9 @@ Works across **Node 18+**, **Bun**, **Deno**, **Cloudflare Workers / Edge**, and
 ## Installation
 
 ```bash
-pnpm add kairo-js
+pnpm add @abudiyaaaa/kairo-js
 # or
-npm install kairo-js
+npm install @abudiyaaaa/kairo-js
 ```
 
 ---
@@ -31,7 +31,7 @@ npm install kairo-js
 ## Quickstart
 
 ```ts
-import { KairoClient, KeyNotFoundError } from 'kairo-js';
+import { KairoClient, KeyNotFoundError } from '@abudiyaaaa/kairo-js';
 
 const client = new KairoClient({
   endpoints: [
@@ -84,7 +84,7 @@ const tlsClient = new KairoClient({
 ## Atomic CAS, OCC & JSON Helpers
 
 ```ts
-import { VersionMismatchError } from 'kairo-js';
+import { VersionMismatchError } from '@abudiyaaaa/kairo-js';
 
 // Create-if-not-exists (expectedVersion = 0)
 const lock = await client.compareAndSwap('locks/leader', 0, 'worker-1');
