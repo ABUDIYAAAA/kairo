@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 🔒 Report a Security Vulnerability
+    url: https://github.com/ABUDIYAAAA/kairo/security/advisories/new
+    about: Please report security issues privately through GitHub Security Advisories rather than public issues.
+  - name: 📚 API Reference & Documentation
+    url: https://github.com/ABUDIYAAAA/kairo/blob/main/docs/API.md
+    about: Browse the HTTP & SSE API reference, or open http://127.0.0.1:9001/docs when running Kairo locally.
+  - name: 🤝 Contributing Guide
+    url: https://github.com/ABUDIYAAAA/kairo/blob/main/CONTRIBUTING.md
+    about: Read our setup instructions, architecture invariants, and testing guidelines before submitting a PR.

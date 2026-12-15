@@ -1,0 +1,73 @@
+name: 🐛 Bug Report
+description: Report a bug, crash, unexpected behavior, or documentation error in Kairo.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please fill out the details below so we can reproduce and fix it quickly.
+        **Note:** If this is a security vulnerability, please do **not** open a public issue—use [GitHub Security Advisories](https://github.com/ABUDIYAAAA/kairo/security/advisories/new) instead.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Core Server / Raft Consensus (cmd/kairo, internal/raft)
+        - Storage / Snapshots / WAL (internal/storage)
+        - KV State / Watch / Memory Limits (internal/state)
+        - HTTP API / Auth (internal/api, internal/auth)
+        - Smart L7 Proxy (cmd/kairo-proxy, pkg/proxy)
+        - Go Client SDK (pkg/client)
+        - TypeScript SDK (@abudiyaaaa/kairo-js)
+        - Docker / Compose / Makefile
+        - Documentation / OpenAPI
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+      placeholder: Describe what went wrong...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal commands, curl requests, code snippet, or cluster setup to reproduce the issue.
+      placeholder: |
+        1. Run `make start`
+        2. Execute `curl ...`
+        3. Observe error...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Error Output
+      description: Please paste any logs or error messages (redact any real passwords or secrets!).
+      render: shell
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Docker version, Go / Node version, and Kairo commit or SDK version.
+      placeholder: "e.g., macOS 15, Docker 27.x, Go 1.26.0, Node 22"
+    validations:
+      required: false

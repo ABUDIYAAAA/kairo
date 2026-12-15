@@ -1,0 +1,39 @@
+name: ✨ Feature Request
+description: Suggest an improvement, new capability, SDK helper, or documentation enhancement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        We love hearing new ideas from both technical and non-technical users! Tell us about the problem you're trying to solve.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What are you trying to accomplish, and what is currently missing or difficult?
+      placeholder: "I'm trying to use Kairo for ... and it would be much easier if ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the feature, API, CLI flag, or docs improvement you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Have you considered any workarounds or alternative designs?
+
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Willingness to Contribute
+      options:
+        - label: I would be interested in helping implement this with guidance from maintainers.
