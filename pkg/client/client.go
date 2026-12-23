@@ -41,6 +41,7 @@ type clientStats struct {
 type Client struct {
 	cfg        Config
 	pool       *endpointPool
+	binPool    *binaryPool
 	transport  *http.Transport
 	httpClient *http.Client
 	stats      clientStats
@@ -70,9 +71,19 @@ func New(cfg Config) (*Client, error) {
 		ForceAttemptHTTP2:     false,
 	}
 
+	var epPool *endpointPool
+	if len(cfg.Endpoints) > 0 {
+		epPool = newEndpointPool(cfg.Endpoints)
+	}
+	var bPool *binaryPool
+	if len(cfg.BinaryEndpoints) > 0 {
+		bPool = newBinaryPool(cfg.BinaryEndpoints, cfg.Username, cfg.Password, cfg.DialTimeout, cfg.RequestTimeout)
+	}
+
 	c := &Client{
-		cfg:  cfg,
-		pool: newEndpointPool(cfg.Endpoints),
+		cfg:       cfg,
+		pool:      epPool,
+		binPool:   bPool,
 		transport: transport,
 		httpClient: &http.Client{
 			Transport: transport,
@@ -102,6 +113,9 @@ func (c *Client) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
 		close(c.closeCh)
 		c.transport.CloseIdleConnections()
+		if c.binPool != nil {
+			_ = c.binPool.Close()
+		}
 	}
 	return nil
 }

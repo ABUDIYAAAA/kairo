@@ -307,21 +307,30 @@ func (h *WatcherHub) Publish(ev WatchEvent) {
 		h.currentRev = ev.ModRevision
 	}
 
-	// 2. Collect matching watchers
+	// 2. Fast-path exit when no watchers are registered (zero allocations/map lookups)
+	if len(h.allWatchers) == 0 {
+		return
+	}
+
+	// Collect matching watchers
 	var targets []*Watcher
 
 	// Exact watchers
-	if group, ok := h.exactWatchers[ev.Key]; ok {
-		for _, w := range group {
-			targets = append(targets, w)
+	if len(h.exactWatchers) > 0 {
+		if group, ok := h.exactWatchers[ev.Key]; ok {
+			for _, w := range group {
+				targets = append(targets, w)
+			}
 		}
 	}
 
 	// Prefix watchers (strings.HasPrefix)
-	for prefixKey, group := range h.prefixWatchers {
-		if strings.HasPrefix(ev.Key, prefixKey) {
-			for _, w := range group {
-				targets = append(targets, w)
+	if len(h.prefixWatchers) > 0 {
+		for prefixKey, group := range h.prefixWatchers {
+			if strings.HasPrefix(ev.Key, prefixKey) {
+				for _, w := range group {
+					targets = append(targets, w)
+				}
 			}
 		}
 	}

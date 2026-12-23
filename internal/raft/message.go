@@ -118,4 +118,11 @@ type Ready struct {
 
 	// Messages to send over the network to peers.
 	Messages []Message
+
+	// QuorumAck is true when a majority of voters have confirmed this leader in the current term
+	// (used to renew the monotonic Leader Lease for zero-RTT linearizable reads).
+	QuorumAck bool
+
+	// CommitIndex is the leader's commitIndex at the time Ready was created.
+	CommitIndex uint64
 }

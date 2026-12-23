@@ -149,6 +149,14 @@ test-all:
 	@echo "Running all tests in Docker..."
 	docker run --rm -v "$$(PWD)":/src -w /src golang:alpine go test -v -count=1 ./internal/... ./pkg/... ./cmd/...
 
+# Run full test suite locally with race detector
+test-race:
+	go test -race -count=1 ./internal/... ./pkg/... ./cmd/... ./tests/...
+
+# Run performance benchmark suite
+bench:
+	go test -bench=. -benchmem -benchtime=2s ./tests -run=^$$
+
 # Run Testcontainers end-to-end integration suite (spins up real Docker containers)
 test-containers: build
 	@echo "Running Testcontainers integration suite..."

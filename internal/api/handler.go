@@ -15,14 +15,34 @@ import (
 	"github.com/ABUDIYAAAA/kairo/internal/storage"
 )
 
+type errorResponse struct {
+	Error string `json:"error"`
+}
+
+type getResponse struct {
+	Key         string `json:"key"`
+	Value       string `json:"value"`
+	Version     uint64 `json:"version"`
+	ModRevision uint64 `json:"mod_revision"`
+}
+
+type mutResponse struct {
+	Status      string `json:"status"`
+	Key         string `json:"key"`
+	Value       string `json:"value"`
+	Version     uint64 `json:"version"`
+	ModRevision uint64 `json:"mod_revision"`
+}
+
 func writeJSON(w http.ResponseWriter, status int, payload any) {
+	b, _ := json.Marshal(payload)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	_, _ = w.Write(b)
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
+	writeJSON(w, status, errorResponse{Error: msg})
 }
 
 // NewHandler creates an http.Handler that routes client requests to a RaftServer instance.
@@ -188,11 +208,11 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 			}
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"key":          key,
-			"value":        item.Value,
-			"version":      item.Version,
-			"mod_revision": item.ModRevision,
+		writeJSON(w, http.StatusOK, getResponse{
+			Key:         key,
+			Value:       item.Value,
+			Version:     item.Version,
+			ModRevision: item.ModRevision,
 		})
 	})
 
@@ -224,12 +244,12 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 			}
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status":       "ok",
-			"key":          req.Key,
-			"value":        item.Value,
-			"version":      item.Version,
-			"mod_revision": item.ModRevision,
+		writeJSON(w, http.StatusOK, mutResponse{
+			Status:      "ok",
+			Key:         req.Key,
+			Value:       item.Value,
+			Version:     item.Version,
+			ModRevision: item.ModRevision,
 		})
 	})
 
@@ -257,12 +277,12 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 			}
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status":       "deleted",
-			"key":          req.Key,
-			"value":        item.Value,
-			"version":      item.Version,
-			"mod_revision": item.ModRevision,
+		writeJSON(w, http.StatusOK, mutResponse{
+			Status:      "deleted",
+			Key:         req.Key,
+			Value:       item.Value,
+			Version:     item.Version,
+			ModRevision: item.ModRevision,
 		})
 	})
 
@@ -514,11 +534,13 @@ func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
 
 	metadataMiddleware := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if rs != nil {
-			w.Header().Set("X-Kairo-Leader-Id", strconv.Itoa(rs.Leader()))
-			w.Header().Set("X-Kairo-Term", strconv.FormatUint(rs.Term(), 10))
-			w.Header().Set("X-Kairo-Conf-Rev", strconv.FormatUint(rs.ConfRev(), 10))
-			if rs.Role() == state.Leader {
-				w.Header().Set("X-Kairo-Active-Peers", rs.ActivePeersHeader())
+			meta := rs.Meta()
+			hdr := w.Header()
+			hdr.Set("X-Kairo-Leader-Id", strconv.Itoa(meta.LeaderID))
+			hdr.Set("X-Kairo-Term", strconv.FormatUint(meta.Term, 10))
+			hdr.Set("X-Kairo-Conf-Rev", strconv.FormatUint(meta.ConfRev, 10))
+			if meta.Role == state.Leader {
+				hdr.Set("X-Kairo-Active-Peers", meta.ActivePeersHeader)
 			}
 		}
 		mux.ServeHTTP(w, r)

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -32,8 +33,13 @@ type Credentials struct {
 
 // Manager enforces mandatory authentication and persists credentials to volume storage.
 type Manager struct {
-	creds Credentials
-	path  string
+	creds          Credentials
+	path           string
+	expectedHeader []byte
+}
+
+func makeExpectedHeader(user, pass string) []byte {
+	return []byte("Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass)))
 }
 
 // InitOrLoadCredentials checks dataDir for an existing auth.json file.
@@ -57,8 +63,9 @@ func InitOrLoadCredentials(dataDir, envUser, envPass string) (*Manager, error) {
 		if err := json.Unmarshal(data, &existing); err == nil && existing.Username != "" && existing.Password != "" {
 			existing.Source = "persisted"
 			return &Manager{
-				creds: existing,
-				path:  authPath,
+				creds:          existing,
+				path:           authPath,
+				expectedHeader: makeExpectedHeader(existing.Username, existing.Password),
 			}, nil
 		}
 	}
@@ -95,8 +102,9 @@ func InitOrLoadCredentials(dataDir, envUser, envPass string) (*Manager, error) {
 	}
 
 	return &Manager{
-		creds: creds,
-		path:  authPath,
+		creds:          creds,
+		path:           authPath,
+		expectedHeader: makeExpectedHeader(creds.Username, creds.Password),
 	}, nil
 }
 
@@ -115,6 +123,7 @@ func NewStaticManager(username, password string) *Manager {
 			CreatedAt: time.Now().UTC(),
 			Source:    "static",
 		},
+		expectedHeader: makeExpectedHeader(username, password),
 	}
 }
 
@@ -152,8 +161,8 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		user, pass, ok := r.BasicAuth()
-		if !ok || !m.Verify(user, pass) {
+		authHdr := r.Header.Get("Authorization")
+		if len(authHdr) != len(m.expectedHeader) || subtle.ConstantTimeCompare([]byte(authHdr), m.expectedHeader) != 1 {
 			w.Header().Set("WWW-Authenticate", `Basic realm="kairo"`)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)

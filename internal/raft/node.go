@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ABUDIYAAAA/kairo/internal/state"
 	"github.com/ABUDIYAAAA/kairo/internal/storage"
@@ -11,9 +12,20 @@ import (
 
 var ErrStopped = errors.New("raft: node stopped")
 
+type nodeSnapshot struct {
+	role        state.Role
+	term        uint64
+	lead        int
+	commitIndex uint64
+	applied     uint64
+	lastIndex   uint64
+	confRev     uint64
+}
+
 // Node represents a Raft node powered by the pure state machine,
 // coordinating event delivery via channels, matching etcd/raft's Node architecture.
 type Node struct {
+	id     int
 	raft   *Raft
 	recvC  chan Message
 	tickC  chan struct{}
@@ -22,29 +34,67 @@ type Node struct {
 	stopCh chan struct{}
 	wg     sync.WaitGroup
 	mu     sync.RWMutex
+	snap   atomic.Pointer[nodeSnapshot]
 }
 
 // StartNode launches the event-loop goroutine for a pure Raft state machine.
 func StartNode(c Config) *Node {
 	r := NewRaft(c)
 	n := &Node{
+		id:     c.ID,
 		raft:   r,
-		recvC:  make(chan Message, 4096),
+		recvC:  make(chan Message, 16384),
 		tickC:  make(chan struct{}, 128),
 		readyC: make(chan Ready),
 		advC:   make(chan struct{}),
 		stopCh: make(chan struct{}),
 	}
+	n.publishSnapshotLocked()
 
 	n.wg.Add(1)
 	go n.run()
 	return n
 }
 
+func (n *Node) publishSnapshotLocked() {
+	n.snap.Store(&nodeSnapshot{
+		role:        n.raft.Role(),
+		term:        n.raft.Term(),
+		lead:        n.raft.Lead(),
+		commitIndex: n.raft.CommitIndex(),
+		applied:     n.raft.Applied(),
+		lastIndex:   n.raft.LastIndex(),
+		confRev:     n.raft.ConfRev(),
+	})
+}
+
 func (n *Node) run() {
 	defer n.wg.Done()
 
 	for {
+		// Always sweep queued incoming messages BEFORE building Ready so proposals
+		// that arrived during disk fsync are coalesced into the very next WAL batch.
+		drained := false
+		for i := 0; i < 2048; i++ {
+			select {
+			case m := <-n.recvC:
+				if !drained {
+					n.mu.Lock()
+					n.raft.SetDeferBroadcast(true)
+					drained = true
+				}
+				_ = n.raft.Step(m)
+			default:
+				i = 2048
+			}
+		}
+		if drained {
+			n.raft.FlushBroadcast()
+			n.raft.SetDeferBroadcast(false)
+			n.publishSnapshotLocked()
+			n.mu.Unlock()
+		}
+
 		var readyC chan Ready
 		var rd Ready
 
@@ -62,20 +112,25 @@ func (n *Node) run() {
 		case <-n.tickC:
 			n.mu.Lock()
 			n.raft.Tick()
+			n.publishSnapshotLocked()
 			n.mu.Unlock()
 
 		case m := <-n.recvC:
 			n.mu.Lock()
+			n.raft.SetDeferBroadcast(true)
 			_ = n.raft.Step(m)
-			// Opportunistic batching of queued messages to maximize throughput
-			for i := 0; i < 256; i++ {
+			// Aggressive opportunistic batching of queued messages to maximize throughput
+			for i := 0; i < 2048; i++ {
 				select {
 				case nextM := <-n.recvC:
 					_ = n.raft.Step(nextM)
 				default:
-					i = 256
+					i = 2048
 				}
 			}
+			n.raft.FlushBroadcast()
+			n.raft.SetDeferBroadcast(false)
+			n.publishSnapshotLocked()
 			n.mu.Unlock()
 
 		case readyC <- rd:
@@ -84,6 +139,7 @@ func (n *Node) run() {
 			case <-n.advC:
 				n.mu.Lock()
 				n.raft.Advance()
+				n.publishSnapshotLocked()
 				n.mu.Unlock()
 			case <-n.stopCh:
 				return
@@ -134,57 +190,41 @@ func (n *Node) Stop() {
 	n.wg.Wait()
 }
 
-// Role returns current role.
+// Role returns current role (lock-free).
 func (n *Node) Role() state.Role {
-	n.mu.RLock()
-	defer n.mu.RUnlock()
-	return n.raft.Role()
+	return n.snap.Load().role
 }
 
-// Term returns current term.
+// Term returns current term (lock-free).
 func (n *Node) Term() uint64 {
-	n.mu.RLock()
-	defer n.mu.RUnlock()
-	return n.raft.Term()
+	return n.snap.Load().term
 }
 
-// Lead returns current leader ID.
+// Lead returns current leader ID (lock-free).
 func (n *Node) Lead() int {
-	n.mu.RLock()
-	defer n.mu.RUnlock()
-	return n.raft.Lead()
+	return n.snap.Load().lead
 }
 
-// CommitIndex returns the highest committed log index known.
+// CommitIndex returns the highest committed log index known (lock-free).
 func (n *Node) CommitIndex() uint64 {
-	n.mu.RLock()
-	defer n.mu.RUnlock()
-	return n.raft.CommitIndex()
+	return n.snap.Load().commitIndex
 }
 
-// Applied returns the highest applied log index.
+// Applied returns the highest applied log index (lock-free).
 func (n *Node) Applied() uint64 {
-	n.mu.RLock()
-	defer n.mu.RUnlock()
-	return n.raft.Applied()
+	return n.snap.Load().applied
 }
 
-// LastIndex returns the last log entry index in the state machine.
+// LastIndex returns the last log entry index in the state machine (lock-free).
 func (n *Node) LastIndex() uint64 {
-	n.mu.RLock()
-	defer n.mu.RUnlock()
-	return n.raft.LastIndex()
+	return n.snap.Load().lastIndex
 }
 
-// Propose submits a log entry payload to be replicated across the Raft cluster.
+// Propose submits a log entry payload to be replicated across the Raft cluster (lock-free).
 func (n *Node) Propose(data []byte) error {
-	n.mu.RLock()
-	id := n.raft.ID()
-	n.mu.RUnlock()
-
 	return n.Step(Message{
 		Type:    MsgProp,
-		From:    id,
+		From:    n.id,
 		Entries: []storage.LogEntry{{Data: data}},
 	})
 }
@@ -193,18 +233,15 @@ func (n *Node) Propose(data []byte) error {
 func (n *Node) CompactLog(meta storage.SnapshotMeta, data []byte) {
 	n.mu.Lock()
 	n.raft.CompactLog(meta, data)
+	n.publishSnapshotLocked()
 	n.mu.Unlock()
 }
 
 // ReadIndex submits a request context to obtain a confirmed linearizable commitIndex (Raft §8).
 func (n *Node) ReadIndex(ctx []byte) error {
-	n.mu.RLock()
-	id := n.raft.ID()
-	n.mu.RUnlock()
-
 	return n.Step(Message{
 		Type:    MsgReadIndex,
-		From:    id,
+		From:    n.id,
 		Entries: []storage.LogEntry{{Data: ctx}},
 	})
 }
@@ -215,13 +252,9 @@ func (n *Node) ProposeConfChange(cc storage.ConfChange) error {
 	if err != nil {
 		return err
 	}
-	n.mu.RLock()
-	id := n.raft.ID()
-	n.mu.RUnlock()
-
 	return n.Step(Message{
 		Type:    MsgProp,
-		From:    id,
+		From:    n.id,
 		Entries: []storage.LogEntry{{Type: storage.EntryConfChange, Data: data}},
 	})
 }
@@ -230,7 +263,9 @@ func (n *Node) ProposeConfChange(cc storage.ConfChange) error {
 func (n *Node) ApplyConfChange(cc storage.ConfChange) (storage.ConfState, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.raft.ApplyConfChange(cc)
+	cs, err := n.raft.ApplyConfChange(cc)
+	n.publishSnapshotLocked()
+	return cs, err
 }
 
 // ConfState returns the current cluster membership configuration.
@@ -240,11 +275,9 @@ func (n *Node) ConfState() storage.ConfState {
 	return n.raft.ConfState()
 }
 
-// ConfRev returns the monotonic configuration change revision counter.
+// ConfRev returns the monotonic configuration change revision counter (lock-free).
 func (n *Node) ConfRev() uint64 {
-	n.mu.RLock()
-	defer n.mu.RUnlock()
-	return n.raft.ConfRev()
+	return n.snap.Load().confRev
 }
 
 // IsLearnerCaughtUp checks whether a learner is ready for promotion to voter.

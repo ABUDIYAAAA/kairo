@@ -3,19 +3,21 @@ package proxy
 import (
 	"bytes"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
 
 // Router handles path-based L7 routing across the Kairo cluster.
 type Router struct {
-	tracker      *ClusterTracker
-	authUser     string
-	authPassword string
+	tracker        *ClusterTracker
+	authUser       string
+	authPassword   string
+	expectedHeader []byte
 }
 
 // NewRouter creates a new L7 reverse proxy router with auth credentials (defaults to kairo / kairo-secret).
@@ -29,9 +31,10 @@ func NewRouter(tracker *ClusterTracker, auth ...string) *Router {
 		pass = auth[1]
 	}
 	return &Router{
-		tracker:      tracker,
-		authUser:     user,
-		authPassword: pass,
+		tracker:        tracker,
+		authUser:       user,
+		authPassword:   pass,
+		expectedHeader: []byte("Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))),
 	}
 }
 
@@ -48,9 +51,9 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Simple Auth verification (Always enabled)
-	user, pass, ok := r.BasicAuth()
-	if !ok || subtle.ConstantTimeCompare([]byte(user), []byte(rt.authUser)) != 1 || subtle.ConstantTimeCompare([]byte(pass), []byte(rt.authPassword)) != 1 {
+	// Zero-alloc constant-time Auth verification (Always enabled)
+	authHdr := r.Header.Get("Authorization")
+	if len(authHdr) != len(rt.expectedHeader) || subtle.ConstantTimeCompare([]byte(authHdr), rt.expectedHeader) != 1 {
 		w.Header().Set("WWW-Authenticate", `Basic realm="kairo"`)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
@@ -90,9 +93,15 @@ func (rt *Router) routeWatch(w http.ResponseWriter, r *http.Request) {
 	rt.proxyToNode(w, r, node)
 }
 
-// routeGet routes GET operations across healthy followers/learners (falling back to leader).
+// routeGet routes stale reads to followers and linearizable reads directly to the Leader (0-RTT Leader Leases).
 func (rt *Router) routeGet(w http.ResponseWriter, r *http.Request) {
-	node := rt.tracker.PickForLinearRead()
+	q := r.URL.Query()
+	var node *Node
+	if q.Get("stale") == "true" || q.Get("consistent") == "false" {
+		node = rt.tracker.PickForStaleRead()
+	} else {
+		node = rt.tracker.PickForLinearRead()
+	}
 	if node == nil {
 		http.Error(w, `{"error":"no healthy nodes available for read"}`, http.StatusServiceUnavailable)
 		return
@@ -138,34 +147,71 @@ func (rt *Router) routeMutation(w http.ResponseWriter, r *http.Request) {
 }
 
 func (rt *Router) executeWithLeaderFailover(w http.ResponseWriter, r *http.Request, leader *Node, body []byte) {
-	rec := newResponseRecorder()
-	r.Body = io.NopCloser(bytes.NewReader(body))
-
-	rp := newReverseProxy(leader.URL, rt.tracker.IngestMetadata, func(_ http.ResponseWriter, _ *http.Request, err error) {
-		rec.headerErr = err
-	})
-
-	rp.ServeHTTP(rec, r)
-
-	// If leader succeeded (not 503 Service Unavailable and no connection error)
-	if rec.headerErr == nil && rec.statusCode != http.StatusServiceUnavailable {
-		rec.copyTo(w)
+	resp, err := rt.roundTripToNode(r, leader, body)
+	if err == nil && resp.StatusCode != http.StatusServiceUnavailable {
+		if leaderID, term, confRev, activePeers, ok := parseMetadataHeaders(resp.Header); ok {
+			rt.tracker.IngestMetadata(leaderID, term, confRev, activePeers)
+		}
+		copyResponse(w, resp)
+		return
+	}
+	if resp != nil {
+		// Drain body if we're going to retry, otherwise keep for fallback
+		if newLeader := rt.refreshNewLeader(r, leader.GetID()); newLeader != nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			newLeader.TotalRequests.Add(1)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			rt.proxyToNode(w, r, newLeader)
+			return
+		}
+		copyResponse(w, resp)
 		return
 	}
 
-	// Leader might have stepped down; refresh cluster topology and retry once
-	rt.tracker.Refresh(r.Context())
-	newLeader := rt.tracker.Leader()
-
-	if newLeader != nil && newLeader.GetID() != leader.GetID() {
+	// Transport error: refresh topology and retry once on new leader
+	if newLeader := rt.refreshNewLeader(r, leader.GetID()); newLeader != nil {
 		newLeader.TotalRequests.Add(1)
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		rt.proxyToNode(w, r, newLeader)
 		return
 	}
+	http.Error(w, `{"error":"leader unavailable"}`, http.StatusBadGateway)
+}
 
-	// If no new leader or same leader still failing, flush original recorded response
-	rec.copyTo(w)
+func (rt *Router) refreshNewLeader(r *http.Request, oldLeaderID int) *Node {
+	rt.tracker.Refresh(r.Context())
+	newLeader := rt.tracker.Leader()
+	if newLeader != nil && newLeader.GetID() != oldLeaderID {
+		return newLeader
+	}
+	return nil
+}
+
+func (rt *Router) roundTripToNode(r *http.Request, node *Node, body []byte) (*http.Response, error) {
+	outURL := *node.URL
+	outURL.Path = r.URL.Path
+	outURL.RawQuery = r.URL.RawQuery
+
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	outReq.Header = r.Header.Clone()
+	outReq.Header.Set("X-Forwarded-Host", r.Host)
+	outReq.Header.Set("X-Kairo-Proxied-By", "kairo-proxy")
+	outReq.ContentLength = int64(len(body))
+	return upstreamTransport.RoundTrip(outReq)
+}
+
+func copyResponse(w http.ResponseWriter, resp *http.Response) {
+	defer resp.Body.Close()
+	dst := w.Header()
+	for k, vals := range resp.Header {
+		dst[k] = vals
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
 }
 
 func (rt *Router) routeDefault(w http.ResponseWriter, r *http.Request) {
@@ -183,7 +229,7 @@ func (rt *Router) routeDefault(w http.ResponseWriter, r *http.Request) {
 }
 
 func (rt *Router) proxyToNode(w http.ResponseWriter, r *http.Request, node *Node) {
-	w.Header().Set("X-Kairo-Target-Node", fmt.Sprintf("%d", node.GetID()))
+	w.Header().Set("X-Kairo-Target-Node", strconv.Itoa(node.GetID()))
 	w.Header().Set("X-Kairo-Target-Role", node.GetRole())
 
 	node.ReverseProxy.ServeHTTP(w, r)

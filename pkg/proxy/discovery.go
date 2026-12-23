@@ -12,8 +12,16 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+type metaSnapshot struct {
+	leaderID    int
+	term        uint64
+	confRev     uint64
+	activePeers string
+}
 
 // StatusResponse matches the JSON structure returned by Kairo's /status endpoint.
 type StatusResponse struct {
@@ -28,9 +36,14 @@ type ClusterTracker struct {
 	mu           sync.RWMutex
 	nodes        []*Node
 	httpClient   *http.Client
+	sseClient    *http.Client // Dedicated client with Timeout: 0 for long-lived SSE event streams
 	pollInterval time.Duration
 	authUser     string
 	authPassword string
+
+	// Lock-free hot-path caches
+	lastMeta   atomic.Pointer[metaSnapshot]
+	leaderNode atomic.Pointer[Node]
 
 	stopCh chan struct{}
 	doneCh chan struct{}
@@ -67,6 +80,9 @@ func NewClusterTracker(endpoints []string, pollInterval time.Duration, auth ...s
 		authPassword: pass,
 		httpClient: &http.Client{
 			Timeout: 1 * time.Second,
+		},
+		sseClient: &http.Client{
+			Timeout: 0, // Persistent SSE stream must not time out every 1s
 		},
 		stopCh: make(chan struct{}),
 		doneCh: make(chan struct{}),
@@ -220,7 +236,16 @@ func (ct *ClusterTracker) upsertNodeLocked(id int, addr string, leaderID int, so
 }
 
 // IngestMetadata dynamically updates routing state from piggybacked response headers.
-func (ct *ClusterTracker) IngestMetadata(leaderID int, _ uint64, _ uint64, activePeers string) {
+// Uses a lock-free fast path when topology metadata has not changed.
+func (ct *ClusterTracker) IngestMetadata(leaderID int, term uint64, confRev uint64, activePeers string) {
+	if last := ct.lastMeta.Load(); last != nil &&
+		last.leaderID == leaderID &&
+		last.term == term &&
+		last.confRev == confRev &&
+		last.activePeers == activePeers {
+		return
+	}
+
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
 
@@ -239,6 +264,14 @@ func (ct *ClusterTracker) IngestMetadata(leaderID int, _ uint64, _ uint64, activ
 			ct.upsertNodeLocked(id, parts[1], leaderID, "metadata")
 		}
 	}
+
+	ct.refreshLeaderCacheLocked()
+	ct.lastMeta.Store(&metaSnapshot{
+		leaderID:    leaderID,
+		term:        term,
+		confRev:     confRev,
+		activePeers: activePeers,
+	})
 }
 
 func (ct *ClusterTracker) runEventStream() {
@@ -275,7 +308,7 @@ func (ct *ClusterTracker) runEventStream() {
 			req.SetBasicAuth(ct.authUser, ct.authPassword)
 		}
 
-		resp, err := ct.httpClient.Do(req)
+		resp, err := ct.sseClient.Do(req)
 		if err != nil || resp.StatusCode != http.StatusOK {
 			if resp != nil {
 				_ = resp.Body.Close()
@@ -363,30 +396,56 @@ func (ct *ClusterTracker) handleClusterEvent(ev clusterEventPayload) {
 	}
 }
 
-// Leader returns the current healthy Leader node, or nil if none found.
-func (ct *ClusterTracker) Leader() *Node {
-	ct.mu.RLock()
-	defer ct.mu.RUnlock()
-
-	// 1. First look for node explicitly reporting Leader
+func (ct *ClusterTracker) refreshLeaderCacheLocked() {
 	for _, n := range ct.nodes {
 		if n.IsLeader() {
-			return n
+			ct.leaderNode.Store(n)
+			return
 		}
 	}
-
-	// 2. Fallback: find node matching LeaderID reported by healthy nodes
 	for _, n := range ct.nodes {
 		leaderID := n.GetLeaderID()
 		if n.IsHealthy() && leaderID > 0 {
 			for _, candidate := range ct.nodes {
 				if candidate.IsHealthy() && candidate.GetID() == leaderID {
+					ct.leaderNode.Store(candidate)
+					return
+				}
+			}
+		}
+	}
+	ct.leaderNode.Store(nil)
+}
+
+// Leader returns the current healthy Leader node (lock-free fast path), or nil if none found.
+func (ct *ClusterTracker) Leader() *Node {
+	if cached := ct.leaderNode.Load(); cached != nil && cached.IsLeader() {
+		return cached
+	}
+
+	ct.mu.RLock()
+	defer ct.mu.RUnlock()
+
+	for _, n := range ct.nodes {
+		if n.IsLeader() {
+			ct.leaderNode.Store(n)
+			return n
+		}
+	}
+
+	for _, n := range ct.nodes {
+		leaderID := n.GetLeaderID()
+		if n.IsHealthy() && leaderID > 0 {
+			for _, candidate := range ct.nodes {
+				if candidate.IsHealthy() && candidate.GetID() == leaderID {
+					ct.leaderNode.Store(candidate)
 					return candidate
 				}
 			}
 		}
 	}
 
+	ct.leaderNode.Store(nil)
 	return nil
 }
 
@@ -426,9 +485,11 @@ func (ct *ClusterTracker) PickForStaleRead() *Node {
 }
 
 // PickForLinearRead selects a healthy node to serve linearizable reads.
-// With Ongaro §6.4.1 Follower ReadIndex implemented, followers can safely serve linearizable reads.
-// We prefer non-leaders to preserve leader bandwidth for mutations, falling back to leader.
+// Routes directly to the Leader to exploit zero-RTT Leader Leases (falling back to followers if no leader).
 func (ct *ClusterTracker) PickForLinearRead() *Node {
+	if leader := ct.Leader(); leader != nil {
+		return leader
+	}
 	return ct.pickNonLeaderOrAny(func(n *Node) int64 { return n.ActiveReads.Load() })
 }
 

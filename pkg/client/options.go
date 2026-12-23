@@ -11,8 +11,8 @@ const (
 	DefaultProxyPort      = "8999"
 	defaultDialTimeout    = 2 * time.Second
 	defaultRequestTimeout = 5 * time.Second
-	defaultMaxIdleConns   = 100
-	defaultMaxConnsHost   = 32
+	defaultMaxIdleConns   = 512
+	defaultMaxConnsHost   = 256
 	defaultIdleTimeout    = 90 * time.Second
 	defaultRetryAttempts  = 3
 	defaultRetryBackoff   = 50 * time.Millisecond
@@ -24,6 +24,10 @@ const (
 type Config struct {
 	// Endpoints is a slice of Kairo node HTTP base URLs (e.g. []string{"http://127.0.0.1:8001", "kairo://127.0.0.1:8999"}).
 	Endpoints []string
+
+	// BinaryEndpoints is an optional slice of Kairo multiplexed binary TCP addresses (e.g. []string{"127.0.0.1:9101"}).
+	// When set, Get/Put/Delete automatically use the pipelined binary TCP protocol.
+	BinaryEndpoints []string
 
 	// Username for Kairo authentication.
 	Username string
@@ -57,7 +61,7 @@ type Config struct {
 }
 
 func (c *Config) setDefaultsAndValidate() error {
-	if len(c.Endpoints) == 0 {
+	if len(c.Endpoints) == 0 && len(c.BinaryEndpoints) == 0 {
 		return errors.New("kairo: at least one endpoint URL must be provided in Config")
 	}
 

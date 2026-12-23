@@ -51,7 +51,16 @@ type Raft struct {
 	// Volatile state on leaders
 	nextIndex  map[int]uint64
 	matchIndex map[int]uint64
+	inflight   map[int]int // Pipelined in-flight AppendEntries count per peer
 	votes      map[int]bool
+
+	// Batching & pipelining state
+	deferBroadcast   bool
+	pendingBroadcast bool
+
+	// Leader Lease quorum ACK tracking (Raft §6.4.1)
+	leaseAcks   map[int]bool
+	quorumAcked bool
 
 	// Membership configuration tracking (Ongaro §4.1 / etcd semantics)
 	pendingConfIndex uint64 // Highest uncommitted EntryConfChange index
@@ -75,16 +84,23 @@ type Raft struct {
 	// Tracking soft state transitions
 	lastSoftState SoftState
 
-	// ReadIndex tracking (Raft §8, Ongaro §6.4)
-	readStates       []ReadState
-	readIndexPending map[string]*readIndexTracker
+	// Batched ReadIndex tracking (Raft §8, Ongaro §6.4)
+	readStates           []ReadState
+	readBatchInFlight    bool
+	readBatchIndex       uint64
+	readBatchAcks        map[int]bool
+	readBatchWaiters     []readWaiter
+	nextReadBatchWaiters []readWaiter
 }
 
-type readIndexTracker struct {
-	index uint64
-	ctx   []byte
-	from  int
-	acks  map[int]bool
+const (
+	maxAppendEntriesPerMsg = 512
+	maxInflightPerPeer     = 64
+)
+
+type readWaiter struct {
+	ctx  []byte
+	from int
 }
 
 // Config defines the setup parameters for a pure Raft state machine.
@@ -150,12 +166,14 @@ func NewRaft(c Config) *Raft {
 		lastApplied:        snapIdx,
 		nextIndex:          make(map[int]uint64),
 		matchIndex:         make(map[int]uint64),
+		inflight:           make(map[int]int),
+		leaseAcks:          make(map[int]bool),
 		votes:              make(map[int]bool),
 		minElectionTimeout: c.ElectionTimeout,
 		heartbeatTimeout:   c.HeartbeatTimeout,
 		preVote:            c.PreVote,
 		confRev:            1,
-		readIndexPending:   make(map[string]*readIndexTracker),
+		readBatchAcks:      make(map[int]bool),
 	}
 
 	r.resetRandomElectionTimeout(c.ElectionTimeout)
@@ -386,6 +404,15 @@ func (r *Raft) Step(m Message) error {
 
 	case MsgBeat:
 		if r.role == state.Leader {
+			// Reset lease ACK tracking for this new heartbeat round
+			clear(r.leaseAcks)
+			if !r.learners[r.id] {
+				r.leaseAcks[r.id] = true
+			}
+			// Reset stale inflight counters on heartbeat so stalled peers recover
+			for p := range r.inflight {
+				r.inflight[p] = 0
+			}
 			r.bcastAppend()
 		}
 
@@ -445,7 +472,11 @@ func (r *Raft) Step(m Message) error {
 			}
 			r.matchIndex[r.id] = r.lastIndex()
 			r.maybeCommit()
-			r.bcastAppend()
+			if r.deferBroadcast {
+				r.pendingBroadcast = true
+			} else {
+				r.bcastAppend()
+			}
 		}
 
 	case MsgVote:
@@ -602,45 +633,95 @@ func (r *Raft) Step(m Message) error {
 
 	case MsgAppResp:
 		if r.role == state.Leader && m.Term == r.currentTerm {
-			// Record heartbeat ACK for ReadIndex quorum confirmation (§8, Ongaro §6.4)
+			// Update Leader Lease quorum confirmation
+			if r.voters[m.From] {
+				r.leaseAcks[m.From] = true
+			}
 			majority := r.voterQuorum()
-			for reqKey, tracker := range r.readIndexPending {
-				tracker.acks[m.From] = true
+			if r.termAt(r.commitIndex) == r.currentTerm {
+				leaseCount := 0
+				if !r.learners[r.id] && !r.removed {
+					leaseCount = 1
+				}
+				for peer := range r.leaseAcks {
+					if peer != r.id && r.voters[peer] {
+						leaseCount++
+					}
+				}
+				if leaseCount >= majority {
+					r.quorumAcked = true
+				}
+			}
+
+			// Batched ReadIndex quorum confirmation (§8, Ongaro §6.4): O(W) instead of O(W * P)
+			if r.readBatchInFlight {
+				r.readBatchAcks[m.From] = true
 				ackCount := 0
-				for ackPeer, acked := range tracker.acks {
+				for ackPeer, acked := range r.readBatchAcks {
 					if acked && (ackPeer == r.id || r.voters[ackPeer]) {
 						ackCount++
 					}
 				}
 				if ackCount >= majority {
-					if tracker.from == r.id {
-						r.readStates = append(r.readStates, ReadState{Index: tracker.index, RequestCtx: tracker.ctx})
-					} else {
-						r.send(Message{
-							To:      tracker.from,
-							From:    r.id,
-							Type:    MsgReadIndexResp,
-							Index:   tracker.index,
-							Entries: []storage.LogEntry{{Data: tracker.ctx}},
-						})
+					for _, w := range r.readBatchWaiters {
+						if w.from == r.id {
+							r.readStates = append(r.readStates, ReadState{Index: r.readBatchIndex, RequestCtx: w.ctx})
+						} else {
+							r.send(Message{
+								To:      w.from,
+								From:    r.id,
+								Type:    MsgReadIndexResp,
+								Index:   r.readBatchIndex,
+								Entries: []storage.LogEntry{{Data: w.ctx}},
+							})
+						}
 					}
-					delete(r.readIndexPending, reqKey)
+					r.readBatchWaiters = r.readBatchWaiters[:0]
+					r.readBatchInFlight = false
+					// Immediately promote queued next-batch reads if any
+					if len(r.nextReadBatchWaiters) > 0 {
+						r.readBatchWaiters, r.nextReadBatchWaiters = r.nextReadBatchWaiters, r.readBatchWaiters[:0]
+						r.readBatchIndex = r.commitIndex
+						clear(r.readBatchAcks)
+						r.readBatchAcks[r.id] = true
+						r.readBatchInFlight = true
+						if r.deferBroadcast {
+							r.pendingBroadcast = true
+						} else {
+							r.bcastAppend()
+						}
+					}
 				}
 			}
 
 			if m.Reject {
-				// Follower rejected, backtrack nextIndex
+				// Follower rejected: reset pipelining window and backtrack nextIndex
+				r.inflight[m.From] = 0
 				if r.nextIndex[m.From] > 1 {
 					r.nextIndex[m.From] = min(m.Index+1, r.nextIndex[m.From]-1)
 				}
+				if r.nextIndex[m.From] < 1 {
+					r.nextIndex[m.From] = 1
+				}
 				r.sendAppendTo(m.From)
 			} else {
-				// Success, update matchIndex and nextIndex
-				r.matchIndex[m.From] = m.Index
-				r.nextIndex[m.From] = m.Index + 1
+				if r.inflight[m.From] > 0 {
+					r.inflight[m.From]--
+				}
+				if m.Index > r.matchIndex[m.From] {
+					r.matchIndex[m.From] = m.Index
+				}
+				if m.Index+1 > r.nextIndex[m.From] {
+					r.nextIndex[m.From] = m.Index + 1
+				}
 
 				// Check quorum commit (§5.3, §5.4)
 				r.maybeCommit()
+
+				// Pipeline next chunk immediately if follower is still behind
+				if r.nextIndex[m.From] <= r.lastIndex() {
+					r.sendAppendTo(m.From)
+				}
 			}
 		}
 
@@ -656,7 +737,6 @@ func (r *Raft) Step(m Message) error {
 			return nil
 		}
 		reqCtx := m.Entries[0].Data
-		reqKey := string(reqCtx)
 
 		// Raft §8 / Ongaro §6.4: Leader must have committed an entry in its current term
 		// before serving read-only requests.
@@ -673,13 +753,25 @@ func (r *Raft) Step(m Message) error {
 			return nil
 		}
 
-		r.readIndexPending[reqKey] = &readIndexTracker{
-			index: r.commitIndex,
-			ctx:   reqCtx,
-			from:  m.From,
-			acks:  map[int]bool{r.id: true},
+		w := readWaiter{ctx: reqCtx, from: m.From}
+		if !r.readBatchInFlight {
+			r.readBatchInFlight = true
+			r.readBatchIndex = r.commitIndex
+			clear(r.readBatchAcks)
+			r.readBatchAcks[r.id] = true
+			r.readBatchWaiters = append(r.readBatchWaiters[:0], w)
+			if r.deferBroadcast {
+				r.pendingBroadcast = true
+			} else {
+				r.bcastAppend()
+			}
+		} else if r.readBatchIndex == r.commitIndex {
+			// Coalesce into active batch at the exact same commitIndex
+			r.readBatchWaiters = append(r.readBatchWaiters, w)
+		} else {
+			// Commit index advanced; queue for next batch to preserve strict linearizability
+			r.nextReadBatchWaiters = append(r.nextReadBatchWaiters, w)
 		}
-		r.bcastAppend()
 
 	case MsgReadIndexResp:
 		if len(m.Entries) > 0 {
@@ -763,7 +855,14 @@ func (r *Raft) maybeCommit() {
 
 		if matches >= majority {
 			r.commitIndex = n
-			r.bcastAppend()
+			if len(r.voters) == 0 {
+				r.quorumAcked = true
+			}
+			if r.deferBroadcast {
+				r.pendingBroadcast = true
+			} else {
+				r.bcastAppend()
+			}
 			break
 		}
 	}
@@ -826,6 +925,19 @@ func (r *Raft) becomePreCandidate() {
 	r.electionElapsed = 0
 }
 
+// SetDeferBroadcast controls whether proposals/commits coalesce broadcasts until FlushBroadcast.
+func (r *Raft) SetDeferBroadcast(deferBcast bool) {
+	r.deferBroadcast = deferBcast
+}
+
+// FlushBroadcast emits a single batched AppendEntries broadcast if any proposals or commits queued one.
+func (r *Raft) FlushBroadcast() {
+	if r.pendingBroadcast && r.role == state.Leader {
+		r.pendingBroadcast = false
+		r.bcastAppend()
+	}
+}
+
 func (r *Raft) bcastAppend() {
 	for _, peer := range r.AllPeers() {
 		r.sendAppendTo(peer)
@@ -833,6 +945,10 @@ func (r *Raft) bcastAppend() {
 }
 
 func (r *Raft) sendAppendTo(peer int) {
+	if r.inflight[peer] >= maxInflightPerPeer {
+		return
+	}
+
 	next := r.nextIndex[peer]
 	if next == 0 {
 		next = 1
@@ -862,7 +978,16 @@ func (r *Raft) sendAppendTo(peer int) {
 	var entriesToSend []storage.LogEntry
 	if next <= r.lastIndex() {
 		sliceStart := next - r.snapshotIndex
-		entriesToSend = append(entriesToSend, r.entries[sliceStart:]...)
+		sliceEnd := uint64(len(r.entries))
+		if sliceEnd-sliceStart > maxAppendEntriesPerMsg {
+			sliceEnd = sliceStart + maxAppendEntriesPerMsg
+		}
+		entriesToSend = make([]storage.LogEntry, sliceEnd-sliceStart)
+		copy(entriesToSend, r.entries[sliceStart:sliceEnd])
+
+		// Optimistic pipelining: advance nextIndex immediately so subsequent batches pipeline
+		r.nextIndex[peer] = next + uint64(len(entriesToSend))
+		r.inflight[peer]++
 	}
 
 	r.send(Message{
@@ -883,7 +1008,8 @@ func (r *Raft) becomeCandidate() {
 	r.votedFor = r.id
 	r.votes = map[int]bool{r.id: true}
 	r.unstableHardState = &storage.HardState{CurrentTerm: r.currentTerm, VotedFor: r.votedFor}
-	r.readIndexPending = make(map[string]*readIndexTracker)
+	r.resetReadBatch()
+	r.quorumAcked = false
 	r.electionElapsed = 0
 	r.resetRandomElectionTimeout(r.minElectionTimeout)
 }
@@ -894,9 +1020,17 @@ func (r *Raft) becomeFollower(term uint64, lead int) {
 	r.votedFor = storage.NoVote
 	r.lead = lead
 	r.unstableHardState = &storage.HardState{CurrentTerm: r.currentTerm, VotedFor: r.votedFor}
-	r.readIndexPending = make(map[string]*readIndexTracker)
+	r.resetReadBatch()
+	r.quorumAcked = false
 	r.electionElapsed = 0
 	r.resetRandomElectionTimeout(r.minElectionTimeout)
+}
+
+func (r *Raft) resetReadBatch() {
+	r.readBatchInFlight = false
+	r.readBatchWaiters = r.readBatchWaiters[:0]
+	r.nextReadBatchWaiters = r.nextReadBatchWaiters[:0]
+	clear(r.readBatchAcks)
 }
 
 func (r *Raft) becomeLeader() {
@@ -907,7 +1041,13 @@ func (r *Raft) becomeLeader() {
 	for _, peer := range r.AllPeers() {
 		r.nextIndex[peer] = lastIdx + 1
 		r.matchIndex[peer] = 0
+		r.inflight[peer] = 0
 	}
+	clear(r.leaseAcks)
+	if !r.learners[r.id] {
+		r.leaseAcks[r.id] = true
+	}
+	r.quorumAcked = false
 	r.heartbeatElapsed = 0
 
 	// Raft Paper §8: Leader appends blank entry at start of its term to establish commit boundary
@@ -1024,18 +1164,27 @@ func (r *Raft) newCommittedEntries() []storage.LogEntry {
 // HasReady returns true if there is pending state, entries, snapshot, or messages.
 func (r *Raft) HasReady() bool {
 	return len(r.msgs) > 0 || r.unstableHardState != nil || len(r.unstableEntries) > 0 ||
-		r.unstableSnapshot != nil || len(r.newCommittedEntries()) > 0 || len(r.readStates) > 0 || r.softStateChanged()
+		r.unstableSnapshot != nil || len(r.newCommittedEntries()) > 0 || len(r.readStates) > 0 ||
+		r.softStateChanged() || r.quorumAcked
 }
 
 // Ready creates the point-in-time Ready batch.
 func (r *Raft) Ready() Ready {
+	committed := r.newCommittedEntries()
+	var committedCopy []storage.LogEntry
+	if len(committed) > 0 {
+		committedCopy = make([]storage.LogEntry, len(committed))
+		copy(committedCopy, committed)
+	}
 	rd := Ready{
 		HardState:        r.unstableHardState,
 		Entries:          r.unstableEntries,
 		Snapshot:         r.unstableSnapshot,
-		CommittedEntries: r.newCommittedEntries(),
+		CommittedEntries: committedCopy,
 		ReadStates:       r.readStates,
 		Messages:         r.msgs,
+		QuorumAck:        r.quorumAcked,
+		CommitIndex:      r.commitIndex,
 	}
 	if r.softStateChanged() {
 		rd.SoftState = &SoftState{Lead: r.lead, Role: r.role}
@@ -1051,6 +1200,7 @@ func (r *Raft) Advance() {
 	r.unstableSnapshot = nil
 	r.readStates = nil
 	r.msgs = nil
+	r.quorumAcked = false
 	r.lastApplied = r.commitIndex
 }
 

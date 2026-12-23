@@ -12,27 +12,33 @@ import (
 )
 
 const (
-	logFileName          = "raft.log"
-	stateFileName        = "state.json"
+	stateFileName        = "state.bin"
 	snapshotMetaFileName = "snapshot.meta"
 	snapshotDataFileName = "snapshot.dat"
 )
 
-// FileStorage is a disk-backed, crash-recoverable, synchronous implementation of Storage.
-// All writes to the log, snapshot, and state files are immediately flushed to physical disk via fsync
-// before returning, ensuring strict adherence to the Raft persistence invariants.
+// FileStorage is a disk-backed, crash-recoverable, synchronous segmented WAL implementation of Storage.
+// All writes to the log, snapshot, and state files are flushed to physical disk via fsync
+// before returning, ensuring strict adherence to Raft persistence invariants while batching
+// into a single Write + Sync syscall per Append call and performing O(1) segment-unlink compaction.
 type FileStorage struct {
 	mu sync.RWMutex
 
-	dir     string
-	logFile *os.File
+	dir             string
+	maxSegmentBytes int64
+
+	segments  []*walSegment
+	activeSeg *walSegment
 
 	// entries stores in-memory cached entries for O(1) reads.
 	// entries[0] is the sentinel / snapshot baseline entry (Index: baseIndex, Term: baseTerm).
 	entries []LogEntry
 
-	// offsets tracks the byte offset in logFile where each entry begins.
-	offsets []int64
+	// locs tracks the segment ID and byte offset where each entry begins.
+	locs []entryLocation
+
+	// Reusable scratch buffer for single-Write batched WAL encoding (zero allocs per Append).
+	writeBuf []byte
 
 	// state tracks persistent Raft state (currentTerm, votedFor).
 	state HardState
@@ -41,17 +47,26 @@ type FileStorage struct {
 	snapshotMeta *SnapshotMeta
 }
 
-// OpenFileStorage creates or opens a FileStorage in the specified directory.
+// OpenFileStorage creates or opens a segmented WAL FileStorage in the specified directory.
 func OpenFileStorage(dir string) (*FileStorage, error) {
+	return openFileStorageWithSegmentSize(dir, defaultSegmentBytes)
+}
+
+func openFileStorageWithSegmentSize(dir string, maxSegmentBytes int64) (*FileStorage, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create storage directory %s: %w", dir, err)
 	}
+	if maxSegmentBytes <= 0 {
+		maxSegmentBytes = defaultSegmentBytes
+	}
 
 	fs := &FileStorage{
-		dir:     dir,
-		entries: []LogEntry{{Index: 0, Term: 0, Data: nil}},
-		offsets: []int64{0},
-		state:   HardState{CurrentTerm: 0, VotedFor: NoVote},
+		dir:             dir,
+		maxSegmentBytes: maxSegmentBytes,
+		entries:         []LogEntry{{Index: 0, Term: 0, Data: nil}},
+		locs:            []entryLocation{{segID: 0, offset: 0}},
+		writeBuf:        make([]byte, 0, 64*1024),
+		state:           HardState{CurrentTerm: 0, VotedFor: NoVote},
 	}
 
 	// 1. Recover HardState (currentTerm, votedFor)
@@ -64,20 +79,24 @@ func OpenFileStorage(dir string) (*FileStorage, error) {
 		return nil, fmt.Errorf("failed to recover snapshot meta: %w", err)
 	}
 
-	// 3. Open log file and recover entries
-	logPath := filepath.Join(dir, logFileName)
-	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_RDWR, 0644)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open log file %s: %w", logPath, err)
-	}
-	fs.logFile = f
-
-	if err := fs.recoverLog(); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("failed to recover log: %w", err)
+	// 3. Recover all WAL segments in order
+	if err := fs.recoverSegments(); err != nil {
+		fs.closeSegmentsLocked()
+		return nil, fmt.Errorf("failed to recover WAL segments: %w", err)
 	}
 
 	return fs, nil
+}
+
+func (fs *FileStorage) closeSegmentsLocked() {
+	for _, seg := range fs.segments {
+		if seg.file != nil {
+			_ = seg.file.Close()
+			seg.file = nil
+		}
+	}
+	fs.segments = nil
+	fs.activeSeg = nil
 }
 
 func (fs *FileStorage) recoverState() error {
@@ -89,12 +108,16 @@ func (fs *FileStorage) recoverState() error {
 	if err != nil {
 		return err
 	}
-
-	var state HardState
-	if err := json.Unmarshal(data, &state); err != nil {
-		return fmt.Errorf("failed to unmarshal state: %w", err)
+	if len(data) != 20 {
+		return fmt.Errorf("corrupt state file length: %d", len(data))
 	}
-	fs.state = state
+	storedCRC := binary.LittleEndian.Uint32(data[0:4])
+	if crc32.Checksum(data[4:], crc32cTable) != storedCRC {
+		return fmt.Errorf("corrupt state file checksum")
+	}
+	term := binary.LittleEndian.Uint64(data[4:12])
+	votedFor := int(int64(binary.LittleEndian.Uint64(data[12:20])))
+	fs.state = HardState{CurrentTerm: term, VotedFor: votedFor}
 	return nil
 }
 
@@ -114,7 +137,6 @@ func (fs *FileStorage) recoverSnapshotMeta() error {
 	}
 
 	fs.snapshotMeta = &meta
-	// Sentinel at entries[0] becomes the snapshot baseline
 	fs.entries[0] = LogEntry{
 		Index: meta.LastIncludedIndex,
 		Term:  meta.LastIncludedTerm,
@@ -123,83 +145,164 @@ func (fs *FileStorage) recoverSnapshotMeta() error {
 	return nil
 }
 
-func (fs *FileStorage) recoverLog() error {
-	if _, err := fs.logFile.Seek(0, io.SeekStart); err != nil {
+func (fs *FileStorage) recoverSegments() error {
+	ids, err := listSegmentIDs(fs.dir)
+	if err != nil {
 		return err
 	}
 
-	var validOffset int64 = 0
+	if len(ids) == 0 {
+		seg, err := openWALSegment(fs.dir, 1)
+		if err != nil {
+			return err
+		}
+		fs.segments = []*walSegment{seg}
+		fs.activeSeg = seg
+		return nil
+	}
+
+	baseIndex := fs.entries[0].Index
 	lenBuf := make([]byte, 4)
 
-	for {
-		_, err := io.ReadFull(fs.logFile, lenBuf)
-		if err == io.EOF {
-			break
-		}
+	for segIdx, id := range ids {
+		seg, err := openWALSegment(fs.dir, id)
 		if err != nil {
-			return fs.truncateFileTo(validOffset)
+			return err
+		}
+		if _, err := seg.file.Seek(0, io.SeekStart); err != nil {
+			_ = seg.file.Close()
+			return err
 		}
 
-		totalLen := binary.BigEndian.Uint32(lenBuf)
-		if totalLen < 24 {
-			return fs.truncateFileTo(validOffset)
+		var validOffset int64 = 0
+		torn := false
+
+		for {
+			_, err := io.ReadFull(seg.file, lenBuf)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				torn = true
+				break
+			}
+
+			payloadLen := binary.LittleEndian.Uint32(lenBuf)
+			if payloadLen < walHeaderOverhead {
+				torn = true
+				break
+			}
+
+			payload := make([]byte, payloadLen)
+			if _, err := io.ReadFull(seg.file, payload); err != nil {
+				torn = true
+				break
+			}
+
+			storedCRC := binary.LittleEndian.Uint32(payload[0:4])
+			if crc32.Checksum(payload[4:], crc32cTable) != storedCRC {
+				torn = true
+				break
+			}
+
+			index := binary.LittleEndian.Uint64(payload[4:12])
+			term := binary.LittleEndian.Uint64(payload[12:20])
+			entryType := EntryType(payload[20])
+			dataLen := binary.LittleEndian.Uint32(payload[21:25])
+
+			if uint32(len(payload[25:])) != dataLen {
+				torn = true
+				break
+			}
+
+			if seg.firstIndex == 0 {
+				seg.firstIndex = index
+			}
+			seg.lastIndex = index
+
+			if index > baseIndex {
+				expectedIndex := fs.entries[len(fs.entries)-1].Index + 1
+				if index != expectedIndex {
+					torn = true
+					break
+				}
+				var data []byte
+				if dataLen > 0 {
+					data = make([]byte, dataLen)
+					copy(data, payload[25:25+dataLen])
+				}
+				fs.locs = append(fs.locs, entryLocation{segID: id, offset: validOffset})
+				fs.entries = append(fs.entries, LogEntry{
+					Index: index,
+					Term:  term,
+					Type:  entryType,
+					Data:  data,
+				})
+			}
+
+			validOffset += 4 + int64(payloadLen)
 		}
 
-		payload := make([]byte, totalLen)
-		_, err = io.ReadFull(fs.logFile, payload)
-		if err != nil {
-			return fs.truncateFileTo(validOffset)
+		if torn {
+			if err := seg.truncateTo(validOffset); err != nil {
+				_ = seg.file.Close()
+				return err
+			}
+			// Drop any subsequent segments after a torn segment
+			for j := segIdx + 1; j < len(ids); j++ {
+				_ = os.Remove(filepath.Join(fs.dir, segmentFileName(ids[j])))
+			}
+			seg.size = validOffset
+			fs.segments = append(fs.segments, seg)
+			fs.activeSeg = seg
+			return nil
 		}
 
-		storedCRC := binary.BigEndian.Uint32(payload[0:4])
-		computedCRC := crc32.ChecksumIEEE(payload[4:])
-		if storedCRC != computedCRC {
-			return fs.truncateFileTo(validOffset)
+		if _, err := seg.file.Seek(validOffset, io.SeekStart); err != nil {
+			_ = seg.file.Close()
+			return err
 		}
-
-		index := binary.BigEndian.Uint64(payload[4:12])
-		term := binary.BigEndian.Uint64(payload[12:20])
-		dataLen := binary.BigEndian.Uint32(payload[20:24])
-
-		if uint32(len(payload[24:])) != dataLen {
-			return fs.truncateFileTo(validOffset)
-		}
-
-		expectedIndex := fs.entries[len(fs.entries)-1].Index + 1
-		if index != expectedIndex {
-			return fs.truncateFileTo(validOffset)
-		}
-
-		data := make([]byte, dataLen)
-		copy(data, payload[24:24+dataLen])
-
-		fs.offsets = append(fs.offsets, validOffset)
-		fs.entries = append(fs.entries, LogEntry{
-			Index: index,
-			Term:  term,
-			Data:  data,
-		})
-
-		validOffset += 4 + int64(totalLen)
+		seg.size = validOffset
+		fs.segments = append(fs.segments, seg)
+		fs.activeSeg = seg
 	}
 
-	if _, err := fs.logFile.Seek(validOffset, io.SeekStart); err != nil {
-		return err
+	// Keep only active segment's file handle open for writes; closed segments are read-only (already in memory)
+	for i := 0; i < len(fs.segments)-1; i++ {
+		if fs.segments[i].file != nil {
+			_ = fs.segments[i].file.Close()
+			fs.segments[i].file = nil
+		}
 	}
+
 	return nil
 }
 
-func (fs *FileStorage) truncateFileTo(offset int64) error {
-	if err := fs.logFile.Truncate(offset); err != nil {
+func (fs *FileStorage) rotateSegmentLocked() error {
+	if fs.activeSeg != nil {
+		if err := fs.activeSeg.file.Sync(); err != nil {
+			return err
+		}
+		if err := fs.activeSeg.file.Close(); err != nil {
+			return err
+		}
+		fs.activeSeg.file = nil
+	}
+
+	nextID := uint64(1)
+	if len(fs.segments) > 0 {
+		nextID = fs.segments[len(fs.segments)-1].id + 1
+	}
+	seg, err := openWALSegment(fs.dir, nextID)
+	if err != nil {
 		return err
 	}
-	if _, err := fs.logFile.Seek(offset, io.SeekStart); err != nil {
-		return err
-	}
-	return fs.logFile.Sync()
+	fs.segments = append(fs.segments, seg)
+	fs.activeSeg = seg
+	return nil
 }
 
-// Append synchronously writes one or more log entries to disk.
+// Append synchronously writes one or more log entries to disk in a single batched Write + Sync.
 func (fs *FileStorage) Append(entries ...LogEntry) error {
 	if len(entries) == 0 {
 		return nil
@@ -210,38 +313,57 @@ func (fs *FileStorage) Append(entries ...LogEntry) error {
 
 	baseIndex := fs.entries[0].Index
 
+	// Check if the first entry conflicts with existing entries and requires truncation
+	if entries[0].Index <= fs.entries[len(fs.entries)-1].Index {
+		if entries[0].Index <= baseIndex {
+			return fmt.Errorf("%w: cannot overwrite compacted index %d", ErrIndexOutOfBounds, entries[0].Index)
+		}
+		if err := fs.truncateLocked(entries[0].Index); err != nil {
+			return err
+		}
+	}
+
+	// Validate contiguity and check for internal conflicts
+	expected := fs.entries[len(fs.entries)-1].Index + 1
+	for _, e := range entries {
+		if e.Index != expected {
+			return fmt.Errorf("%w: expected index %d, got %d", ErrIndexGap, expected, e.Index)
+		}
+		expected++
+	}
+
+	// Rotate segment if active segment has exceeded maxSegmentBytes
+	if fs.activeSeg.size >= fs.maxSegmentBytes {
+		if err := fs.rotateSegmentLocked(); err != nil {
+			return fmt.Errorf("failed to rotate WAL segment: %w", err)
+		}
+	}
+
+	seg := fs.activeSeg
+	baseOffset := seg.size
+	fs.writeBuf = fs.writeBuf[:0]
+
 	for _, entry := range entries {
-		lastIdx := fs.entries[len(fs.entries)-1].Index
-
-		if entry.Index <= lastIdx {
-			if entry.Index <= baseIndex {
-				return fmt.Errorf("%w: cannot overwrite compacted index %d", ErrIndexOutOfBounds, entry.Index)
-			}
-			if err := fs.truncateLocked(entry.Index); err != nil {
-				return err
-			}
-			lastIdx = fs.entries[len(fs.entries)-1].Index
-		}
-
-		if entry.Index != lastIdx+1 {
-			return fmt.Errorf("%w: expected index %d, got %d", ErrIndexGap, lastIdx+1, entry.Index)
-		}
-
-		recordBytes := encodeEntry(entry)
-		currentOffset, err := fs.logFile.Seek(0, io.SeekCurrent)
-		if err != nil {
-			return fmt.Errorf("failed to get current file offset: %w", err)
-		}
-
-		if _, err := fs.logFile.Write(recordBytes); err != nil {
-			return fmt.Errorf("failed to write log entry %d: %w", entry.Index, err)
-		}
-
-		fs.offsets = append(fs.offsets, currentOffset)
+		recOffset := baseOffset + int64(len(fs.writeBuf))
+		fs.writeBuf = appendEncodedEntry(fs.writeBuf, entry)
+		fs.locs = append(fs.locs, entryLocation{segID: seg.id, offset: recOffset})
 		fs.entries = append(fs.entries, entry)
 	}
 
-	return fs.logFile.Sync()
+	if _, err := seg.file.Write(fs.writeBuf); err != nil {
+		return fmt.Errorf("failed to write WAL batch: %w", err)
+	}
+	if err := seg.file.Sync(); err != nil {
+		return fmt.Errorf("failed to fsync WAL batch: %w", err)
+	}
+
+	seg.size += int64(len(fs.writeBuf))
+	if seg.firstIndex == 0 {
+		seg.firstIndex = entries[0].Index
+	}
+	seg.lastIndex = entries[len(entries)-1].Index
+
+	return nil
 }
 
 // Truncate deletes all log entries from fromIndex onwards (inclusive) synchronously.
@@ -263,19 +385,59 @@ func (fs *FileStorage) truncateLocked(fromIndex uint64) error {
 	}
 
 	sliceIdx := fromIndex - baseIndex
-	offset := fs.offsets[sliceIdx]
-	if err := fs.logFile.Truncate(offset); err != nil {
-		return fmt.Errorf("failed to truncate log file at offset %d: %w", offset, err)
+	loc := fs.locs[sliceIdx]
+
+	// Find target segment
+	targetPos := -1
+	for i, seg := range fs.segments {
+		if seg.id == loc.segID {
+			targetPos = i
+			break
+		}
 	}
-	if _, err := fs.logFile.Seek(offset, io.SeekStart); err != nil {
-		return fmt.Errorf("failed to seek log file: %w", err)
-	}
-	if err := fs.logFile.Sync(); err != nil {
-		return fmt.Errorf("failed to fsync log file after truncate: %w", err)
+	if targetPos < 0 {
+		return fmt.Errorf("segment %d not found for index %d", loc.segID, fromIndex)
 	}
 
+	// Remove all segments strictly after targetPos
+	for i := len(fs.segments) - 1; i > targetPos; i-- {
+		seg := fs.segments[i]
+		if seg.file != nil {
+			_ = seg.file.Close()
+			seg.file = nil
+		}
+		_ = os.Remove(seg.path)
+	}
+	fs.segments = fs.segments[:targetPos+1]
+
+	// Ensure target segment is open for writing and truncate to loc.offset
+	targetSeg := fs.segments[targetPos]
+	if targetSeg.file == nil {
+		f, err := os.OpenFile(targetSeg.path, os.O_RDWR, 0644)
+		if err != nil {
+			return fmt.Errorf("failed to reopen segment for truncate: %w", err)
+		}
+		targetSeg.file = f
+	}
+	if err := targetSeg.truncateTo(loc.offset); err != nil {
+		return fmt.Errorf("failed to truncate segment at offset %d: %w", loc.offset, err)
+	}
+
+	fs.activeSeg = targetSeg
 	fs.entries = fs.entries[:sliceIdx]
-	fs.offsets = fs.offsets[:sliceIdx]
+	fs.locs = fs.locs[:sliceIdx]
+
+	if len(fs.entries) > 1 {
+		targetSeg.lastIndex = fs.entries[len(fs.entries)-1].Index
+		if targetSeg.lastIndex < targetSeg.firstIndex {
+			targetSeg.firstIndex = 0
+			targetSeg.lastIndex = 0
+		}
+	} else {
+		targetSeg.firstIndex = 0
+		targetSeg.lastIndex = 0
+	}
+
 	return nil
 }
 
@@ -357,23 +519,14 @@ func (fs *FileStorage) SaveState(currentTerm uint64, votedFor int) error {
 }
 
 func (fs *FileStorage) persistState(currentTerm uint64, votedFor int) error {
-	state := HardState{CurrentTerm: currentTerm, VotedFor: votedFor}
-	data, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		return err
-	}
+	var buf [20]byte
+	binary.LittleEndian.PutUint64(buf[4:12], currentTerm)
+	binary.LittleEndian.PutUint64(buf[12:20], uint64(int64(votedFor)))
+	binary.LittleEndian.PutUint32(buf[0:4], crc32.Checksum(buf[4:], crc32cTable))
 
 	tmpPath := filepath.Join(fs.dir, stateFileName+".tmp")
 	statePath := filepath.Join(fs.dir, stateFileName)
-	if err := writeAndSync(tmpPath, statePath, data); err != nil {
-		return err
-	}
-
-	if dirFile, err := os.Open(fs.dir); err == nil {
-		_ = dirFile.Sync()
-		_ = dirFile.Close()
-	}
-	return nil
+	return writeAndSync(tmpPath, statePath, buf[:])
 }
 
 // GetState returns the current persisted term and votedFor.
@@ -384,13 +537,20 @@ func (fs *FileStorage) GetState() (uint64, int, error) {
 }
 
 // SaveSnapshot persists snapshot metadata and data bytes to stable storage synchronously
-// and triggers log compaction up to meta.LastIncludedIndex.
+// and triggers O(1) segment-unlink log compaction up to meta.LastIncludedIndex.
 func (fs *FileStorage) SaveSnapshot(meta SnapshotMeta, data []byte) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	// 1. Write snapshot metadata atomically
-	metaBytes, err := json.MarshalIndent(meta, "", "  ")
+	// 1. Write snapshot data atomically first so metadata never points to missing data
+	tmpData := filepath.Join(fs.dir, snapshotDataFileName+".tmp")
+	finalData := filepath.Join(fs.dir, snapshotDataFileName)
+	if err := writeAndSync(tmpData, finalData, data); err != nil {
+		return fmt.Errorf("failed to write snapshot data: %w", err)
+	}
+
+	// 2. Write snapshot metadata atomically
+	metaBytes, err := json.Marshal(meta)
 	if err != nil {
 		return err
 	}
@@ -400,16 +560,9 @@ func (fs *FileStorage) SaveSnapshot(meta SnapshotMeta, data []byte) error {
 		return fmt.Errorf("failed to write snapshot meta: %w", err)
 	}
 
-	// 2. Write snapshot data atomically
-	tmpData := filepath.Join(fs.dir, snapshotDataFileName+".tmp")
-	finalData := filepath.Join(fs.dir, snapshotDataFileName)
-	if err := writeAndSync(tmpData, finalData, data); err != nil {
-		return fmt.Errorf("failed to write snapshot data: %w", err)
-	}
-
 	fs.snapshotMeta = &meta
 
-	// 3. Compact log up to meta.LastIncludedIndex
+	// 3. O(1) log compaction up to meta.LastIncludedIndex
 	return fs.compactLocked(meta.LastIncludedIndex, meta.LastIncludedTerm)
 }
 
@@ -469,6 +622,8 @@ func (fs *FileStorage) Compact(compactIndex uint64) error {
 	return fs.compactLocked(compactIndex, compactTerm)
 }
 
+// compactLocked trims in-memory entries and unlinks fully-compacted WAL segments in O(1)
+// without rewriting the active segment.
 func (fs *FileStorage) compactLocked(compactIndex, compactTerm uint64) error {
 	baseIndex := fs.entries[0].Index
 	if compactIndex <= baseIndex {
@@ -477,91 +632,76 @@ func (fs *FileStorage) compactLocked(compactIndex, compactTerm uint64) error {
 
 	lastIdx := fs.entries[len(fs.entries)-1].Index
 	var retained []LogEntry
+	var retainedLocs []entryLocation
 	if compactIndex < lastIdx {
-		retained = fs.entries[compactIndex-baseIndex+1:]
+		start := compactIndex - baseIndex + 1
+		retained = make([]LogEntry, len(fs.entries[start:]))
+		copy(retained, fs.entries[start:])
+		retainedLocs = make([]entryLocation, len(fs.locs[start:]))
+		copy(retainedLocs, fs.locs[start:])
 	}
-
-	// Create new compacted log file
-	compactPath := filepath.Join(fs.dir, logFileName+".compact")
-	f, err := os.OpenFile(compactPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	if err != nil {
-		return fmt.Errorf("failed to open compact log: %w", err)
-	}
-
-	newOffsets := []int64{0}
-	var currentOffset int64 = 0
-
-	for _, entry := range retained {
-		recordBytes := encodeEntry(entry)
-		if _, err := f.Write(recordBytes); err != nil {
-			_ = f.Close()
-			return err
-		}
-		newOffsets = append(newOffsets, currentOffset)
-		currentOffset += int64(len(recordBytes))
-	}
-
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-
-	// Close old log file and replace atomically
-	if fs.logFile != nil {
-		_ = fs.logFile.Close()
-	}
-
-	finalLogPath := filepath.Join(fs.dir, logFileName)
-	if err := os.Rename(compactPath, finalLogPath); err != nil {
-		return fmt.Errorf("failed to swap compacted log: %w", err)
-	}
-
-	// Reopen active log file
-	reopened, err := os.OpenFile(finalLogPath, os.O_RDWR|os.O_APPEND, 0644)
-	if err != nil {
-		return fmt.Errorf("failed to reopen compacted log: %w", err)
-	}
-	fs.logFile = reopened
 
 	// Update in-memory entries: entries[0] becomes the new baseline sentinel
 	newEntries := make([]LogEntry, 1+len(retained))
 	newEntries[0] = LogEntry{Index: compactIndex, Term: compactTerm}
 	copy(newEntries[1:], retained)
 
+	newLocs := make([]entryLocation, 1+len(retainedLocs))
+	copy(newLocs[1:], retainedLocs)
+
 	fs.entries = newEntries
-	fs.offsets = newOffsets
+	fs.locs = newLocs
+
+	// Unlink all closed segments whose lastIndex <= compactIndex
+	kept := fs.segments[:0]
+	for _, seg := range fs.segments {
+		if seg != fs.activeSeg && seg.lastIndex > 0 && seg.lastIndex <= compactIndex {
+			if seg.file != nil {
+				_ = seg.file.Close()
+				seg.file = nil
+			}
+			_ = os.Remove(seg.path)
+			continue
+		}
+		kept = append(kept, seg)
+	}
+	fs.segments = kept
+
+	// If even the active segment is completely compacted (no retained entries) and non-empty,
+	// rotate to a fresh segment and unlink the old one to reclaim disk space immediately.
+	if len(retained) == 0 && fs.activeSeg != nil && fs.activeSeg.size > 0 {
+		oldSeg := fs.activeSeg
+		if err := fs.rotateSegmentLocked(); err != nil {
+			return err
+		}
+		_ = os.Remove(oldSeg.path)
+		// Drop oldSeg from fs.segments
+		pruned := fs.segments[:0]
+		for _, s := range fs.segments {
+			if s != oldSeg {
+				pruned = append(pruned, s)
+			}
+		}
+		fs.segments = pruned
+	}
+
 	return nil
 }
 
-// Close closes the underlying log file handle.
+// Close flushes and closes the active WAL segment handle.
 func (fs *FileStorage) Close() error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	if fs.logFile != nil {
-		_ = fs.logFile.Sync()
-		err := fs.logFile.Close()
-		fs.logFile = nil
-		return err
+	var firstErr error
+	if fs.activeSeg != nil && fs.activeSeg.file != nil {
+		if err := fs.activeSeg.file.Sync(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if err := fs.activeSeg.file.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		fs.activeSeg.file = nil
 	}
-	return nil
-}
-
-func encodeEntry(e LogEntry) []byte {
-	dataLen := len(e.Data)
-	payloadLen := 4 + 8 + 8 + 4 + dataLen
-	buf := make([]byte, 4+payloadLen)
-
-	binary.BigEndian.PutUint32(buf[0:4], uint32(payloadLen))
-	binary.BigEndian.PutUint64(buf[8:16], e.Index)
-	binary.BigEndian.PutUint64(buf[16:24], e.Term)
-	binary.BigEndian.PutUint32(buf[24:28], uint32(dataLen))
-	copy(buf[28:], e.Data)
-
-	checksum := crc32.ChecksumIEEE(buf[8:])
-	binary.BigEndian.PutUint32(buf[4:8], checksum)
-	return buf
+	return firstErr
 }

@@ -10,7 +10,40 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/ABUDIYAAAA/kairo/internal/wire"
 )
+
+type putRequestPayload struct {
+	Key             string  `json:"key"`
+	Value           string  `json:"value"`
+	ExpectedVersion *uint64 `json:"expected_version,omitempty"`
+}
+
+type deleteRequestPayload struct {
+	Key string `json:"key"`
+}
+
+func decodeBinaryKV(key string, status byte, payload []byte) (*KeyValue, error) {
+	switch status {
+	case wire.StatusOK:
+		val, ver, modRev, err := wire.DecodeItemResp(payload)
+		if err != nil {
+			return nil, err
+		}
+		return &KeyValue{Key: key, Value: val, Version: ver, ModRevision: modRev}, nil
+	case wire.StatusNotFound:
+		return nil, ErrKeyNotFound
+	case wire.StatusNotLeader:
+		return nil, ErrNoLeader
+	case wire.StatusVersionMismatch:
+		return nil, ErrVersionMismatch
+	case wire.StatusMemoryLimit:
+		return nil, ErrMemoryLimitExceeded
+	default:
+		return nil, errors.New(string(payload))
+	}
+}
 
 // Get retrieves the current value and metadata for the specified key.
 // By default, Get performs a strictly linearizable read confirmed by a quorum of nodes
@@ -23,6 +56,14 @@ func (c *Client) Get(ctx context.Context, key string, opts ...GetOption) (*KeyVa
 	var options GetOptions
 	for _, opt := range opts {
 		opt(&options)
+	}
+
+	if c.binPool != nil {
+		st, resp, err := c.binPool.do(ctx, wire.OpGet, wire.EncodeGetReq(key, options.Stale))
+		if err != nil {
+			return nil, err
+		}
+		return decodeBinaryKV(key, st, resp)
 	}
 
 	params := url.Values{}
@@ -109,15 +150,19 @@ func (c *Client) putInternal(ctx context.Context, key, value string, expectedVer
 		return nil, errors.New("kairo: key cannot be empty")
 	}
 
-	payload := map[string]any{
-		"key":   key,
-		"value": value,
-	}
-	if expectedVersion != nil {
-		payload["expected_version"] = *expectedVersion
+	if c.binPool != nil {
+		st, resp, err := c.binPool.do(ctx, wire.OpPut, wire.EncodePutReq(key, value, expectedVersion))
+		if err != nil {
+			return nil, err
+		}
+		return decodeBinaryKV(key, st, resp)
 	}
 
-	reqBytes, err := json.Marshal(payload)
+	reqBytes, err := json.Marshal(putRequestPayload{
+		Key:             key,
+		Value:           value,
+		ExpectedVersion: expectedVersion,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("kairo: failed to encode Put request: %w", err)
 	}
@@ -158,7 +203,15 @@ func (c *Client) Delete(ctx context.Context, key string) (*KeyValue, error) {
 		return nil, errors.New("kairo: key cannot be empty")
 	}
 
-	reqBytes, err := json.Marshal(map[string]string{"key": key})
+	if c.binPool != nil {
+		st, resp, err := c.binPool.do(ctx, wire.OpDelete, wire.EncodeDeleteReq(key))
+		if err != nil {
+			return nil, err
+		}
+		return decodeBinaryKV(key, st, resp)
+	}
+
+	reqBytes, err := json.Marshal(deleteRequestPayload{Key: key})
 	if err != nil {
 		return nil, fmt.Errorf("kairo: failed to encode Delete request: %w", err)
 	}

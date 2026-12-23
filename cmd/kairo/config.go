@@ -14,16 +14,17 @@ var trailingDigitsRegex = regexp.MustCompile(`[-_](\d+)$|^[a-zA-Z]+(\d+)$`)
 
 // Config holds the fully resolved configuration for a Kairo Raft Node.
 type Config struct {
-	NodeID       int
-	Addr         string
-	ClientAddr   string
-	ClusterSize  int
-	Peers        map[int]string
-	DataDir      string
-	LogLevel     string
-	LogFormat    string
-	PreVote      bool
-	PeerTemplate string
+	NodeID         int
+	Addr           string
+	ClientAddr     string
+	BinaryAddr     string
+	ClusterSize    int
+	Peers          map[int]string
+	DataDir        string
+	LogLevel       string
+	LogFormat      string
+	PreVote        bool
+	PeerTemplate   string
 	MaxMemoryBytes int64
 	EvictionPolicy string
 }
@@ -33,6 +34,7 @@ type ConfigFlags struct {
 	ID             int
 	Addr           string
 	ClientAddr     string
+	BinaryAddr     string
 	ClusterSize    int
 	Peers          string
 	DataDir        string
@@ -67,6 +69,7 @@ func ResolveConfig(flags ConfigFlags) (Config, error) {
 	cfg := Config{
 		Addr:         "0.0.0.0:8000",
 		ClientAddr:   "0.0.0.0:9000",
+		BinaryAddr:   "0.0.0.0:9100",
 		LogLevel:     "info",
 		LogFormat:    "text",
 		PreVote:      true,
@@ -116,11 +119,16 @@ func ResolveConfig(flags ConfigFlags) (Config, error) {
 		cfg.Addr = env
 	}
 
-	// 5. Client HTTP Address
+	// 5. Client HTTP Address & Binary TCP Address
 	if flags.ClientAddr != "" {
 		cfg.ClientAddr = flags.ClientAddr
 	} else if env := os.Getenv("KAIRO_CLIENT_ADDR"); env != "" {
 		cfg.ClientAddr = env
+	}
+	if flags.BinaryAddr != "" {
+		cfg.BinaryAddr = flags.BinaryAddr
+	} else if env := os.Getenv("KAIRO_BINARY_ADDR"); env != "" {
+		cfg.BinaryAddr = env
 	}
 
 	// 6. Peers mapping

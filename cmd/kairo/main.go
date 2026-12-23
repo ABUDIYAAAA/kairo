@@ -20,6 +20,7 @@ import (
 	"github.com/ABUDIYAAAA/kairo/internal/raft"
 	"github.com/ABUDIYAAAA/kairo/internal/storage"
 	"github.com/ABUDIYAAAA/kairo/internal/transport"
+	"github.com/ABUDIYAAAA/kairo/internal/wire"
 )
 
 func parsePeers(peersStr string) (map[int]string, error) {
@@ -73,8 +74,10 @@ func setupLogger(levelStr, formatStr string) {
 
 func startClientHTTP(addr string, rs *raft.RaftServer, authMgr *auth.Manager) *http.Server {
 	server := &http.Server{
-		Addr:    addr,
-		Handler: api.NewHandler(rs, authMgr),
+		Addr:              addr,
+		Handler:           api.NewHandler(rs, authMgr),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	go func() {
@@ -100,6 +103,7 @@ func main() {
 	nodeID := flag.Int("id", 0, "Unique Node ID (e.g. 1, 2, 3; defaults to KAIRO_ID or trailing digits in hostname)")
 	addr := flag.String("addr", "", "Internal Raft peer address to listen on (host:port; defaults to KAIRO_ADDR or 0.0.0.0:8000)")
 	clientAddr := flag.String("client-addr", "", "Outside client port/address for HTTP KV traffic (defaults to KAIRO_CLIENT_ADDR or 0.0.0.0:9000)")
+	binaryAddr := flag.String("binary-addr", "", "Outside client port/address for multiplexed binary TCP KV traffic (defaults to KAIRO_BINARY_ADDR or 0.0.0.0:9100)")
 	clusterSize := flag.Int("cluster-size", 0, "Number of nodes in the cluster (e.g. 3, 5; auto-computes peers if unset)")
 	peersStr := flag.String("peers", "", "Comma-separated peer mappings (e.g. '2=kairo-2:8000,3=kairo-3:8000')")
 	peerTemplate := flag.String("peer-template", "", "Template for auto-derived peer addresses (default: 'kairo-%d:8000')")
@@ -117,6 +121,7 @@ func main() {
 		ID:             *nodeID,
 		Addr:           *addr,
 		ClientAddr:     *clientAddr,
+		BinaryAddr:     *binaryAddr,
 		ClusterSize:    *clusterSize,
 		Peers:          *peersStr,
 		PeerTemplate:   *peerTemplate,
@@ -195,7 +200,17 @@ func main() {
 		slog.String("auth_file", authMgr.Path()),
 	)
 
-	// 6. Start HTTP client server for linearizable KV operations
+	// 6. Start HTTP & Binary TCP client servers for linearizable KV operations
+	if cfg.BinaryAddr != "" {
+		binSrv, binErr := wire.NewServer(cfg.BinaryAddr, rServer, authMgr)
+		if binErr != nil {
+			slog.Warn("failed to start binary client server", "addr", cfg.BinaryAddr, "error", binErr)
+		} else {
+			slog.Info("binary TCP client server listening", "addr", binSrv.Addr())
+			defer binSrv.Close()
+		}
+	}
+
 	httpSrv := startClientHTTP(cfg.ClientAddr, rServer, authMgr)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,12 @@ var (
 	ErrTimeout = errors.New("raft: proposal timed out")
 )
 
+const (
+	defaultSnapshotThreshold = 10000
+	defaultLeaseDuration     = 200 * time.Millisecond
+	maxPeerInflightRPCs      = 16
+)
+
 type proposalResult struct {
 	item state.Item
 	err  error
@@ -28,6 +35,11 @@ type proposalResult struct {
 type proposalState struct {
 	ch         chan proposalResult
 	submitTime time.Time
+}
+
+type clientPropKey struct {
+	clientID string
+	seqNum   uint64
 }
 
 type readIndexResponse struct {
@@ -46,6 +58,22 @@ type readResult struct {
 	err  error
 }
 
+type applyBatch struct {
+	entries  []storage.LogEntry
+	snapshot *Snapshot
+}
+
+// ServerMeta is an immutable point-in-time snapshot of hot-path node metadata,
+// served lock-free via atomic.Pointer to HTTP/binary middleware.
+type ServerMeta struct {
+	NodeID            int
+	Role              state.Role
+	Term              uint64
+	LeaderID          int
+	ConfRev           uint64
+	ActivePeersHeader string
+}
+
 // ClusterEvent represents a real-time topology or health change notification.
 type ClusterEvent struct {
 	Type     string            `json:"type"` // "peer_health", "conf_change", "leader_change", "init"
@@ -60,23 +88,24 @@ type ClusterEvent struct {
 
 // ServerConfig configures the Raft cluster node runner.
 type ServerConfig struct {
-	ID                int
-	Addr              string
-	Peers             map[int]string // PeerID -> Address (Voters)
-	Learners          map[int]string // PeerID -> Address (Learners, optional)
-	Storage           storage.Storage
-	Transport         transport.Transport
-	KVStore           *state.KVStore
-	SnapshotThreshold uint64        // Number of entries before triggering compaction; 0 defaults to 100
-	ProposeTimeout    time.Duration // Max duration for proposals/linearizable reads before returning ErrTimeout (defaults to 500ms)
-	DisablePreVote    bool          // If true, disables the Raft §9.6 Pre-Vote protocol (defaults to false / enabled)
-	MaxMemoryBytes    int64         // Maximum in-memory footprint for KV store (0 = unlimited)
-	EvictionPolicy    string        // Eviction policy: "reject" (default) or "lru"
+	ID                 int
+	Addr               string
+	Peers              map[int]string // PeerID -> Address (Voters)
+	Learners           map[int]string // PeerID -> Address (Learners, optional)
+	Storage            storage.Storage
+	Transport          transport.Transport
+	KVStore            *state.KVStore
+	SnapshotThreshold  uint64        // Number of entries before triggering compaction; 0 defaults to 10000
+	ProposeTimeout     time.Duration // Max duration for proposals/linearizable reads before returning ErrTimeout (defaults to 500ms)
+	DisablePreVote     bool          // If true, disables the Raft §9.6 Pre-Vote protocol (defaults to false / enabled)
+	DisableLeaderLease bool          // If true, disables zero-RTT Leader Leases and forces batched ReadIndex
+	MaxMemoryBytes     int64         // Maximum in-memory footprint for KV store (0 = unlimited)
+	EvictionPolicy     string        // Eviction policy: "reject" (default) or "lru"
 }
 
 // RaftServer coordinates I/O (disk persistence and network transport)
 // around the pure Raft state machine, Node event loop, and state machine (KV store),
-// implementing the exact etcd/raft Ready-processing architecture.
+// implementing a pipelined, parallel-fsync, async-apply etcd/raft Ready architecture.
 type RaftServer struct {
 	id    int
 	addr  string
@@ -87,18 +116,33 @@ type RaftServer struct {
 	transport transport.Transport
 	kv        *state.KVStore
 
-	snapshotThreshold uint64
-	proposeTimeout    time.Duration
-	lastSnapshotIndex uint64
-	lastApplied       uint64
+	snapshotThreshold  uint64
+	proposeTimeout     time.Duration
+	disableLeaderLease bool
+	lastSnapshotIndex  atomic.Uint64
+	lastApplied        atomic.Uint64
+	snapshotting       atomic.Bool
+	compactMu          sync.Mutex
 
-	// Pending RPC channels for synchronous net/rpc reply matching
-	mu           sync.Mutex
-	pendingVotes map[int]chan transport.RequestVoteReply
-	pendingApps  map[int]chan transport.AppendEntriesReply
-	pendingSnaps map[int]chan transport.InstallSnapshotReply
-	proposals    map[string]*proposalState
-	reqSeq       uint64
+	// Leader Lease state (lock-free fast path for linearizable reads)
+	leaseUntilNano atomic.Int64
+	leaseCommitIdx atomic.Uint64
+
+	// Lock-free metadata snapshot for HTTP/binary middleware
+	meta atomic.Pointer[ServerMeta]
+
+	// Pending RPC channels for reply matching (FIFO slices support pipelined AppendEntries)
+	mu              sync.Mutex
+	pendingVotes    map[int][]chan transport.RequestVoteReply
+	pendingApps     map[int][]chan transport.AppendEntriesReply
+	pendingSnaps    map[int][]chan transport.InstallSnapshotReply
+	anonProposals   map[uint64]*proposalState
+	clientProposals map[clientPropKey]*proposalState
+	confProposals   map[uint64]*proposalState
+	reqSeq          atomic.Uint64
+
+	// Async apply channel
+	applyCh chan applyBatch
 
 	// Internal consensus latency metrics
 	totalCommits    atomic.Uint64
@@ -109,11 +153,11 @@ type RaftServer struct {
 	maxApplyNs      atomic.Uint64
 
 	// ReadIndex tracking for linearizable reads (Raft §8, Ongaro §6.4)
-	pendingReads map[string]chan readIndexResponse
+	pendingReads map[uint64]chan readIndexResponse
 	waitingReads []*readWaitReq
-	readSeq      uint64
+	readSeq      atomic.Uint64
 
-	// Dedicated FIFO worker queues per peer for in-order RPC delivery
+	// Dedicated FIFO worker queues per peer for pipelined RPC delivery
 	peerChans map[int]chan Message
 
 	// Leader heartbeat tracking & topology events
@@ -121,8 +165,8 @@ type RaftServer struct {
 	eventSubscribers map[chan ClusterEvent]struct{}
 
 	// Throttle logging for periodic heartbeats
-	lastHeartbeatLog time.Time
-	lastLeaderId     int
+	lastHeartbeatLog atomic.Int64
+	lastLeaderId     atomic.Int64
 
 	stopCh chan struct{}
 	wg     sync.WaitGroup
@@ -210,7 +254,7 @@ func NewRaftServer(cfg ServerConfig) (*RaftServer, error) {
 
 	threshold := cfg.SnapshotThreshold
 	if threshold == 0 {
-		threshold = 100
+		threshold = defaultSnapshotThreshold
 	}
 
 	proposeTimeout := cfg.ProposeTimeout
@@ -227,31 +271,36 @@ func NewRaftServer(cfg ServerConfig) (*RaftServer, error) {
 	}
 
 	s := &RaftServer{
-		id:                cfg.ID,
-		addr:              cfg.Addr,
-		peers:             allPeers,
-		node:              node,
-		storage:           cfg.Storage,
-		transport:         tr,
-		kv:                kv,
-		snapshotThreshold: threshold,
-		proposeTimeout:    proposeTimeout,
-		lastSnapshotIndex: snapIdx,
-		lastApplied:       snapIdx,
-		pendingVotes:      make(map[int]chan transport.RequestVoteReply),
-		pendingApps:       make(map[int]chan transport.AppendEntriesReply),
-		pendingSnaps:      make(map[int]chan transport.InstallSnapshotReply),
-		proposals:         make(map[string]*proposalState),
-		pendingReads:      make(map[string]chan readIndexResponse),
-		peerChans:         make(map[int]chan Message),
-		peerHealth:        make(map[int]bool),
-		eventSubscribers:  make(map[chan ClusterEvent]struct{}),
-		stopCh:            make(chan struct{}),
+		id:                 cfg.ID,
+		addr:               cfg.Addr,
+		peers:              allPeers,
+		node:               node,
+		storage:            cfg.Storage,
+		transport:          tr,
+		kv:                 kv,
+		snapshotThreshold:  threshold,
+		proposeTimeout:     proposeTimeout,
+		disableLeaderLease: cfg.DisableLeaderLease,
+		pendingVotes:       make(map[int][]chan transport.RequestVoteReply),
+		pendingApps:        make(map[int][]chan transport.AppendEntriesReply),
+		pendingSnaps:       make(map[int][]chan transport.InstallSnapshotReply),
+		anonProposals:      make(map[uint64]*proposalState),
+		clientProposals:    make(map[clientPropKey]*proposalState),
+		confProposals:      make(map[uint64]*proposalState),
+		applyCh:            make(chan applyBatch, 256),
+		pendingReads:       make(map[uint64]chan readIndexResponse),
+		peerChans:          make(map[int]chan Message),
+		peerHealth:         make(map[int]bool),
+		eventSubscribers:   make(map[chan ClusterEvent]struct{}),
+		stopCh:             make(chan struct{}),
 	}
+	s.lastSnapshotIndex.Store(snapIdx)
+	s.lastApplied.Store(snapIdx)
 
 	for pid := range allPeers {
 		s.peerHealth[pid] = true
 	}
+	s.refreshMeta()
 
 	for pid, paddr := range allPeers {
 		ch := make(chan Message, 8192)
@@ -260,10 +309,195 @@ func NewRaftServer(cfg ServerConfig) (*RaftServer, error) {
 		go s.peerSender(pid, paddr, ch)
 	}
 
-	s.wg.Add(1)
+	s.wg.Add(2)
+	go s.applyWorker()
 	go s.run()
 
 	return s, nil
+}
+
+func (s *RaftServer) refreshMeta() {
+	s.mu.Lock()
+	var b strings.Builder
+	b.WriteString(strconv.Itoa(s.id))
+	b.WriteByte('=')
+	b.WriteString(s.addr)
+	for id, addr := range s.peers {
+		if h, ok := s.peerHealth[id]; !ok || h {
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(id))
+			b.WriteByte('=')
+			b.WriteString(addr)
+		}
+	}
+	header := b.String()
+	s.mu.Unlock()
+
+	s.meta.Store(&ServerMeta{
+		NodeID:            s.id,
+		Role:              s.node.Role(),
+		Term:              s.node.Term(),
+		LeaderID:          s.node.Lead(),
+		ConfRev:           s.node.ConfRev(),
+		ActivePeersHeader: header,
+	})
+}
+
+// Meta returns a lock-free snapshot of node metadata for HTTP/binary middleware.
+func (s *RaftServer) Meta() *ServerMeta {
+	return s.meta.Load()
+}
+
+// HasValidLease returns true if this node is the leader with an active monotonic quorum lease.
+func (s *RaftServer) HasValidLease() bool {
+	until := s.leaseUntilNano.Load()
+	return until > 0 && time.Now().UnixNano() < until && s.node.Role() == state.Leader
+}
+
+func (s *RaftServer) applyWorker() {
+	defer s.wg.Done()
+
+	type appliedNotif struct {
+		anonSeq   uint64
+		clientKey clientPropKey
+		confIdx   uint64
+		isClient  bool
+		isConf    bool
+		item      state.Item
+		err       error
+	}
+
+	var toNotify []appliedNotif
+
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case batch := <-s.applyCh:
+			if batch.snapshot != nil {
+				if err := s.kv.Restore(batch.snapshot.Data); err != nil {
+					slog.Error("failed to restore snapshot into state machine",
+						slog.Int("node_id", s.id),
+						slog.Any("error", err),
+					)
+				}
+				s.lastSnapshotIndex.Store(batch.snapshot.Metadata.LastIncludedIndex)
+				s.lastApplied.Store(batch.snapshot.Metadata.LastIncludedIndex)
+			}
+
+			toNotify = toNotify[:0]
+			for _, entry := range batch.entries {
+				if entry.Type == storage.EntryConfChange {
+					s.lastApplied.Store(entry.Index)
+					var cc storage.ConfChange
+					if err := json.Unmarshal(entry.Data, &cc); err == nil {
+						confState, applyErr := s.node.ApplyConfChange(cc)
+						if applyErr != nil {
+							slog.Error("failed to apply conf change", slog.Any("error", applyErr))
+						}
+						s.applyConfChangeToServer(cc, confState)
+						toNotify = append(toNotify, appliedNotif{confIdx: entry.Index, isConf: true, err: applyErr})
+					}
+				} else if len(entry.Data) > 0 {
+					tApply := time.Now()
+					item, clientID, seqNum, applyErr := s.kv.ApplyWithMeta(entry.Data)
+					applyNs := uint64(time.Since(tApply).Nanoseconds())
+					s.applyLatencyNs.Add(applyNs)
+					s.totalApplies.Add(1)
+					for {
+						cur := s.maxApplyNs.Load()
+						if applyNs <= cur || s.maxApplyNs.CompareAndSwap(cur, applyNs) {
+							break
+						}
+					}
+					s.lastApplied.Store(entry.Index)
+
+					if clientID != "" {
+						toNotify = append(toNotify, appliedNotif{
+							clientKey: clientPropKey{clientID: clientID, seqNum: seqNum},
+							isClient:  true,
+							item:      item,
+							err:       applyErr,
+						})
+					} else if seqNum != 0 {
+						toNotify = append(toNotify, appliedNotif{
+							anonSeq: seqNum,
+							item:    item,
+							err:     applyErr,
+						})
+					}
+				} else {
+					s.lastApplied.Store(entry.Index)
+				}
+			}
+
+			if len(toNotify) > 0 {
+				s.mu.Lock()
+				for _, notif := range toNotify {
+					var prop *proposalState
+					if notif.isConf {
+						if p, ok := s.confProposals[notif.confIdx]; ok {
+							delete(s.confProposals, notif.confIdx)
+							prop = p
+						}
+					} else if notif.isClient {
+						if p, ok := s.clientProposals[notif.clientKey]; ok {
+							delete(s.clientProposals, notif.clientKey)
+							prop = p
+						}
+					} else if notif.anonSeq != 0 {
+						if p, ok := s.anonProposals[notif.anonSeq]; ok {
+							delete(s.anonProposals, notif.anonSeq)
+							prop = p
+						}
+					}
+					if prop != nil {
+						if !prop.submitTime.IsZero() {
+							commitNs := uint64(time.Since(prop.submitTime).Nanoseconds())
+							s.commitLatencyNs.Add(commitNs)
+							s.totalCommits.Add(1)
+							for {
+								cur := s.maxCommitNs.Load()
+								if commitNs <= cur || s.maxCommitNs.CompareAndSwap(cur, commitNs) {
+									break
+								}
+							}
+						}
+						prop.ch <- proposalResult{item: notif.item, err: notif.err}
+					}
+				}
+				s.mu.Unlock()
+			}
+
+			// Unblock waiting linearizable reads that reached their readIndex
+			curApplied := s.lastApplied.Load()
+			s.mu.Lock()
+			if len(s.waitingReads) > 0 {
+				remaining := s.waitingReads[:0]
+				for _, req := range s.waitingReads {
+					if req.readIndex <= curApplied {
+						item, err := s.kv.Get(req.key)
+						req.ch <- readResult{item: item, err: err}
+					} else {
+						remaining = append(remaining, req)
+					}
+				}
+				s.waitingReads = remaining
+			}
+			s.mu.Unlock()
+
+			// Async background log compaction check (Raft §7)
+			curSnap := s.lastSnapshotIndex.Load()
+			if s.snapshotThreshold > 0 && curApplied > curSnap && (curApplied-curSnap) >= s.snapshotThreshold {
+				if s.snapshotting.CompareAndSwap(false, true) {
+					go func() {
+						defer s.snapshotting.Store(false)
+						_ = s.maybeCompact()
+					}()
+				}
+			}
+		}
+	}
 }
 
 func (s *RaftServer) run() {
@@ -272,22 +506,36 @@ func (s *RaftServer) run() {
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 
+	leaseRoundStart := time.Now()
+
 	for {
 		select {
 		case <-s.stopCh:
 			return
 
 		case <-ticker.C:
+			leaseRoundStart = time.Now()
 			s.node.Tick()
 
 		case rd := <-s.node.Ready():
 			// Handle role transitions
 			if rd.SoftState != nil {
 				if rd.SoftState.Role != state.Leader {
+					// Immediately revoke Leader Lease on step-down
+					s.leaseUntilNano.Store(0)
+
 					// Drop waiting proposals and reads if node lost leadership
 					s.mu.Lock()
-					for k, prop := range s.proposals {
-						delete(s.proposals, k)
+					for k, prop := range s.anonProposals {
+						delete(s.anonProposals, k)
+						prop.ch <- proposalResult{err: ErrNotLeader}
+					}
+					for k, prop := range s.clientProposals {
+						delete(s.clientProposals, k)
+						prop.ch <- proposalResult{err: ErrNotLeader}
+					}
+					for k, prop := range s.confProposals {
+						delete(s.confProposals, k)
 						prop.ch <- proposalResult{err: ErrNotLeader}
 					}
 					for k, ch := range s.pendingReads {
@@ -299,6 +547,8 @@ func (s *RaftServer) run() {
 					}
 					s.waitingReads = nil
 					s.mu.Unlock()
+				} else {
+					leaseRoundStart = time.Now()
 				}
 
 				switch rd.SoftState.Role {
@@ -321,23 +571,30 @@ func (s *RaftServer) run() {
 						slog.Uint64("term", s.node.Term()),
 					)
 				case state.Follower:
-					if rd.SoftState.Lead != s.lastLeaderId && rd.SoftState.Lead != storage.NoVote {
+					if int64(rd.SoftState.Lead) != s.lastLeaderId.Load() && rd.SoftState.Lead != storage.NoVote {
 						slog.Info("recognized leader",
 							slog.Int("node_id", s.id),
 							slog.String("role", string(state.Follower)),
 							slog.Int("leader_id", rd.SoftState.Lead),
 							slog.Uint64("term", s.node.Term()),
 						)
-						s.lastLeaderId = rd.SoftState.Lead
+						s.lastLeaderId.Store(int64(rd.SoftState.Lead))
 					}
 				}
 
+				s.refreshMeta()
 				s.broadcastClusterEvent(ClusterEvent{
 					Type:     "leader_change",
 					LeaderID: rd.SoftState.Lead,
 					Term:     s.node.Term(),
 					ConfRev:  s.node.ConfRev(),
 				})
+			}
+
+			// Renew Leader Lease when quorum has confirmed this leader in current term
+			if rd.QuorumAck && s.node.Role() == state.Leader {
+				s.leaseCommitIdx.Store(rd.CommitIndex)
+				s.leaseUntilNano.Store(leaseRoundStart.Add(defaultLeaseDuration).UnixNano())
 			}
 
 			// 1. Persist HardState synchronously (Raft Figure 2)
@@ -348,6 +605,7 @@ func (s *RaftServer) run() {
 						slog.Any("error", err),
 					)
 				}
+				s.refreshMeta()
 			}
 
 			// 2. Persist Snapshot if follower received snapshot from leader (Raft §7)
@@ -358,14 +616,6 @@ func (s *RaftServer) run() {
 						slog.Any("error", err),
 					)
 				}
-				if err := s.kv.Restore(rd.Snapshot.Data); err != nil {
-					slog.Error("failed to restore snapshot into state machine",
-						slog.Int("node_id", s.id),
-						slog.Any("error", err),
-					)
-				}
-				atomic.StoreUint64(&s.lastSnapshotIndex, rd.Snapshot.Metadata.LastIncludedIndex)
-				atomic.StoreUint64(&s.lastApplied, rd.Snapshot.Metadata.LastIncludedIndex)
 				slog.Info("installed and restored snapshot",
 					slog.Int("node_id", s.id),
 					slog.Uint64("snapshot_index", rd.Snapshot.Metadata.LastIncludedIndex),
@@ -373,7 +623,16 @@ func (s *RaftServer) run() {
 				)
 			}
 
-			// 3. Persist Log Entries synchronously before sending messages (Raft Figure 2)
+			// 3. Parallel Leader Replication + Disk Persistence (etcd/raft optimization):
+			// On the leader (when HardState didn't change), dispatch outbound MsgApp messages
+			// concurrently with local WAL Append+fsync to overlap leader fsync with follower network+fsync!
+			isLeaderParallel := s.node.Role() == state.Leader && rd.HardState == nil && rd.Snapshot == nil
+			if isLeaderParallel && len(rd.Messages) > 0 {
+				for _, msg := range rd.Messages {
+					s.handleOutboundMessage(msg)
+				}
+			}
+
 			if len(rd.Entries) > 0 {
 				if err := s.storage.Append(rd.Entries...); err != nil {
 					slog.Error("failed to append log entries",
@@ -383,127 +642,67 @@ func (s *RaftServer) run() {
 				}
 			}
 
-			// 4. Apply committed entries to linearizable KV state machine (Raft §5.3, §8)
-			type appliedNotif struct {
-				reqKey string
-				item   state.Item
-				err    error
-			}
-			var toNotify []appliedNotif
-
-			for _, entry := range rd.CommittedEntries {
-				if entry.Type == storage.EntryConfChange {
-					atomic.StoreUint64(&s.lastApplied, entry.Index)
-					var cc storage.ConfChange
-					if err := json.Unmarshal(entry.Data, &cc); err == nil {
-						confState, applyErr := s.node.ApplyConfChange(cc)
-						if applyErr != nil {
-							slog.Error("failed to apply conf change", slog.Any("error", applyErr))
-						}
-						s.applyConfChangeToServer(cc, confState)
-
-						reqKey := fmt.Sprintf("conf:%d", entry.Index)
-						toNotify = append(toNotify, appliedNotif{reqKey: reqKey, err: applyErr})
-					}
-				} else if len(entry.Data) > 0 {
-					tApply := time.Now()
-					item, applyErr := s.kv.Apply(entry.Data)
-					applyDur := time.Since(tApply)
-					applyNs := uint64(applyDur.Nanoseconds())
-					s.applyLatencyNs.Add(applyNs)
-					s.totalApplies.Add(1)
-					for {
-						cur := s.maxApplyNs.Load()
-						if applyNs <= cur || s.maxApplyNs.CompareAndSwap(cur, applyNs) {
-							break
-						}
-					}
-					atomic.StoreUint64(&s.lastApplied, entry.Index)
-
-					var cmd state.Command
-					if err := json.Unmarshal(entry.Data, &cmd); err == nil && cmd.ClientID != "" {
-						reqKey := fmt.Sprintf("%s:%d", cmd.ClientID, cmd.SequenceNum)
-						toNotify = append(toNotify, appliedNotif{reqKey: reqKey, item: item, err: applyErr})
-					}
-				} else {
-					atomic.StoreUint64(&s.lastApplied, entry.Index)
+			// 4. Enqueue committed entries / snapshot to async applyWorker (ordered FIFO)
+			if len(rd.CommittedEntries) > 0 || rd.Snapshot != nil {
+				select {
+				case s.applyCh <- applyBatch{entries: rd.CommittedEntries, snapshot: rd.Snapshot}:
+				case <-s.stopCh:
+					return
 				}
-			}
-
-			if len(toNotify) > 0 {
-				s.mu.Lock()
-				for _, notif := range toNotify {
-					if prop, ok := s.proposals[notif.reqKey]; ok {
-						delete(s.proposals, notif.reqKey)
-						if !prop.submitTime.IsZero() {
-							commitDur := time.Since(prop.submitTime)
-							commitNs := uint64(commitDur.Nanoseconds())
-							s.commitLatencyNs.Add(commitNs)
-							s.totalCommits.Add(1)
-							for {
-								cur := s.maxCommitNs.Load()
-								if commitNs <= cur || s.maxCommitNs.CompareAndSwap(cur, commitNs) {
-									break
-								}
-							}
-						}
-						prop.ch <- proposalResult{item: notif.item, err: notif.err}
-					}
-				}
-				s.mu.Unlock()
 			}
 
 			// 5. Process confirmed ReadIndex responses (Raft §8, Ongaro §6.4)
 			if len(rd.ReadStates) > 0 {
 				s.mu.Lock()
 				for _, rs := range rd.ReadStates {
-					reqKey := string(rs.RequestCtx)
-					if ch, ok := s.pendingReads[reqKey]; ok {
-						delete(s.pendingReads, reqKey)
-						ch <- readIndexResponse{readIndex: rs.Index}
+					if len(rs.RequestCtx) == 8 {
+						reqID := decodeUint64(rs.RequestCtx)
+						if ch, ok := s.pendingReads[reqID]; ok {
+							delete(s.pendingReads, reqID)
+							ch <- readIndexResponse{readIndex: rs.Index}
+						}
 					}
 				}
 				s.mu.Unlock()
 			}
 
-			// 6. Unblock waiting reads that reached their readIndex
-			curApplied := atomic.LoadUint64(&s.lastApplied)
-			s.mu.Lock()
-			var remainingReads []*readWaitReq
-			for _, req := range s.waitingReads {
-				if req.readIndex <= curApplied {
-					item, err := s.kv.Get(req.key)
-					req.ch <- readResult{item: item, err: err}
-				} else {
-					remainingReads = append(remainingReads, req)
+			// 6. Send outbound messages (for followers or after HardState/Snapshot persist)
+			if !isLeaderParallel && len(rd.Messages) > 0 {
+				for _, msg := range rd.Messages {
+					s.handleOutboundMessage(msg)
 				}
 			}
-			s.waitingReads = remainingReads
-			s.mu.Unlock()
 
-			// 7. Automatic Log Compaction check (Raft §7)
-			curSnap := atomic.LoadUint64(&s.lastSnapshotIndex)
-			if s.snapshotThreshold > 0 && (curApplied-curSnap) >= s.snapshotThreshold {
-				_ = s.maybeCompact()
-			}
-
-			// 8. Process outbound network messages
-			for _, msg := range rd.Messages {
-				s.handleOutboundMessage(msg)
-			}
-
-			// 9. Advance state machine to release processed Ready batch
+			// 7. Advance state machine to release processed Ready batch
 			s.node.Advance()
 		}
 	}
 }
 
-func (s *RaftServer) maybeCompact() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func encodeUint64(v uint64) []byte {
+	b := make([]byte, 8)
+	b[0] = byte(v)
+	b[1] = byte(v >> 8)
+	b[2] = byte(v >> 16)
+	b[3] = byte(v >> 24)
+	b[4] = byte(v >> 32)
+	b[5] = byte(v >> 40)
+	b[6] = byte(v >> 48)
+	b[7] = byte(v >> 56)
+	return b
+}
 
-	snapIndex := atomic.LoadUint64(&s.lastApplied)
-	lastSnap := atomic.LoadUint64(&s.lastSnapshotIndex)
+func decodeUint64(b []byte) uint64 {
+	return uint64(b[0]) | uint64(b[1])<<8 | uint64(b[2])<<16 | uint64(b[3])<<24 |
+		uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
+}
+
+func (s *RaftServer) maybeCompact() error {
+	s.compactMu.Lock()
+	defer s.compactMu.Unlock()
+
+	snapIndex := s.lastApplied.Load()
+	lastSnap := s.lastSnapshotIndex.Load()
 	if snapIndex <= lastSnap {
 		return nil
 	}
@@ -535,7 +734,7 @@ func (s *RaftServer) maybeCompact() error {
 	}
 
 	s.node.CompactLog(meta, data)
-	atomic.StoreUint64(&s.lastSnapshotIndex, snapIndex)
+	s.lastSnapshotIndex.Store(snapIndex)
 
 	slog.Info("log compacted and snapshot saved",
 		slog.Int("node_id", s.id),
@@ -546,35 +745,57 @@ func (s *RaftServer) maybeCompact() error {
 }
 
 func (s *RaftServer) handleOutboundMessage(msg Message) {
-	// If message is a reply to a pending incoming RPC, unblock the RPC handler
-	s.mu.Lock()
+	// If message is a reply to a pending incoming RPC, unblock the oldest FIFO RPC handler
 	switch msg.Type {
 	case MsgVoteResp, MsgPreVoteResp:
-		if ch, ok := s.pendingVotes[msg.To]; ok {
-			delete(s.pendingVotes, msg.To)
+		s.mu.Lock()
+		if q := s.pendingVotes[msg.To]; len(q) > 0 {
+			ch := q[0]
+			if len(q) == 1 {
+				delete(s.pendingVotes, msg.To)
+			} else {
+				s.pendingVotes[msg.To] = q[1:]
+			}
 			s.mu.Unlock()
 			ch <- transport.RequestVoteReply{Term: msg.Term, VoteGranted: !msg.Reject}
 			return
 		}
+		s.mu.Unlock()
 	case MsgAppResp:
-		if ch, ok := s.pendingApps[msg.To]; ok {
-			delete(s.pendingApps, msg.To)
+		s.mu.Lock()
+		if q := s.pendingApps[msg.To]; len(q) > 0 {
+			ch := q[0]
+			if len(q) == 1 {
+				delete(s.pendingApps, msg.To)
+			} else {
+				s.pendingApps[msg.To] = q[1:]
+			}
 			s.mu.Unlock()
 			ch <- transport.AppendEntriesReply{Term: msg.Term, Success: !msg.Reject, MatchIndex: msg.Index}
 			return
 		}
+		s.mu.Unlock()
 	case MsgSnapResp:
-		if ch, ok := s.pendingSnaps[msg.To]; ok {
-			delete(s.pendingSnaps, msg.To)
+		s.mu.Lock()
+		if q := s.pendingSnaps[msg.To]; len(q) > 0 {
+			ch := q[0]
+			if len(q) == 1 {
+				delete(s.pendingSnaps, msg.To)
+			} else {
+				s.pendingSnaps[msg.To] = q[1:]
+			}
 			s.mu.Unlock()
 			ch <- transport.InstallSnapshotReply{Term: msg.Term}
 			return
 		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 
-	// Outgoing RPC to peer delivered through dedicated FIFO worker queue
-	if ch, ok := s.peerChans[msg.To]; ok {
+	// Outgoing RPC to peer delivered through dedicated worker queue
+	s.mu.Lock()
+	ch, ok := s.peerChans[msg.To]
+	s.mu.Unlock()
+	if ok {
 		select {
 		case ch <- msg:
 		default:
@@ -585,29 +806,58 @@ func (s *RaftServer) handleOutboundMessage(msg Message) {
 
 func (s *RaftServer) peerSender(_ int, addr string, ch chan Message) {
 	defer s.wg.Done()
+	sem := make(chan struct{}, maxPeerInflightRPCs)
+	var inflightWG sync.WaitGroup
+	defer inflightWG.Wait()
+
 	for {
 		select {
 		case <-s.stopCh:
 			return
-		case m := <-ch:
-			// Coalesce queued MsgApp messages to avoid network backpressure under high throughput
-			if m.Type == MsgApp {
+		case m, ok := <-ch:
+			if !ok {
+				return
+			}
+			// Only drop redundant empty heartbeat MsgApps if newer messages are already queued;
+			// NEVER drop non-empty pipelined MsgApps!
+			if m.Type == MsgApp && len(m.Entries) == 0 {
 				coalescing := true
 				for coalescing {
 					select {
-					case nextM := <-ch:
-						if nextM.Type == MsgApp {
+					case nextM, ok := <-ch:
+						if !ok {
+							return
+						}
+						if nextM.Type == MsgApp && len(nextM.Entries) == 0 {
 							m = nextM
 						} else {
-							s.sendRPC(m, addr)
 							m = nextM
+							coalescing = false
 						}
 					default:
 						coalescing = false
 					}
 				}
 			}
-			s.sendRPC(m, addr)
+
+			// Pipeline up to maxPeerInflightRPCs concurrent AppendEntries per peer
+			if m.Type == MsgApp {
+				select {
+				case sem <- struct{}{}:
+				case <-s.stopCh:
+					return
+				}
+				inflightWG.Add(1)
+				go func(msg Message) {
+					defer func() {
+						<-sem
+						inflightWG.Done()
+					}()
+					s.sendRPC(msg, addr)
+				}(m)
+			} else {
+				s.sendRPC(m, addr)
+			}
 		}
 	}
 }
@@ -706,12 +956,57 @@ func (s *RaftServer) sendRPC(m Message, addr string) {
 	}
 }
 
+func removePendingVote(m map[int][]chan transport.RequestVoteReply, id int, target chan transport.RequestVoteReply) {
+	q := m[id]
+	for i, c := range q {
+		if c == target {
+			q = append(q[:i], q[i+1:]...)
+			if len(q) == 0 {
+				delete(m, id)
+			} else {
+				m[id] = q
+			}
+			return
+		}
+	}
+}
+
+func removePendingApp(m map[int][]chan transport.AppendEntriesReply, id int, target chan transport.AppendEntriesReply) {
+	q := m[id]
+	for i, c := range q {
+		if c == target {
+			q = append(q[:i], q[i+1:]...)
+			if len(q) == 0 {
+				delete(m, id)
+			} else {
+				m[id] = q
+			}
+			return
+		}
+	}
+}
+
+func removePendingSnap(m map[int][]chan transport.InstallSnapshotReply, id int, target chan transport.InstallSnapshotReply) {
+	q := m[id]
+	for i, c := range q {
+		if c == target {
+			q = append(q[:i], q[i+1:]...)
+			if len(q) == 0 {
+				delete(m, id)
+			} else {
+				m[id] = q
+			}
+			return
+		}
+	}
+}
+
 // RequestVote handles an incoming RequestVote RPC from network transport.
 func (s *RaftServer) RequestVote(args *transport.RequestVoteArgs, reply *transport.RequestVoteReply) error {
 	ch := make(chan transport.RequestVoteReply, 1)
 
 	s.mu.Lock()
-	s.pendingVotes[args.CandidateId] = ch
+	s.pendingVotes[args.CandidateId] = append(s.pendingVotes[args.CandidateId], ch)
 	s.mu.Unlock()
 
 	msgType := MsgVote
@@ -730,41 +1025,22 @@ func (s *RaftServer) RequestVote(args *transport.RequestVoteArgs, reply *transpo
 
 	if err := s.node.Step(msg); err != nil {
 		s.mu.Lock()
-		delete(s.pendingVotes, args.CandidateId)
+		removePendingVote(s.pendingVotes, args.CandidateId, ch)
 		s.mu.Unlock()
 		return err
 	}
 
+	timer := time.NewTimer(200 * time.Millisecond)
+	defer timer.Stop()
+
 	select {
 	case res := <-ch:
 		*reply = res
-		if res.VoteGranted {
-			action := "granted vote"
-			if args.PreVote {
-				action = "granted pre-vote"
-			}
-			slog.Info(action,
-				slog.Int("node_id", s.id),
-				slog.Int("candidate", args.CandidateId),
-				slog.Uint64("term", args.Term),
-			)
-		} else {
-			action := "denied vote"
-			if args.PreVote {
-				action = "denied pre-vote"
-			}
-			slog.Debug(action,
-				slog.Int("node_id", s.id),
-				slog.Int("candidate", args.CandidateId),
-				slog.Uint64("candidate_term", args.Term),
-				slog.Uint64("current_term", s.Term()),
-			)
-		}
 		return nil
 
-	case <-time.After(200 * time.Millisecond):
+	case <-timer.C:
 		s.mu.Lock()
-		delete(s.pendingVotes, args.CandidateId)
+		removePendingVote(s.pendingVotes, args.CandidateId, ch)
 		s.mu.Unlock()
 		return fmt.Errorf("timeout waiting for vote processing")
 
@@ -778,7 +1054,7 @@ func (s *RaftServer) AppendEntries(args *transport.AppendEntriesArgs, reply *tra
 	ch := make(chan transport.AppendEntriesReply, 1)
 
 	s.mu.Lock()
-	s.pendingApps[args.LeaderId] = ch
+	s.pendingApps[args.LeaderId] = append(s.pendingApps[args.LeaderId], ch)
 	s.mu.Unlock()
 
 	msg := Message{
@@ -794,36 +1070,34 @@ func (s *RaftServer) AppendEntries(args *transport.AppendEntriesArgs, reply *tra
 
 	if err := s.node.Step(msg); err != nil {
 		s.mu.Lock()
-		delete(s.pendingApps, args.LeaderId)
+		removePendingApp(s.pendingApps, args.LeaderId, ch)
 		s.mu.Unlock()
 		return err
 	}
 
+	timer := time.NewTimer(500 * time.Millisecond)
+	defer timer.Stop()
+
 	select {
 	case res := <-ch:
 		*reply = res
-		s.mu.Lock()
-		if time.Since(s.lastHeartbeatLog) >= 2*time.Second || s.lastLeaderId != args.LeaderId {
-			slog.Info("received heartbeat",
-				slog.Int("node_id", s.id),
-				slog.Int("leader_id", args.LeaderId),
-				slog.Uint64("term", args.Term),
-			)
-			s.lastHeartbeatLog = time.Now()
-			s.lastLeaderId = args.LeaderId
-		} else {
-			slog.Debug("received heartbeat",
-				slog.Int("node_id", s.id),
-				slog.Int("leader_id", args.LeaderId),
-				slog.Uint64("term", args.Term),
-			)
+		now := time.Now().UnixNano()
+		last := s.lastHeartbeatLog.Load()
+		if now-last >= int64(2*time.Second) || s.lastLeaderId.Load() != int64(args.LeaderId) {
+			if s.lastHeartbeatLog.CompareAndSwap(last, now) {
+				s.lastLeaderId.Store(int64(args.LeaderId))
+				slog.Info("received heartbeat",
+					slog.Int("node_id", s.id),
+					slog.Int("leader_id", args.LeaderId),
+					slog.Uint64("term", args.Term),
+				)
+			}
 		}
-		s.mu.Unlock()
 		return nil
 
-	case <-time.After(200 * time.Millisecond):
+	case <-timer.C:
 		s.mu.Lock()
-		delete(s.pendingApps, args.LeaderId)
+		removePendingApp(s.pendingApps, args.LeaderId, ch)
 		s.mu.Unlock()
 		return fmt.Errorf("timeout waiting for append processing")
 
@@ -837,7 +1111,7 @@ func (s *RaftServer) InstallSnapshot(args *transport.InstallSnapshotArgs, reply 
 	ch := make(chan transport.InstallSnapshotReply, 1)
 
 	s.mu.Lock()
-	s.pendingSnaps[args.LeaderId] = ch
+	s.pendingSnaps[args.LeaderId] = append(s.pendingSnaps[args.LeaderId], ch)
 	s.mu.Unlock()
 
 	msg := Message{
@@ -856,10 +1130,13 @@ func (s *RaftServer) InstallSnapshot(args *transport.InstallSnapshotArgs, reply 
 
 	if err := s.node.Step(msg); err != nil {
 		s.mu.Lock()
-		delete(s.pendingSnaps, args.LeaderId)
+		removePendingSnap(s.pendingSnaps, args.LeaderId, ch)
 		s.mu.Unlock()
 		return err
 	}
+
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
 
 	select {
 	case res := <-ch:
@@ -871,9 +1148,9 @@ func (s *RaftServer) InstallSnapshot(args *transport.InstallSnapshotArgs, reply 
 		)
 		return nil
 
-	case <-time.After(2 * time.Second):
+	case <-timer.C:
 		s.mu.Lock()
-		delete(s.pendingSnaps, args.LeaderId)
+		removePendingSnap(s.pendingSnaps, args.LeaderId, ch)
 		s.mu.Unlock()
 		return fmt.Errorf("timeout waiting for snapshot processing")
 
@@ -893,38 +1170,54 @@ func (s *RaftServer) ProposeWithTimeout(cmd state.Command, timeout time.Duration
 		return state.Item{}, ErrNotLeader
 	}
 
-	s.mu.Lock()
-	if cmd.ClientID == "" {
-		s.reqSeq++
-		cmd.ClientID = fmt.Sprintf("anon-%d-%d", s.id, s.reqSeq)
-		cmd.SequenceNum = 1
-	}
-	reqKey := fmt.Sprintf("%s:%d", cmd.ClientID, cmd.SequenceNum)
 	ch := make(chan proposalResult, 1)
-	s.proposals[reqKey] = &proposalState{ch: ch, submitTime: time.Now()}
-	s.mu.Unlock()
+	prop := &proposalState{ch: ch, submitTime: time.Now()}
 
-	data, err := json.Marshal(cmd)
-	if err != nil {
+	var isClient bool
+	var anonSeq uint64
+	var cKey clientPropKey
+
+	if cmd.ClientID == "" {
+		// Anonymous proposal: correlate via uint64 sequence only (zero string allocs, zero KVStore clientSessions leak)
+		anonSeq = s.reqSeq.Add(1)
+		cmd.SequenceNum = anonSeq
 		s.mu.Lock()
-		delete(s.proposals, reqKey)
+		s.anonProposals[anonSeq] = prop
 		s.mu.Unlock()
-		return state.Item{}, err
+	} else {
+		isClient = true
+		cKey = clientPropKey{clientID: cmd.ClientID, seqNum: cmd.SequenceNum}
+		s.mu.Lock()
+		s.clientProposals[cKey] = prop
+		s.mu.Unlock()
 	}
+
+	data := state.EncodeCommand(&cmd)
 
 	if err := s.node.Propose(data); err != nil {
 		s.mu.Lock()
-		delete(s.proposals, reqKey)
+		if isClient {
+			delete(s.clientProposals, cKey)
+		} else {
+			delete(s.anonProposals, anonSeq)
+		}
 		s.mu.Unlock()
 		return state.Item{}, err
 	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 
 	select {
 	case res := <-ch:
 		return res.item, res.err
-	case <-time.After(timeout):
+	case <-timer.C:
 		s.mu.Lock()
-		delete(s.proposals, reqKey)
+		if isClient {
+			delete(s.clientProposals, cKey)
+		} else {
+			delete(s.anonProposals, anonSeq)
+		}
 		s.mu.Unlock()
 		return state.Item{}, ErrTimeout
 	case <-s.stopCh:
@@ -962,35 +1255,41 @@ func (s *RaftServer) ScanPrefix(prefix string) map[string]state.Item {
 	return s.kv.ScanPrefix(prefix)
 }
 
-// LinearizableGet executes a strictly linearizable read using the Raft §8 ReadIndex protocol.
-// It confirms leadership with a quorum of peers without writing to disk or appending to the log,
-// waits until preceding writes are applied to the state machine, and returns the current value.
+// LinearizableGet executes a strictly linearizable read.
+// When Leader Lease is valid, serves directly from local KVStore in zero RTTs;
+// otherwise falls back to batched ReadIndex quorum confirmation.
 func (s *RaftServer) LinearizableGet(key string) (state.Item, error) {
 	return s.LinearizableGetWithTimeout(key, s.proposeTimeout)
 }
 
-// LinearizableReadIndex executes a ReadIndex request through Raft consensus,
-// confirming active leadership with a quorum of peers without writing to disk or appending to the log,
-// and returning the safely committed readIndex.
+// LinearizableReadIndex obtains a safely committed readIndex.
+// Uses the lock-free Leader Lease fast path when valid, falling back to batched ReadIndex.
 func (s *RaftServer) LinearizableReadIndex(timeout time.Duration) (uint64, error) {
 	if s.Role() != state.Leader {
 		return 0, ErrNotLeader
 	}
 
-	s.mu.Lock()
-	s.readSeq++
-	reqKey := fmt.Sprintf("read-%d-%d", s.id, s.readSeq)
+	// Zero-RTT Leader Lease fast path
+	if !s.disableLeaderLease && s.HasValidLease() {
+		return s.node.CommitIndex(), nil
+	}
+
+	reqID := s.readSeq.Add(1)
 	readIndexCh := make(chan readIndexResponse, 1)
-	s.pendingReads[reqKey] = readIndexCh
+
+	s.mu.Lock()
+	s.pendingReads[reqID] = readIndexCh
 	s.mu.Unlock()
 
-	// 1. Submit ReadIndex request to consensus state machine
-	if err := s.node.ReadIndex([]byte(reqKey)); err != nil {
+	if err := s.node.ReadIndex(encodeUint64(reqID)); err != nil {
 		s.mu.Lock()
-		delete(s.pendingReads, reqKey)
+		delete(s.pendingReads, reqID)
 		s.mu.Unlock()
 		return 0, err
 	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 
 	select {
 	case res := <-readIndexCh:
@@ -998,9 +1297,9 @@ func (s *RaftServer) LinearizableReadIndex(timeout time.Duration) (uint64, error
 			return 0, res.err
 		}
 		return res.readIndex, nil
-	case <-time.After(timeout):
+	case <-timer.C:
 		s.mu.Lock()
-		delete(s.pendingReads, reqKey)
+		delete(s.pendingReads, reqID)
 		s.mu.Unlock()
 		return 0, ErrTimeout
 	case <-s.stopCh:
@@ -1011,17 +1310,13 @@ func (s *RaftServer) LinearizableReadIndex(timeout time.Duration) (uint64, error
 // waitAppliedAndGet waits until the node's local state machine has applied all writes
 // up to readIndex, then reads the requested key from the local state machine.
 func (s *RaftServer) waitAppliedAndGet(key string, readIndex uint64, timeout time.Duration) (state.Item, error) {
-	curApplied := atomic.LoadUint64(&s.lastApplied)
-	if curApplied >= readIndex {
-		// Fast path: all writes up to readIndex are already applied!
+	if s.lastApplied.Load() >= readIndex {
 		return s.kv.Get(key)
 	}
 
-	// Slow path: register wait request until committed entries catch up
 	waitCh := make(chan readResult, 1)
 	s.mu.Lock()
-	curApplied = atomic.LoadUint64(&s.lastApplied)
-	if curApplied >= readIndex {
+	if s.lastApplied.Load() >= readIndex {
 		s.mu.Unlock()
 		return s.kv.Get(key)
 	}
@@ -1032,10 +1327,13 @@ func (s *RaftServer) waitAppliedAndGet(key string, readIndex uint64, timeout tim
 	})
 	s.mu.Unlock()
 
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
 	select {
 	case res := <-waitCh:
 		return res.item, res.err
-	case <-time.After(timeout):
+	case <-timer.C:
 		return state.Item{}, ErrTimeout
 	case <-s.stopCh:
 		return state.Item{}, ErrStopped
@@ -1044,6 +1342,15 @@ func (s *RaftServer) waitAppliedAndGet(key string, readIndex uint64, timeout tim
 
 // LinearizableGetWithTimeout executes a linearizable read with a caller-provided timeout.
 func (s *RaftServer) LinearizableGetWithTimeout(key string, timeout time.Duration) (state.Item, error) {
+	// Zero-RTT, zero-alloc Leader Lease fast path
+	if !s.disableLeaderLease && s.HasValidLease() {
+		commitIdx := s.node.CommitIndex()
+		if s.lastApplied.Load() >= commitIdx {
+			return s.kv.Get(key)
+		}
+		return s.waitAppliedAndGet(key, commitIdx, timeout)
+	}
+
 	readIndex, err := s.LinearizableReadIndex(timeout)
 	if err != nil {
 		return state.Item{}, err
@@ -1051,7 +1358,7 @@ func (s *RaftServer) LinearizableGetWithTimeout(key string, timeout time.Duratio
 	return s.waitAppliedAndGet(key, readIndex, timeout)
 }
 
-// Snapshot manually forces a snapshot creation and log compaction.
+// Snapshot manually forces a synchronous snapshot creation and log compaction.
 func (s *RaftServer) Snapshot() error {
 	return s.maybeCompact()
 }
@@ -1066,12 +1373,12 @@ func (s *RaftServer) MemoryStats() (int64, int64, state.EvictionPolicy) {
 	return s.kv.MemoryStats()
 }
 
-// Role returns current node role.
+// Role returns current node role (lock-free).
 func (s *RaftServer) Role() state.Role {
 	return s.node.Role()
 }
 
-// Term returns current node term.
+// Term returns current node term (lock-free).
 func (s *RaftServer) Term() uint64 {
 	return s.node.Term()
 }
@@ -1081,14 +1388,14 @@ func (s *RaftServer) ID() int {
 	return s.id
 }
 
-// Leader returns the ID of the current leader recognized by the node.
+// Leader returns the ID of the current leader recognized by the node (lock-free).
 func (s *RaftServer) Leader() int {
 	return s.node.Lead()
 }
 
 // LastApplied returns the highest log index applied to the node's state machine.
 func (s *RaftServer) LastApplied() uint64 {
-	return atomic.LoadUint64(&s.lastApplied)
+	return s.lastApplied.Load()
 }
 
 // ClientForward handles forwarded operations from follower nodes to the leader.
@@ -1181,7 +1488,6 @@ func (s *RaftServer) forwardToLeader(args transport.ClientForwardArgs) (transpor
 }
 
 // ExecuteOrForwardPut executes a PUT if leader, or transparently forwards to the cluster leader if follower.
-// It supports optional atomic CAS via expectedVersion.
 func (s *RaftServer) ExecuteOrForwardPut(key, value string, expectedVersion *uint64) (state.Item, error) {
 	if s.Role() == state.Leader {
 		return s.PutWithVersion(key, value, expectedVersion)
@@ -1232,11 +1538,6 @@ func (s *RaftServer) ExecuteOrForwardDelete(key string) (state.Item, error) {
 }
 
 // ExecuteOrForwardLinearizableGet executes a linearizable read.
-// If leader, it executes the ReadIndex protocol directly.
-// If follower, it executes Ongaro §6.4.1 Follower ReadIndex:
-//  1. Follower requests committed ReadIndex from leader (lightweight RPC; leader touches zero state machine data).
-//  2. Follower waits until its local appliedIndex >= ReadIndex.
-//  3. Follower reads the key from its own local state machine!
 func (s *RaftServer) ExecuteOrForwardLinearizableGet(key string) (state.Item, error) {
 	if s.Role() == state.Leader {
 		return s.LinearizableGet(key)
@@ -1290,11 +1591,12 @@ func (s *RaftServer) applyConfChangeToServer(cc storage.ConfChange, _ storage.Co
 
 	peersCopy := make(map[string]string, len(s.peers)+1)
 	for id, addr := range s.peers {
-		peersCopy[fmt.Sprintf("%d", id)] = addr
+		peersCopy[strconv.Itoa(id)] = addr
 	}
-	peersCopy[fmt.Sprintf("%d", s.id)] = s.addr
+	peersCopy[strconv.Itoa(s.id)] = s.addr
 	s.mu.Unlock()
 
+	s.refreshMeta()
 	s.broadcastClusterEvent(ClusterEvent{
 		Type:     "conf_change",
 		NodeID:   cc.NodeID,
@@ -1309,21 +1611,24 @@ func (s *RaftServer) applyConfChangeToServer(cc storage.ConfChange, _ storage.Co
 func (s *RaftServer) updatePeerLiveness(peerID int, healthy bool) {
 	s.mu.Lock()
 	old, exists := s.peerHealth[peerID]
+	if exists && old == healthy {
+		s.mu.Unlock()
+		return
+	}
 	s.peerHealth[peerID] = healthy
 	addr := s.peers[peerID]
 	s.mu.Unlock()
 
-	if !exists || old != healthy {
-		s.broadcastClusterEvent(ClusterEvent{
-			Type:     "peer_health",
-			NodeID:   peerID,
-			Addr:     addr,
-			Healthy:  healthy,
-			LeaderID: s.Leader(),
-			Term:     s.Term(),
-			ConfRev:  s.ConfRev(),
-		})
-	}
+	s.refreshMeta()
+	s.broadcastClusterEvent(ClusterEvent{
+		Type:     "peer_health",
+		NodeID:   peerID,
+		Addr:     addr,
+		Healthy:  healthy,
+		LeaderID: s.Leader(),
+		Term:     s.Term(),
+		ConfRev:  s.ConfRev(),
+	})
 }
 
 func (s *RaftServer) broadcastClusterEvent(ev ClusterEvent) {
@@ -1333,7 +1638,6 @@ func (s *RaftServer) broadcastClusterEvent(ev ClusterEvent) {
 		select {
 		case ch <- ev:
 		default:
-			// Non-blocking drop if consumer queue full
 		}
 	}
 }
@@ -1352,7 +1656,7 @@ func (s *RaftServer) SubscribeClusterEvents() (<-chan ClusterEvent, func()) {
 	return ch, unsub
 }
 
-// ConfRev returns the current monotonic configuration revision counter.
+// ConfRev returns the current monotonic configuration revision counter (lock-free).
 func (s *RaftServer) ConfRev() uint64 {
 	return s.node.ConfRev()
 }
@@ -1373,40 +1677,27 @@ func (s *RaftServer) PeerHealth() map[int]bool {
 	return res
 }
 
-// ActivePeersHeader returns a comma-separated list of active, reachable peers (e.g. "1=addr1,2=addr2").
+// ActivePeersHeader returns a precomputed comma-separated list of active peers (lock-free, zero-alloc).
 func (s *RaftServer) ActivePeersHeader() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var b strings.Builder
-	b.WriteString(fmt.Sprintf("%d=%s", s.id, s.addr))
-	for id, addr := range s.peers {
-		if h, ok := s.peerHealth[id]; !ok || h {
-			b.WriteString(fmt.Sprintf(",%d=%s", id, addr))
-		}
-	}
-	return b.String()
+	return s.meta.Load().ActivePeersHeader
 }
 
 // ProposeConfChange submits a membership change to the cluster leader and waits for its commitment.
 func (s *RaftServer) ProposeConfChange(ctx context.Context, cc storage.ConfChange) error {
-	s.mu.Lock()
 	if s.Role() != state.Leader {
-		s.mu.Unlock()
 		return ErrNotLeader
 	}
-	s.mu.Unlock()
 
 	lastIdx := s.node.LastIndex() + 1
-	reqKey := fmt.Sprintf("conf:%d", lastIdx)
-
 	ch := make(chan proposalResult, 1)
+
 	s.mu.Lock()
-	s.proposals[reqKey] = &proposalState{ch: ch, submitTime: time.Now()}
+	s.confProposals[lastIdx] = &proposalState{ch: ch, submitTime: time.Now()}
 	s.mu.Unlock()
 
 	if err := s.node.ProposeConfChange(cc); err != nil {
 		s.mu.Lock()
-		delete(s.proposals, reqKey)
+		delete(s.confProposals, lastIdx)
 		s.mu.Unlock()
 		return err
 	}
@@ -1414,7 +1705,7 @@ func (s *RaftServer) ProposeConfChange(ctx context.Context, cc storage.ConfChang
 	select {
 	case <-ctx.Done():
 		s.mu.Lock()
-		delete(s.proposals, reqKey)
+		delete(s.confProposals, lastIdx)
 		s.mu.Unlock()
 		return ctx.Err()
 	case <-s.stopCh:
@@ -1464,7 +1755,6 @@ func (s *RaftServer) WatcherHub() *state.WatcherHub {
 }
 
 // Watch registers a real-time subscription for exact keys or string prefixes.
-// It returns a live event channel, any replayed historical events from sinceRev, and a cancel function.
 func (s *RaftServer) Watch(ctx context.Context, key string, prefix bool, sinceRev uint64) (<-chan state.WatchEvent, []state.WatchEvent, func(), error) {
 	hub := s.kv.WatcherHub()
 	if hub == nil {
@@ -1480,7 +1770,6 @@ func (s *RaftServer) Watch(ctx context.Context, key string, prefix bool, sinceRe
 		w.Close()
 	}
 
-	// Auto-cleanup on context cancellation
 	go func() {
 		select {
 		case <-ctx.Done():

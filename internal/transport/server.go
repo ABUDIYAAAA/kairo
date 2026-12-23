@@ -1,31 +1,44 @@
 package transport
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"net"
-	"net/rpc"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// Server handles incoming Raft RPCs over TCP.
+const (
+	tcpBufferSize = 256 * 1024
+	writeChanCap  = 1024
+)
+
+type outFrame struct {
+	msgType byte
+	reqID   uint64
+	payload []byte
+}
+
+type respFrame struct {
+	payload []byte
+	err     error
+	appErr  bool // true if server returned a valid framed application error (connection still healthy)
+}
+
+// Server handles incoming multiplexed binary Raft RPCs over persistent TCP connections.
 type Server struct {
 	mu       sync.Mutex
 	listener net.Listener
-	rpcSrv   *rpc.Server
+	handler  RaftHandler
 	conns    map[net.Conn]struct{}
 	quit     chan struct{}
 	wg       sync.WaitGroup
 }
 
-// NewServer starts a TCP RPC server bound to addr for the given Raft handler.
+// NewServer starts a multiplexed binary TCP RPC server bound to addr for the given Raft handler.
 func NewServer(addr string, handler RaftHandler) (*Server, error) {
-	rpcSrv := rpc.NewServer()
-	if err := rpcSrv.RegisterName("Raft", handler); err != nil {
-		return nil, fmt.Errorf("failed to register Raft RPC: %w", err)
-	}
-
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to listen on %s: %w", addr, err)
@@ -33,7 +46,7 @@ func NewServer(addr string, handler RaftHandler) (*Server, error) {
 
 	s := &Server{
 		listener: listener,
-		rpcSrv:   rpcSrv,
+		handler:  handler,
 		conns:    make(map[net.Conn]struct{}),
 		quit:     make(chan struct{}),
 	}
@@ -42,6 +55,14 @@ func NewServer(addr string, handler RaftHandler) (*Server, error) {
 	go s.serve()
 
 	return s, nil
+}
+
+func tuneTCPConn(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetReadBuffer(tcpBufferSize)
+		_ = tc.SetWriteBuffer(tcpBufferSize)
+	}
 }
 
 func (s *Server) serve() {
@@ -57,14 +78,137 @@ func (s *Server) serve() {
 			}
 		}
 
+		tuneTCPConn(conn)
 		s.trackConn(conn, true)
+		s.wg.Add(1)
 		go func(c net.Conn) {
+			defer s.wg.Done()
 			defer func() {
 				s.trackConn(c, false)
 				_ = c.Close()
 			}()
-			s.rpcSrv.ServeConn(c)
+			s.serveConn(c)
 		}(conn)
+	}
+}
+
+func (s *Server) serveConn(c net.Conn) {
+	br := bufio.NewReaderSize(c, tcpBufferSize)
+	bw := bufio.NewWriterSize(c, tcpBufferSize)
+	writeCh := make(chan outFrame, writeChanCap)
+	connDone := make(chan struct{})
+
+	var writerWG sync.WaitGroup
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		for {
+			select {
+			case <-connDone:
+				return
+			case f, ok := <-writeCh:
+				if !ok {
+					return
+				}
+				if err := writeFrame(bw, f.msgType, f.reqID, f.payload); err != nil {
+					_ = c.Close()
+					return
+				}
+				// Drain queued response frames before flushing TCP socket
+				for i := 0; i < 64; i++ {
+					select {
+					case nf, ok := <-writeCh:
+						if !ok {
+							_ = bw.Flush()
+							return
+						}
+						if err := writeFrame(bw, nf.msgType, nf.reqID, nf.payload); err != nil {
+							_ = c.Close()
+							return
+						}
+					default:
+						i = 64
+					}
+				}
+				if err := bw.Flush(); err != nil {
+					_ = c.Close()
+					return
+				}
+			}
+		}
+	}()
+
+	var handlerWG sync.WaitGroup
+	for {
+		msgType, reqID, payload, err := readFrame(br)
+		if err != nil {
+			break
+		}
+
+		handlerWG.Add(1)
+		go func(mType byte, id uint64, data []byte) {
+			defer handlerWG.Done()
+			respType, respPayload := s.dispatch(mType, data)
+			select {
+			case writeCh <- outFrame{msgType: respType, reqID: id, payload: respPayload}:
+			case <-connDone:
+			}
+		}(msgType, reqID, payload)
+	}
+
+	close(connDone)
+	handlerWG.Wait()
+	writerWG.Wait()
+}
+
+func (s *Server) dispatch(msgType byte, data []byte) (byte, []byte) {
+	switch msgType {
+	case msgAppendEntries:
+		var args AppendEntriesArgs
+		if err := decodeAppendEntriesArgs(data, &args); err != nil {
+			return msgType | msgErrorFlag, []byte(err.Error())
+		}
+		var reply AppendEntriesReply
+		if err := s.handler.AppendEntries(&args, &reply); err != nil {
+			return msgType | msgErrorFlag, []byte(err.Error())
+		}
+		return msgType, encodeAppendEntriesReply(&reply)
+
+	case msgRequestVote:
+		var args RequestVoteArgs
+		if err := decodeRequestVoteArgs(data, &args); err != nil {
+			return msgType | msgErrorFlag, []byte(err.Error())
+		}
+		var reply RequestVoteReply
+		if err := s.handler.RequestVote(&args, &reply); err != nil {
+			return msgType | msgErrorFlag, []byte(err.Error())
+		}
+		return msgType, encodeRequestVoteReply(&reply)
+
+	case msgInstallSnapshot:
+		var args InstallSnapshotArgs
+		if err := decodeInstallSnapshotArgs(data, &args); err != nil {
+			return msgType | msgErrorFlag, []byte(err.Error())
+		}
+		var reply InstallSnapshotReply
+		if err := s.handler.InstallSnapshot(&args, &reply); err != nil {
+			return msgType | msgErrorFlag, []byte(err.Error())
+		}
+		return msgType, encodeInstallSnapshotReply(&reply)
+
+	case msgClientForward:
+		var args ClientForwardArgs
+		if err := decodeClientForwardArgs(data, &args); err != nil {
+			return msgType | msgErrorFlag, []byte(err.Error())
+		}
+		var reply ClientForwardReply
+		if err := s.handler.ClientForward(&args, &reply); err != nil {
+			return msgType | msgErrorFlag, []byte(err.Error())
+		}
+		return msgType, encodeClientForwardReply(&reply)
+
+	default:
+		return msgType | msgErrorFlag, []byte(fmt.Sprintf("unknown msg type: %d", msgType))
 	}
 }
 
@@ -90,8 +234,6 @@ func (s *Server) Close() error {
 	}
 
 	err := s.listener.Close()
-
-	// Terminate active connections so ServeConn goroutines exit immediately
 	for c := range s.conns {
 		_ = c.Close()
 		delete(s.conns, c)
@@ -102,117 +244,298 @@ func (s *Server) Close() error {
 	return err
 }
 
-// Client provides pooled, long-lived RPC connections with automatic reconnection
-// to peer Raft nodes, preventing socket churn and TIME_WAIT socket exhaustion.
-type Client struct {
+// peerConn is a multiplexed, pipelined bidirectional binary TCP connection to a single peer.
+type peerConn struct {
+	addr    string
+	conn    net.Conn
+	writeCh chan outFrame
+	done    chan struct{}
+	closed  atomic.Bool
+
+	seq     atomic.Uint64
 	mu      sync.Mutex
-	timeout time.Duration
-	clients map[string]*rpc.Client
-	closed  bool
+	pending map[uint64]chan respFrame
 }
 
-// NewClient creates a new pooled transport client.
-func NewClient(timeout time.Duration) *Client {
-	return &Client{
-		timeout: timeout,
-		clients: make(map[string]*rpc.Client),
+func dialPeerConn(addr string, timeout time.Duration) (*peerConn, error) {
+	conn, err := net.DialTimeout("tcp", addr, timeout)
+	if err != nil {
+		return nil, err
+	}
+	tuneTCPConn(conn)
+
+	pc := &peerConn{
+		addr:    addr,
+		conn:    conn,
+		writeCh: make(chan outFrame, writeChanCap),
+		done:    make(chan struct{}),
+		pending: make(map[uint64]chan respFrame),
+	}
+	go pc.writeLoop()
+	go pc.readLoop()
+	return pc, nil
+}
+
+func (pc *peerConn) writeLoop() {
+	bw := bufio.NewWriterSize(pc.conn, tcpBufferSize)
+	for {
+		select {
+		case <-pc.done:
+			return
+		case f := <-pc.writeCh:
+			if err := writeFrame(bw, f.msgType, f.reqID, f.payload); err != nil {
+				pc.closeWithError(err)
+				return
+			}
+			// Batch-drain queued outbound requests before flushing
+			for i := 0; i < 64; i++ {
+				select {
+				case nf := <-pc.writeCh:
+					if err := writeFrame(bw, nf.msgType, nf.reqID, nf.payload); err != nil {
+						pc.closeWithError(err)
+						return
+					}
+				default:
+					i = 64
+				}
+			}
+			if err := bw.Flush(); err != nil {
+				pc.closeWithError(err)
+				return
+			}
+		}
 	}
 }
 
-// RequestVote sends a RequestVote RPC to the peer at addr using a persistent connection.
+func (pc *peerConn) readLoop() {
+	br := bufio.NewReaderSize(pc.conn, tcpBufferSize)
+	for {
+		msgType, reqID, payload, err := readFrame(br)
+		if err != nil {
+			pc.closeWithError(err)
+			return
+		}
+
+		pc.mu.Lock()
+		ch, ok := pc.pending[reqID]
+		if ok {
+			delete(pc.pending, reqID)
+		}
+		pc.mu.Unlock()
+
+		if ok {
+			if msgType&msgErrorFlag != 0 {
+				ch <- respFrame{err: errors.New(string(payload)), appErr: true}
+			} else {
+				ch <- respFrame{payload: payload}
+			}
+		}
+	}
+}
+
+func (pc *peerConn) closeWithError(err error) {
+	if !pc.closed.CompareAndSwap(false, true) {
+		return
+	}
+	close(pc.done)
+	_ = pc.conn.Close()
+
+	pc.mu.Lock()
+	for id, ch := range pc.pending {
+		delete(pc.pending, id)
+		ch <- respFrame{err: err}
+	}
+	pc.mu.Unlock()
+}
+
+func (pc *peerConn) Close() error {
+	pc.closeWithError(errors.New("transport connection closed"))
+	return nil
+}
+
+var timerPool = sync.Pool{
+	New: func() any {
+		t := time.NewTimer(time.Hour)
+		if !t.Stop() {
+			select {
+			case <-t.C:
+			default:
+			}
+		}
+		return t
+	},
+}
+
+func (pc *peerConn) call(msgType byte, payload []byte, timeout time.Duration) ([]byte, bool, error) {
+	if pc.closed.Load() {
+		return nil, false, errors.New("connection closed")
+	}
+
+	reqID := pc.seq.Add(1)
+	ch := make(chan respFrame, 1)
+
+	pc.mu.Lock()
+	if pc.closed.Load() {
+		pc.mu.Unlock()
+		return nil, false, errors.New("connection closed")
+	}
+	pc.pending[reqID] = ch
+	pc.mu.Unlock()
+
+	select {
+	case pc.writeCh <- outFrame{msgType: msgType, reqID: reqID, payload: payload}:
+	case <-pc.done:
+		return nil, false, errors.New("connection closed")
+	}
+
+	t := timerPool.Get().(*time.Timer)
+	t.Reset(timeout)
+	defer func() {
+		if !t.Stop() {
+			select {
+			case <-t.C:
+			default:
+			}
+		}
+		timerPool.Put(t)
+	}()
+
+	select {
+	case resp := <-ch:
+		return resp.payload, resp.appErr, resp.err
+	case <-t.C:
+		pc.mu.Lock()
+		delete(pc.pending, reqID)
+		pc.mu.Unlock()
+		return nil, false, fmt.Errorf("rpc timed out after %v", timeout)
+	}
+}
+
+// Client provides pooled, multiplexed, pipelined binary TCP connections with automatic reconnection
+// to peer Raft nodes, using separate lanes for Raft consensus vs ClientForward traffic.
+type Client struct {
+	mu         sync.Mutex
+	timeout    time.Duration
+	clients    map[string]*peerConn // Raft consensus lane
+	fwdClients map[string]*peerConn // ClientForward lane (prevents HOL blocking)
+	closed     bool
+}
+
+// NewClient creates a new pooled binary transport client.
+func NewClient(timeout time.Duration) *Client {
+	return &Client{
+		timeout:    timeout,
+		clients:    make(map[string]*peerConn),
+		fwdClients: make(map[string]*peerConn),
+	}
+}
+
+// RequestVote sends a RequestVote RPC to the peer at addr.
 func (c *Client) RequestVote(addr string, args *RequestVoteArgs, reply *RequestVoteReply) error {
-	return c.call(addr, "Raft.RequestVote", args, reply)
+	resp, err := c.call(addr, false, msgRequestVote, encodeRequestVoteArgs(args))
+	if err != nil {
+		return err
+	}
+	return decodeRequestVoteReply(resp, reply)
 }
 
-// AppendEntries sends an AppendEntries RPC to the peer at addr using a persistent connection.
+// AppendEntries sends an AppendEntries RPC to the peer at addr.
 func (c *Client) AppendEntries(addr string, args *AppendEntriesArgs, reply *AppendEntriesReply) error {
-	return c.call(addr, "Raft.AppendEntries", args, reply)
+	resp, err := c.call(addr, false, msgAppendEntries, encodeAppendEntriesArgs(args))
+	if err != nil {
+		return err
+	}
+	return decodeAppendEntriesReply(resp, reply)
 }
 
-// InstallSnapshot sends an InstallSnapshot RPC to the peer at addr using a persistent connection.
+// InstallSnapshot sends an InstallSnapshot RPC to the peer at addr.
 func (c *Client) InstallSnapshot(addr string, args *InstallSnapshotArgs, reply *InstallSnapshotReply) error {
-	return c.call(addr, "Raft.InstallSnapshot", args, reply)
+	resp, err := c.call(addr, false, msgInstallSnapshot, encodeInstallSnapshotArgs(args))
+	if err != nil {
+		return err
+	}
+	return decodeInstallSnapshotReply(resp, reply)
 }
 
-// ClientForward transparently proxies a client operation to the cluster leader at addr.
+// ClientForward transparently proxies a client operation to the cluster leader at addr
+// over a dedicated non-consensus lane.
 func (c *Client) ClientForward(addr string, args *ClientForwardArgs, reply *ClientForwardReply) error {
-	return c.call(addr, "Raft.ClientForward", args, reply)
+	resp, err := c.call(addr, true, msgClientForward, encodeClientForwardArgs(args))
+	if err != nil {
+		return err
+	}
+	return decodeClientForwardReply(resp, reply)
 }
 
-// getOrCreateClient returns an existing active RPC client or establishes a new persistent connection.
-func (c *Client) getOrCreateClient(addr string) (*rpc.Client, error) {
+func (c *Client) getOrCreateClient(addr string, isForward bool) (*peerConn, error) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return nil, errors.New("transport client is closed")
 	}
 
-	if client, ok := c.clients[addr]; ok {
+	pool := c.clients
+	if isForward {
+		pool = c.fwdClients
+	}
+
+	if pc, ok := pool[addr]; ok && !pc.closed.Load() {
 		c.mu.Unlock()
-		return client, nil
+		return pc, nil
 	}
 	c.mu.Unlock()
 
-	// Dial outside the lock so we don't block calls to other peers
-	conn, err := net.DialTimeout("tcp", addr, c.timeout)
+	pc, err := dialPeerConn(addr, c.timeout)
 	if err != nil {
 		return nil, err
 	}
 
-	rpcClient := rpc.NewClient(conn)
-
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if c.closed {
-		_ = rpcClient.Close()
+		_ = pc.Close()
 		return nil, errors.New("transport client is closed")
 	}
 
-	// Double-check if another goroutine dialed in the meantime
-	if existing, ok := c.clients[addr]; ok {
-		_ = rpcClient.Close()
+	if existing, ok := pool[addr]; ok && !existing.closed.Load() {
+		_ = pc.Close()
 		return existing, nil
 	}
 
-	c.clients[addr] = rpcClient
-	return rpcClient, nil
+	pool[addr] = pc
+	return pc, nil
 }
 
-// removeClient evicts and closes a disconnected or failed client from the pool.
-func (c *Client) removeClient(addr string, failedClient *rpc.Client) {
+func (c *Client) removeClient(addr string, isForward bool, failed *peerConn) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if current, ok := c.clients[addr]; ok && current == failedClient {
-		delete(c.clients, addr)
-		_ = failedClient.Close()
+	pool := c.clients
+	if isForward {
+		pool = c.fwdClients
+	}
+
+	if current, ok := pool[addr]; ok && current == failed {
+		delete(pool, addr)
+		_ = failed.Close()
 	}
 }
 
-func (c *Client) call(addr string, method string, args any, reply any) error {
-	rpcClient, err := c.getOrCreateClient(addr)
+func (c *Client) call(addr string, isForward bool, msgType byte, payload []byte) ([]byte, error) {
+	pc, err := c.getOrCreateClient(addr, isForward)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	done := make(chan *rpc.Call, 1)
-	rpcClient.Go(method, args, reply, done)
-
-	select {
-	case call := <-done:
-		if call.Error != nil {
-			// Evict dead connection on error so next call will reconnect
-			c.removeClient(addr, rpcClient)
-			return call.Error
+	resp, isAppErr, err := pc.call(msgType, payload, c.timeout)
+	if err != nil {
+		if !isAppErr {
+			c.removeClient(addr, isForward, pc)
 		}
-		return nil
-
-	case <-time.After(c.timeout):
-		// Evict on timeout to avoid hanging connections
-		c.removeClient(addr, rpcClient)
-		return fmt.Errorf("rpc %s to %s timed out after %v", method, addr, c.timeout)
+		return nil, err
 	}
+	return resp, nil
 }
 
 // Close closes all pooled connections.
@@ -221,9 +544,13 @@ func (c *Client) Close() error {
 	defer c.mu.Unlock()
 
 	c.closed = true
-	for addr, client := range c.clients {
-		_ = client.Close()
+	for addr, pc := range c.clients {
+		_ = pc.Close()
 		delete(c.clients, addr)
+	}
+	for addr, pc := range c.fwdClients {
+		_ = pc.Close()
+		delete(c.fwdClients, addr)
 	}
 	return nil
 }

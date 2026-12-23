@@ -1,13 +1,12 @@
 package state
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 var (
@@ -24,6 +23,11 @@ var (
 	// ErrMemoryLimitExceeded indicates that a write mutation was rejected because
 	// the key-value store reached its configured memory capacity limit.
 	ErrMemoryLimitExceeded = errors.New("memory limit exceeded")
+)
+
+const (
+	numShards         = 64
+	maxClientSessions = 10000
 )
 
 // EvictionPolicy defines how the state machine behaves when maxMemoryBytes is reached.
@@ -122,82 +126,133 @@ type SnapshotState struct {
 	ClientSessions map[string]ClientResult `json:"client_sessions"`
 }
 
-// KVStore is a thread-safe, linearizable in-memory key-value state machine.
-type KVStore struct {
-	mu sync.RWMutex
-
-	// Key -> Versioned Item
+type kvShard struct {
+	mu   sync.RWMutex
 	data map[string]Item
-
-	// Global revision: increments monotonically on every write mutation
-	revision uint64
-
-	// Raft §8 deduplication table: ClientID -> last executed ClientResult
-	clientSessions map[string]ClientResult
-
-	// Real-time key/prefix subscription dispatcher
-	hub *WatcherHub
-
-	// Memory limits and eviction policy
-	maxMemoryBytes  int64
-	evictionPolicy  EvictionPolicy
-	usedMemoryBytes int64
+	_    [40]byte // cache-line padding to prevent false sharing
 }
 
-// NewKVStore creates an initialized in-memory KV store state machine.
+type lruNode struct {
+	key  string
+	prev *lruNode
+	next *lruNode
+}
+
+type sessionEntry struct {
+	clientID string
+	result   ClientResult
+	prev     *sessionEntry
+	next     *sessionEntry
+}
+
+// KVStore is a 64-shard, thread-safe, linearizable in-memory key-value state machine
+// with O(1) LRU eviction and bounded Raft §8 client session deduplication.
+type KVStore struct {
+	shards [numShards]kvShard
+
+	// writeMu serializes state mutations without blocking concurrent Get() reads on other shards.
+	writeMu sync.Mutex
+
+	// Global revision: increments monotonically on every write mutation
+	revision atomic.Uint64
+
+	// Bounded Raft §8 deduplication table: ClientID -> last executed ClientResult (max 10k LRU)
+	clientSessions map[string]*sessionEntry
+	sessHead       *sessionEntry // oldest
+	sessTail       *sessionEntry // newest
+
+	// O(1) intrusive doubly-linked list for deterministic ModRevision-order LRU eviction
+	lruMap  map[string]*lruNode
+	lruHead *lruNode // oldest modified
+	lruTail *lruNode // newest modified
+
+	// Real-time key/prefix subscription dispatcher
+	hubMu sync.RWMutex
+	hub   *WatcherHub
+
+	// Memory limits and eviction policy
+	maxMemoryBytes  atomic.Int64
+	usedMemoryBytes atomic.Int64
+	evictionPolicy  EvictionPolicy
+}
+
+func shardIndex(key string) uint32 {
+	var h uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return h & (numShards - 1)
+}
+
+// NewKVStore creates an initialized 64-shard in-memory KV store state machine.
 func NewKVStore() *KVStore {
-	return &KVStore{
-		data:           make(map[string]Item),
-		revision:       0,
-		clientSessions: make(map[string]ClientResult),
+	s := &KVStore{
+		clientSessions: make(map[string]*sessionEntry),
+		lruMap:         make(map[string]*lruNode),
 		hub:            NewWatcherHub(1000),
 		evictionPolicy: EvictionPolicyReject,
 	}
+	for i := range s.shards {
+		s.shards[i].data = make(map[string]Item)
+	}
+	return s
 }
 
 // SetMemoryLimit configures the maximum memory allowance in bytes and the eviction policy.
 // If maxBytes is 0, memory capacity is unlimited.
 func (s *KVStore) SetMemoryLimit(maxBytes int64, policy EvictionPolicy) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 
 	if policy == "" {
 		policy = EvictionPolicyReject
 	}
-	s.maxMemoryBytes = maxBytes
+	s.maxMemoryBytes.Store(maxBytes)
 	s.evictionPolicy = policy
 }
 
 // MemoryStats returns the current tracked memory footprint, configured maximum, and eviction policy.
 func (s *KVStore) MemoryStats() (usedBytes int64, maxBytes int64, policy EvictionPolicy) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.usedMemoryBytes, s.maxMemoryBytes, s.evictionPolicy
+	s.writeMu.Lock()
+	pol := s.evictionPolicy
+	s.writeMu.Unlock()
+	return s.usedMemoryBytes.Load(), s.maxMemoryBytes.Load(), pol
 }
 
 // SetWatcherHub configures a custom WatcherHub.
 func (s *KVStore) SetWatcherHub(hub *WatcherHub) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.hubMu.Lock()
 	s.hub = hub
-	if hub != nil && s.revision > 0 {
-		hub.SetCurrentRevision(s.revision)
+	s.hubMu.Unlock()
+	if hub != nil {
+		if rev := s.revision.Load(); rev > 0 {
+			hub.SetCurrentRevision(rev)
+		}
 	}
 }
 
 // WatcherHub returns the active WatcherHub attached to the state machine.
 func (s *KVStore) WatcherHub() *WatcherHub {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.hub
+	s.hubMu.RLock()
+	h := s.hub
+	s.hubMu.RUnlock()
+	return h
 }
 
-// Get retrieves the current value and version metadata for a key.
-func (s *KVStore) Get(key string) (Item, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *KVStore) getHub() *WatcherHub {
+	s.hubMu.RLock()
+	h := s.hub
+	s.hubMu.RUnlock()
+	return h
+}
 
-	item, exists := s.data[key]
+// Get retrieves the current value and version metadata for a key (shard-local RLock only).
+func (s *KVStore) Get(key string) (Item, error) {
+	sh := &s.shards[shardIndex(key)]
+	sh.mu.RLock()
+	item, exists := sh.data[key]
+	sh.mu.RUnlock()
 	if !exists {
 		return Item{}, ErrKeyNotFound
 	}
@@ -206,72 +261,172 @@ func (s *KVStore) Get(key string) (Item, error) {
 
 // ScanPrefix returns all items whose key starts with the specified prefix.
 func (s *KVStore) ScanPrefix(prefix string) map[string]Item {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	results := make(map[string]Item)
-	for k, item := range s.data {
-		if strings.HasPrefix(k, prefix) {
-			results[k] = item
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.RLock()
+		for k, item := range sh.data {
+			if strings.HasPrefix(k, prefix) {
+				results[k] = item
+			}
 		}
+		sh.mu.RUnlock()
 	}
 	return results
+}
+
+func (s *KVStore) lruTouchLocked(key string) {
+	if node, ok := s.lruMap[key]; ok {
+		if node == s.lruTail {
+			return
+		}
+		s.lruRemoveNodeLocked(node)
+		s.lruAppendTailLocked(node)
+		return
+	}
+	node := &lruNode{key: key}
+	s.lruMap[key] = node
+	s.lruAppendTailLocked(node)
+}
+
+func (s *KVStore) lruDeleteLocked(key string) {
+	if node, ok := s.lruMap[key]; ok {
+		s.lruRemoveNodeLocked(node)
+		delete(s.lruMap, key)
+	}
+}
+
+func (s *KVStore) lruRemoveNodeLocked(node *lruNode) {
+	if node.prev != nil {
+		node.prev.next = node.next
+	} else {
+		s.lruHead = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else {
+		s.lruTail = node.prev
+	}
+	node.prev = nil
+	node.next = nil
+}
+
+func (s *KVStore) lruAppendTailLocked(node *lruNode) {
+	node.prev = s.lruTail
+	node.next = nil
+	if s.lruTail != nil {
+		s.lruTail.next = node
+	} else {
+		s.lruHead = node
+	}
+	s.lruTail = node
+}
+
+func (s *KVStore) recordSessionLocked(clientID string, res ClientResult) {
+	if entry, ok := s.clientSessions[clientID]; ok {
+		entry.result = res
+		if entry != s.sessTail {
+			s.removeSessionNodeLocked(entry)
+			s.appendSessionTailLocked(entry)
+		}
+		return
+	}
+
+	if len(s.clientSessions) >= maxClientSessions && s.sessHead != nil {
+		oldest := s.sessHead
+		s.removeSessionNodeLocked(oldest)
+		delete(s.clientSessions, oldest.clientID)
+	}
+
+	entry := &sessionEntry{clientID: clientID, result: res}
+	s.clientSessions[clientID] = entry
+	s.appendSessionTailLocked(entry)
+}
+
+func (s *KVStore) removeSessionNodeLocked(e *sessionEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		s.sessHead = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		s.sessTail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+}
+
+func (s *KVStore) appendSessionTailLocked(e *sessionEntry) {
+	e.prev = s.sessTail
+	e.next = nil
+	if s.sessTail != nil {
+		s.sessTail.next = e
+	} else {
+		s.sessHead = e
+	}
+	s.sessTail = e
 }
 
 // Put updates or creates a key-value pair, incrementing its per-key version
 // and the global state machine revision.
 func (s *KVStore) Put(key, value string) Item {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	s.writeMu.Lock()
 	item, _ := s.putLocked(key, value)
+	s.writeMu.Unlock()
 	return item
 }
 
 func (s *KVStore) putLocked(key, value string) (Item, error) {
+	sh := &s.shards[shardIndex(key)]
+	sh.mu.RLock()
+	existing, exists := sh.data[key]
+	sh.mu.RUnlock()
+
 	var oldSize int64
-	if existing, exists := s.data[key]; exists {
+	if exists {
 		oldSize = itemSize(key, existing.Value)
 	}
 	newSize := itemSize(key, value)
 	delta := newSize - oldSize
 
-	if s.maxMemoryBytes > 0 && s.usedMemoryBytes+delta > s.maxMemoryBytes {
+	maxMem := s.maxMemoryBytes.Load()
+	hub := s.getHub()
+
+	if maxMem > 0 && s.usedMemoryBytes.Load()+delta > maxMem {
 		if s.evictionPolicy == EvictionPolicyReject || s.evictionPolicy == "" {
 			return Item{}, ErrMemoryLimitExceeded
 		}
 
 		if s.evictionPolicy == EvictionPolicyLRU {
-			// Deterministically evict items with lowest ModRevision
-			for s.usedMemoryBytes+delta > s.maxMemoryBytes {
-				var oldestKey string
-				var oldestRev uint64 = math.MaxUint64
-
-				for k, itm := range s.data {
-					if k == key {
-						continue // Do not evict the key currently being mutated
-					}
-					if itm.ModRevision < oldestRev {
-						oldestRev = itm.ModRevision
-						oldestKey = k
-					}
+			// O(1) eviction from intrusive doubly-linked list head (lowest ModRevision)
+			for s.usedMemoryBytes.Load()+delta > maxMem {
+				victim := s.lruHead
+				for victim != nil && victim.key == key {
+					victim = victim.next
 				}
-
-				if oldestKey == "" {
-					// Cannot free enough space (e.g. this single key exceeds maxMemoryBytes)
+				if victim == nil {
 					return Item{}, ErrMemoryLimitExceeded
 				}
+				victimKey := victim.key
+				s.lruRemoveNodeLocked(victim)
+				delete(s.lruMap, victimKey)
 
-				evicted := s.data[oldestKey]
-				delete(s.data, oldestKey)
-				s.usedMemoryBytes -= itemSize(oldestKey, evicted.Value)
+				vShard := &s.shards[shardIndex(victimKey)]
+				vShard.mu.Lock()
+				evicted := vShard.data[victimKey]
+				delete(vShard.data, victimKey)
+				vShard.mu.Unlock()
 
-				if s.hub != nil {
-					s.hub.Publish(WatchEvent{
+				s.usedMemoryBytes.Add(-itemSize(victimKey, evicted.Value))
+
+				if hub != nil {
+					hub.Publish(WatchEvent{
 						Type:        EventDelete,
-						Key:         oldestKey,
+						Key:         victimKey,
 						Version:     evicted.Version + 1,
-						ModRevision: s.revision,
+						ModRevision: s.revision.Load(),
 						PrevValue:   evicted.Value,
 					})
 				}
@@ -279,12 +434,12 @@ func (s *KVStore) putLocked(key, value string) (Item, error) {
 		}
 	}
 
-	s.revision++
-	s.usedMemoryBytes += delta
+	newRev := s.revision.Add(1)
+	s.usedMemoryBytes.Add(delta)
 
 	var newVersion uint64 = 1
 	var prevVal string
-	if existing, exists := s.data[key]; exists {
+	if exists {
 		newVersion = existing.Version + 1
 		prevVal = existing.Value
 	}
@@ -292,18 +447,23 @@ func (s *KVStore) putLocked(key, value string) (Item, error) {
 	item := Item{
 		Value:       value,
 		Version:     newVersion,
-		ModRevision: s.revision,
+		ModRevision: newRev,
 	}
 
-	s.data[key] = item
+	sh.mu.Lock()
+	sh.data[key] = item
+	sh.mu.Unlock()
 
-	if s.hub != nil {
-		s.hub.Publish(WatchEvent{
+	// Only maintain LRU list nodes if memory limit / LRU eviction could be used, or always in O(1)
+	s.lruTouchLocked(key)
+
+	if hub != nil {
+		hub.Publish(WatchEvent{
 			Type:        EventPut,
 			Key:         key,
 			Value:       value,
 			Version:     newVersion,
-			ModRevision: s.revision,
+			ModRevision: newRev,
 			PrevValue:   prevVal,
 		})
 	}
@@ -312,31 +472,27 @@ func (s *KVStore) putLocked(key, value string) (Item, error) {
 }
 
 // PutWithClient executes a Put with Raft §8 client deduplication.
-// If the command with this (clientID, sequenceNum) was already executed,
-// the cached result is returned without re-incrementing versions or mutating state.
 func (s *KVStore) PutWithClient(clientID string, seqNum uint64, key, value string) Item {
 	item, _ := s.PutWithClientAndVersion(clientID, seqNum, key, value, nil)
 	return item
 }
 
 // PutWithClientAndVersion executes a Put with Raft §8 client deduplication and optional atomic CAS.
-// When expectedVersion is non-nil:
-//   - If *expectedVersion == 0, the key must not exist (create-only).
-//   - If *expectedVersion > 0, the key must exist and its Version must equal *expectedVersion.
-//
-// If the version does not match, ErrVersionMismatch is returned without modifying state.
 func (s *KVStore) PutWithClientAndVersion(clientID string, seqNum uint64, key, value string, expectedVersion *uint64) (Item, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 
 	if clientID != "" {
-		if session, ok := s.clientSessions[clientID]; ok && session.SequenceNum >= seqNum {
-			return session.Item, nil
+		if session, ok := s.clientSessions[clientID]; ok && session.result.SequenceNum >= seqNum {
+			return session.result.Item, nil
 		}
 	}
 
 	if expectedVersion != nil {
-		existing, exists := s.data[key]
+		sh := &s.shards[shardIndex(key)]
+		sh.mu.RLock()
+		existing, exists := sh.data[key]
+		sh.mu.RUnlock()
 		if *expectedVersion == 0 {
 			if exists {
 				return Item{}, ErrVersionMismatch
@@ -354,55 +510,58 @@ func (s *KVStore) PutWithClientAndVersion(clientID string, seqNum uint64, key, v
 	}
 
 	if clientID != "" {
-		s.clientSessions[clientID] = ClientResult{
+		s.recordSessionLocked(clientID, ClientResult{
 			SequenceNum: seqNum,
 			Item:        item,
-		}
+		})
 	}
 
 	return item, nil
 }
 
-// Revision returns the current global revision of the store.
+// Revision returns the current global revision of the store (lock-free).
 func (s *KVStore) Revision() uint64 {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.revision
+	return s.revision.Load()
 }
 
 // Delete removes a key-value pair from the store and returns the deleted Item.
 func (s *KVStore) Delete(key string) (Item, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	return s.deleteLocked(key)
 }
 
 func (s *KVStore) deleteLocked(key string) (Item, error) {
-	existing, exists := s.data[key]
+	sh := &s.shards[shardIndex(key)]
+	sh.mu.Lock()
+	existing, exists := sh.data[key]
 	if !exists {
+		sh.mu.Unlock()
 		return Item{}, ErrKeyNotFound
 	}
+	delete(sh.data, key)
+	sh.mu.Unlock()
 
-	s.revision++
+	s.lruDeleteLocked(key)
+
+	newRev := s.revision.Add(1)
 	deletedItem := Item{
 		Value:       existing.Value,
 		Version:     existing.Version + 1,
-		ModRevision: s.revision,
+		ModRevision: newRev,
 	}
 
-	s.usedMemoryBytes -= itemSize(key, existing.Value)
-	if s.usedMemoryBytes < 0 {
-		s.usedMemoryBytes = 0
+	newUsed := s.usedMemoryBytes.Add(-itemSize(key, existing.Value))
+	if newUsed < 0 {
+		s.usedMemoryBytes.Store(0)
 	}
-	delete(s.data, key)
 
-	if s.hub != nil {
-		s.hub.Publish(WatchEvent{
+	if hub := s.getHub(); hub != nil {
+		hub.Publish(WatchEvent{
 			Type:        EventDelete,
 			Key:         key,
 			Version:     deletedItem.Version,
-			ModRevision: s.revision,
+			ModRevision: newRev,
 			PrevValue:   existing.Value,
 		})
 	}
@@ -412,12 +571,12 @@ func (s *KVStore) deleteLocked(key string) (Item, error) {
 
 // DeleteWithClient executes a Delete with Raft §8 client deduplication.
 func (s *KVStore) DeleteWithClient(clientID string, seqNum uint64, key string) (Item, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 
 	if clientID != "" {
-		if session, ok := s.clientSessions[clientID]; ok && session.SequenceNum >= seqNum {
-			return session.Item, nil
+		if session, ok := s.clientSessions[clientID]; ok && session.result.SequenceNum >= seqNum {
+			return session.result.Item, nil
 		}
 	}
 
@@ -427,82 +586,118 @@ func (s *KVStore) DeleteWithClient(clientID string, seqNum uint64, key string) (
 	}
 
 	if clientID != "" {
-		s.clientSessions[clientID] = ClientResult{
+		s.recordSessionLocked(clientID, ClientResult{
 			SequenceNum: seqNum,
 			Item:        item,
-		}
+		})
 	}
 
 	return item, nil
 }
 
-// Apply executes a serialized command (e.g., from Raft committed entries)
-// against the state machine.
+// Apply executes a serialized command (binary or JSON) against the state machine.
 func (s *KVStore) Apply(cmdBytes []byte) (Item, error) {
+	item, _, _, err := s.ApplyWithMeta(cmdBytes)
+	return item, err
+}
+
+// ApplyWithMeta executes a serialized command and returns the decoded ClientID and SequenceNum
+// so callers do not need to decode cmdBytes a second time.
+func (s *KVStore) ApplyWithMeta(cmdBytes []byte) (Item, string, uint64, error) {
 	var cmd Command
-	if err := json.Unmarshal(cmdBytes, &cmd); err != nil {
-		return Item{}, fmt.Errorf("%w: %v", ErrInvalidCommand, err)
+	if err := DecodeCommand(cmdBytes, &cmd); err != nil {
+		return Item{}, "", 0, err
 	}
 
 	switch cmd.Op {
 	case OpPut:
 		item, err := s.PutWithClientAndVersion(cmd.ClientID, cmd.SequenceNum, cmd.Key, cmd.Value, cmd.ExpectedVersion)
-		return item, err
+		return item, cmd.ClientID, cmd.SequenceNum, err
 
 	case OpGet:
 		item, err := s.Get(cmd.Key)
-		return item, err
+		return item, cmd.ClientID, cmd.SequenceNum, err
 
 	case OpDelete:
 		item, err := s.DeleteWithClient(cmd.ClientID, cmd.SequenceNum, cmd.Key)
-		return item, err
+		return item, cmd.ClientID, cmd.SequenceNum, err
 
 	default:
-		return Item{}, fmt.Errorf("unknown operation type: %s", cmd.Op)
+		return Item{}, cmd.ClientID, cmd.SequenceNum, fmt.Errorf("unknown operation type: %s", cmd.Op)
 	}
 }
 
-// Snapshot serializes the complete state for Raft snapshotting / log compaction.
+// Snapshot serializes the complete state for Raft snapshotting / log compaction in binary format.
 func (s *KVStore) Snapshot() ([]byte, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	allData := make(map[string]Item, len(s.lruMap))
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.RLock()
+		for k, v := range sh.data {
+			allData[k] = v
+		}
+		sh.mu.RUnlock()
+	}
+
+	sessions := make(map[string]ClientResult, len(s.clientSessions))
+	for cid, entry := range s.clientSessions {
+		sessions[cid] = entry.result
+	}
 
 	snap := SnapshotState{
-		Data:           s.data,
-		Revision:       s.revision,
-		ClientSessions: s.clientSessions,
+		Data:           allData,
+		Revision:       s.revision.Load(),
+		ClientSessions: sessions,
 	}
 
-	return json.Marshal(snap)
+	return EncodeSnapshot(&snap), nil
 }
 
-// Restore restores the state machine from a snapshot payload.
+// Restore restores the state machine from a binary or legacy JSON snapshot payload.
 func (s *KVStore) Restore(data []byte) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	var snap SnapshotState
-	if err := json.Unmarshal(data, &snap); err != nil {
-		return fmt.Errorf("failed to unmarshal snapshot: %w", err)
+	snap, err := DecodeSnapshot(data)
+	if err != nil {
+		return err
 	}
 
-	s.data = snap.Data
-	if s.data == nil {
-		s.data = make(map[string]Item)
-	}
-	s.revision = snap.Revision
-	s.clientSessions = snap.ClientSessions
-	if s.clientSessions == nil {
-		s.clientSessions = make(map[string]ClientResult)
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.Lock()
+		sh.data = make(map[string]Item)
+		sh.mu.Unlock()
 	}
 
-	s.usedMemoryBytes = 0
-	for k, itm := range s.data {
-		s.usedMemoryBytes += itemSize(k, itm.Value)
+	s.lruMap = make(map[string]*lruNode, len(snap.Data))
+	s.lruHead = nil
+	s.lruTail = nil
+
+	var used int64
+	for k, itm := range snap.Data {
+		sh := &s.shards[shardIndex(k)]
+		sh.mu.Lock()
+		sh.data[k] = itm
+		sh.mu.Unlock()
+		s.lruTouchLocked(k)
+		used += itemSize(k, itm.Value)
+	}
+	s.usedMemoryBytes.Store(used)
+	s.revision.Store(snap.Revision)
+
+	s.clientSessions = make(map[string]*sessionEntry, len(snap.ClientSessions))
+	s.sessHead = nil
+	s.sessTail = nil
+	for cid, res := range snap.ClientSessions {
+		s.recordSessionLocked(cid, res)
 	}
 
-	if s.hub != nil {
-		s.hub.Reset(s.revision)
+	if hub := s.getHub(); hub != nil {
+		hub.Reset(snap.Revision)
 	}
 
 	return nil

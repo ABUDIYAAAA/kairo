@@ -183,8 +183,8 @@ func TestFileStorageTornWriteRecovery(t *testing.T) {
 	}
 	_ = fs.Close()
 
-	// Corrupt / append garbage bytes at the end of raft.log simulating a power cut mid-write
-	logPath := filepath.Join(dir, logFileName)
+	// Corrupt / append garbage bytes at the end of the active WAL segment simulating a power cut mid-write
+	logPath := filepath.Join(dir, segmentFileName(1))
 	f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
 		t.Fatalf("failed to open log for corrupting: %v", err)
