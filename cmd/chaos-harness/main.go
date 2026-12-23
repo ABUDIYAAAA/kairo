@@ -1132,10 +1132,11 @@ func main() {
 	}
 
 	time.Sleep(*durationFlag)
-	close(stopLoadCh)
-	wg.Wait()
+	// Stop Chaos Monkey first so in-flight crash/reboot cycles finish while workers are still writing
 	close(stopChaosCh)
 	chaosWg.Wait()
+	close(stopLoadCh)
+	wg.Wait()
 
 	// Heal network mesh completely
 	net.Heal()

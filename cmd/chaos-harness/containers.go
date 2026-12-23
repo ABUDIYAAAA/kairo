@@ -446,10 +446,11 @@ func runContainerChaosHarness(
 	}
 
 	time.Sleep(duration)
-	close(stopLoadCh)
-	wg.Wait()
+	// Stop Chaos Monkey first so in-flight crash/reboot cycles finish while workers are still writing
 	close(stopChaosCh)
 	chaosWg.Wait()
+	close(stopLoadCh)
+	wg.Wait()
 
 	// Ensure any currently stopped container is restarted
 	crashedMu.Lock()
