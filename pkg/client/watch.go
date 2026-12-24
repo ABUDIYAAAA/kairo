@@ -43,6 +43,14 @@ func (c *Client) runWatchStream(
 ) {
 	defer close(ch)
 
+	if c.pool == nil {
+		select {
+		case ch <- WatchResponse{Err: ErrHTTPNotConfigured}:
+		case <-ctx.Done():
+		}
+		return
+	}
+
 	// Combine caller's ctx with client closeCh so closing client terminates active HTTP connections immediately
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()

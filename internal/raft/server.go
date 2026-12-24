@@ -965,6 +965,19 @@ func (s *RaftServer) waitAppliedAndGet(key string, readIndex uint64, timeout tim
 	}
 }
 
+// TryFastLinearizableGet serves a non-blocking, zero-RTT linearizable read if and only if
+// the Leader Lease is active and local state has applied through commitIndex.
+// Returns (zero, false, nil) when waiting or ReadIndex is required.
+func (s *RaftServer) TryFastLinearizableGet(key string) (state.Item, bool, error) {
+	if !s.disableLeaderLease && s.HasValidLease() {
+		if s.lastApplied.Load() >= s.node.CommitIndex() {
+			item, err := s.kv.Get(key)
+			return item, true, err
+		}
+	}
+	return state.Item{}, false, nil
+}
+
 // LinearizableGetWithTimeout executes a linearizable read with a caller-provided timeout.
 func (s *RaftServer) LinearizableGetWithTimeout(key string, timeout time.Duration) (state.Item, error) {
 	if !s.disableLeaderLease && s.HasValidLease() {

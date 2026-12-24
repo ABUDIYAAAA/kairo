@@ -9,11 +9,10 @@ import (
 var HandshakeMagic = [4]byte{'K', 'R', 'P', '1'}
 
 const (
-	OpGet      byte = 1
-	OpPut      byte = 2
-	OpDelete   byte = 3
-	OpPing     byte = 4
-	OpBatchPut byte = 5
+	OpGet    byte = 1
+	OpPut    byte = 2
+	OpDelete byte = 3
+	OpPing   byte = 4
 )
 
 const (
@@ -30,7 +29,6 @@ const (
 	GetFlagStale byte = 1 << 0
 
 	PutFlagExpectedVersion byte = 1 << 0
-	PutFlagClientID        byte = 1 << 1
 )
 
 // Request frame header: [4B payloadLen][8B reqID][1B opCode] = 13 bytes

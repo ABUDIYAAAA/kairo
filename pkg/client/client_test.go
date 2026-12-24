@@ -928,3 +928,35 @@ func TestClientWatch_FailsFastOn401(t *testing.T) {
 		t.Fatalf("expected 1 Watch attempt on 401, got %d", hits.Load())
 	}
 }
+
+func TestClientBinaryOnly_NoNilPoolPanicAndCtxCancel(t *testing.T) {
+	cli, err := New(Config{
+		BinaryEndpoints: []string{"127.0.0.1:1"},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer cli.Close()
+
+	// PrefixScan must return ErrHTTPNotConfigured instead of panicking
+	if _, err := cli.PrefixScan(context.Background(), "k/"); !errors.Is(err, ErrHTTPNotConfigured) {
+		t.Fatalf("expected ErrHTTPNotConfigured from PrefixScan, got %v", err)
+	}
+
+	// Watch must emit ErrHTTPNotConfigured instead of panicking
+	ch := cli.Watch(context.Background(), "k")
+	resp, ok := <-ch
+	if !ok || !errors.Is(resp.Err, ErrHTTPNotConfigured) {
+		t.Fatalf("expected ErrHTTPNotConfigured from Watch, got ok=%v err=%v", ok, resp.Err)
+	}
+
+	// Cancelled context on binary Get must return context.Canceled immediately and track stats
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := cli.Get(cctx, "k"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if stats := cli.Stats(); stats.TotalOperations == 0 || stats.FinalFailures == 0 {
+		t.Fatalf("expected binaryPool to record stats, got %+v", stats)
+	}
+}

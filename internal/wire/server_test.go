@@ -13,8 +13,7 @@ type fakeKVBackend struct {
 	data map[string]state.Item
 }
 
-func (f *fakeKVBackend) Leader() int         { return 1 }
-func (f *fakeKVBackend) HasValidLease() bool { return true }
+func (f *fakeKVBackend) Leader() int { return 1 }
 func (f *fakeKVBackend) Get(key string) (state.Item, error) {
 	item, ok := f.data[key]
 	if !ok {
@@ -22,7 +21,10 @@ func (f *fakeKVBackend) Get(key string) (state.Item, error) {
 	}
 	return item, nil
 }
-func (f *fakeKVBackend) LinearizableGet(key string) (state.Item, error) { return f.Get(key) }
+func (f *fakeKVBackend) TryFastLinearizableGet(key string) (state.Item, bool, error) {
+	item, err := f.Get(key)
+	return item, true, err
+}
 func (f *fakeKVBackend) ExecuteOrForwardLinearizableGet(key string) (state.Item, error) {
 	return f.Get(key)
 }
@@ -95,5 +97,69 @@ func TestWireServer_NarrowKVBackendSeam(t *testing.T) {
 	val, ver, _, err := DecodeItemResp(payload)
 	if err != nil || val != "world" || ver != 1 {
 		t.Fatalf("unexpected item: val=%q ver=%d err=%v", val, ver, err)
+	}
+}
+
+type blockingLinearGetBackend struct {
+	fakeKVBackend
+	unblock chan struct{}
+}
+
+func (b *blockingLinearGetBackend) TryFastLinearizableGet(string) (state.Item, bool, error) {
+	return state.Item{}, false, nil
+}
+
+func (b *blockingLinearGetBackend) ExecuteOrForwardLinearizableGet(key string) (state.Item, error) {
+	<-b.unblock
+	return b.Get(key)
+}
+
+// TestWireServer_SlowGetDoesNotBlockMultiplexedPing verifies Finding 05:
+// When TryFastLinearizableGet returns false, linearizable GET runs off the TCP read loop
+// so a pipelined OpPing on the same connection completes immediately without HOL blocking.
+func TestWireServer_SlowGetDoesNotBlockMultiplexedPing(t *testing.T) {
+	backend := &blockingLinearGetBackend{
+		fakeKVBackend: fakeKVBackend{data: map[string]state.Item{"k": {Value: "v", Version: 1, ModRevision: 1}}},
+		unblock:       make(chan struct{}),
+	}
+	authMgr := auth.NewStaticManager("u", "p")
+
+	srv, err := NewServer("127.0.0.1:0", backend, authMgr)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", srv.Addr())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+
+	bw := bufio.NewWriter(conn)
+	br := bufio.NewReader(conn)
+
+	_ = WriteHandshake(bw, "u", "p")
+	_ = bw.Flush()
+	if st, _, err := ReadHandshakeReply(br); err != nil || st != StatusOK {
+		t.Fatalf("handshake failed: st=%d err=%v", st, err)
+	}
+
+	// Send blocking linearizable GET (#10) followed immediately by Ping (#11) on the same socket
+	_ = WriteFrame(bw, 10, OpGet, EncodeGetReq("k", false))
+	_ = WriteFrame(bw, 11, OpPing, nil)
+	_ = bw.Flush()
+
+	// Ping (#11) must return BEFORE GET (#10) is unblocked!
+	reqID, respSt, _, err := ReadFrame(br)
+	if err != nil || reqID != 11 || respSt != StatusOK {
+		t.Fatalf("expected Ping #11 to bypass blocked GET #10; got reqID=%d st=%d err=%v", reqID, respSt, err)
+	}
+
+	// Now unblock GET (#10) and verify it finishes cleanly
+	close(backend.unblock)
+	reqID, respSt, _, err = ReadFrame(br)
+	if err != nil || reqID != 10 || respSt != StatusOK {
+		t.Fatalf("expected GET #10 after unblock; got reqID=%d st=%d err=%v", reqID, respSt, err)
 	}
 }

@@ -32,6 +32,9 @@ var (
 	// ErrClientClosed indicates that the client has been closed.
 	ErrClientClosed = errors.New("kairo: client is closed")
 
+	// ErrHTTPNotConfigured indicates an HTTP-only operation (PrefixScan, Watch) was called on a BinaryEndpoints-only client.
+	ErrHTTPNotConfigured = errors.New("kairo: HTTP endpoints are required for this operation")
+
 	// ErrMaxRetriesExceeded indicates that an optimistic concurrency control (OCC) Update
 	// loop reached its maximum retry attempts due to continuous concurrent conflicts.
 	ErrMaxRetriesExceeded = errors.New("kairo: max OCC retries exceeded")

@@ -104,6 +104,14 @@ func (c *Config) setDefaultsAndValidate() error {
 		c.Endpoints[i] = strings.TrimRight(ep, "/")
 	}
 
+	for i, ep := range c.BinaryEndpoints {
+		ep = strings.TrimSpace(ep)
+		if ep == "" {
+			return errors.New("kairo: empty binary endpoint address provided")
+		}
+		c.BinaryEndpoints[i] = ep
+	}
+
 	if c.Username == "" && c.Password == "" {
 		c.Username = "kairo"
 		c.Password = "kairo-secret"

@@ -42,8 +42,9 @@ type binConn struct {
 	pending map[uint64]chan binRespFrame
 }
 
-func dialBinConn(addr, user, pass string, timeout time.Duration) (*binConn, error) {
-	conn, err := net.DialTimeout("tcp", addr, timeout)
+func dialBinConn(ctx context.Context, addr, user, pass string, timeout time.Duration) (*binConn, error) {
+	d := net.Dialer{Timeout: timeout}
+	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +154,7 @@ func (bc *binConn) Close() error {
 
 func (bc *binConn) call(ctx context.Context, opCode byte, payload []byte, timeout time.Duration) (byte, []byte, error) {
 	if bc.closed.Load() {
-		return 0, nil, errors.New("binary connection closed")
+		return 0, nil, ErrClientClosed
 	}
 
 	reqID := bc.seq.Add(1)
@@ -162,7 +163,7 @@ func (bc *binConn) call(ctx context.Context, opCode byte, payload []byte, timeou
 	bc.mu.Lock()
 	if bc.closed.Load() {
 		bc.mu.Unlock()
-		return 0, nil, errors.New("binary connection closed")
+		return 0, nil, ErrClientClosed
 	}
 	bc.pending[reqID] = ch
 	bc.mu.Unlock()
@@ -170,7 +171,7 @@ func (bc *binConn) call(ctx context.Context, opCode byte, payload []byte, timeou
 	select {
 	case bc.writeCh <- binOutFrame{reqID: reqID, opCode: opCode, payload: payload}:
 	case <-bc.done:
-		return 0, nil, errors.New("binary connection closed")
+		return 0, nil, ErrClientClosed
 	case <-ctx.Done():
 		bc.mu.Lock()
 		delete(bc.pending, reqID)
@@ -198,29 +199,45 @@ func (bc *binConn) call(ctx context.Context, opCode byte, payload []byte, timeou
 }
 
 type binaryPool struct {
-	mu        sync.Mutex
-	endpoints []string
-	user      string
-	pass      string
-	dialTO    time.Duration
-	reqTO     time.Duration
-	conns     map[string]*binConn
-	idx       atomic.Uint64
-	closed    bool
+	mu            sync.Mutex
+	endpoints     []string
+	user          string
+	pass          string
+	dialTO        time.Duration
+	reqTO         time.Duration
+	retryAttempts int
+	retryBackoff  time.Duration
+	stats         *clientStats
+	conns         map[string]*binConn
+	idx           atomic.Uint64
+	closed        bool
 }
 
-func newBinaryPool(endpoints []string, user, pass string, dialTO, reqTO time.Duration) *binaryPool {
+func newBinaryPool(
+	endpoints []string,
+	user, pass string,
+	dialTO, reqTO time.Duration,
+	retryAttempts int,
+	retryBackoff time.Duration,
+	stats *clientStats,
+) *binaryPool {
+	if retryAttempts <= 0 {
+		retryAttempts = 1
+	}
 	return &binaryPool{
-		endpoints: endpoints,
-		user:      user,
-		pass:      pass,
-		dialTO:    dialTO,
-		reqTO:     reqTO,
-		conns:     make(map[string]*binConn, len(endpoints)),
+		endpoints:     endpoints,
+		user:          user,
+		pass:          pass,
+		dialTO:        dialTO,
+		reqTO:         reqTO,
+		retryAttempts: retryAttempts,
+		retryBackoff:  retryBackoff,
+		stats:         stats,
+		conns:         make(map[string]*binConn, len(endpoints)),
 	}
 }
 
-func (p *binaryPool) getConn(addr string) (*binConn, error) {
+func (p *binaryPool) getConn(ctx context.Context, addr string) (*binConn, error) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -232,7 +249,7 @@ func (p *binaryPool) getConn(addr string) (*binConn, error) {
 	}
 	p.mu.Unlock()
 
-	bc, err := dialBinConn(addr, p.user, p.pass, p.dialTO)
+	bc, err := dialBinConn(ctx, addr, p.user, p.pass, p.dialTO)
 	if err != nil {
 		return nil, err
 	}
@@ -261,34 +278,120 @@ func (p *binaryPool) evict(addr string, bc *binConn) {
 }
 
 func (p *binaryPool) do(ctx context.Context, opCode byte, payload []byte) (byte, []byte, error) {
+	if p.stats != nil {
+		p.stats.totalOperations.Add(1)
+	}
+
 	var lastErr error
 	n := len(p.endpoints)
-	start := int(p.idx.Load()) % n
+	attempts := p.retryAttempts
+	if n > attempts {
+		attempts = n
+	}
 
-	for attempt := 0; attempt < n; attempt++ {
+	for attempt := 0; attempt < attempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			if p.stats != nil {
+				p.stats.finalFailures.Add(1)
+			}
+			return 0, nil, err
+		}
+
+		start := int(p.idx.Load())
 		addr := p.endpoints[(start+attempt)%n]
-		bc, err := p.getConn(addr)
+		bc, err := p.getConn(ctx, addr)
 		if err != nil {
+			if errors.Is(err, ErrClientClosed) || ctx.Err() != nil {
+				if p.stats != nil {
+					p.stats.finalFailures.Add(1)
+				}
+				return 0, nil, err
+			}
+			p.idx.Add(1)
+			if p.stats != nil {
+				p.stats.absorbedFailures.Add(1)
+				p.stats.networkDropErrors.Add(1)
+			}
 			lastErr = err
+			if attempt+1 < attempts && p.retryBackoff > 0 && attempt+1 >= n {
+				if !sleepCtx(ctx, p.retryBackoff*time.Duration(1<<(attempt+1-n))) {
+					if p.stats != nil {
+						p.stats.finalFailures.Add(1)
+					}
+					return 0, nil, ctx.Err()
+				}
+			}
 			continue
 		}
+
 		st, resp, err := bc.call(ctx, opCode, payload, p.reqTO)
 		if err != nil {
 			p.evict(addr, bc)
+			if ctx.Err() != nil {
+				if p.stats != nil {
+					p.stats.finalFailures.Add(1)
+				}
+				return 0, nil, err
+			}
+			p.idx.Add(1)
+			if p.stats != nil {
+				p.stats.absorbedFailures.Add(1)
+				p.stats.networkDropErrors.Add(1)
+			}
 			lastErr = err
+			if attempt+1 < attempts && p.retryBackoff > 0 && attempt+1 >= n {
+				if !sleepCtx(ctx, p.retryBackoff*time.Duration(1<<(attempt+1-n))) {
+					if p.stats != nil {
+						p.stats.finalFailures.Add(1)
+					}
+					return 0, nil, ctx.Err()
+				}
+			}
 			continue
 		}
-		if st == wire.StatusNotLeader && n > 1 {
+
+		if st == wire.StatusNotLeader && attempt+1 < attempts {
 			p.idx.Add(1)
+			if p.stats != nil {
+				p.stats.absorbedFailures.Add(1)
+				p.stats.leaderElectionErrors.Add(1)
+			}
 			lastErr = ErrNoLeader
+			if p.retryBackoff > 0 && attempt+1 >= n {
+				if !sleepCtx(ctx, p.retryBackoff*time.Duration(1<<(attempt+1-n))) {
+					if p.stats != nil {
+						p.stats.finalFailures.Add(1)
+					}
+					return 0, nil, ctx.Err()
+				}
+			}
 			continue
+		}
+
+		if attempt > 0 && p.stats != nil {
+			p.stats.retriedOperations.Add(1)
 		}
 		return st, resp, nil
 	}
+
 	if lastErr == nil {
 		lastErr = ErrNoLeader
 	}
+	if p.stats != nil {
+		p.stats.finalFailures.Add(1)
+	}
 	return 0, nil, lastErr
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 func (p *binaryPool) Close() error {

@@ -27,9 +27,8 @@ type outFrame struct {
 // Decouples wire framing and connection multiplexing from the full RaftServer surface.
 type KVBackend interface {
 	Leader() int
-	HasValidLease() bool
 	Get(key string) (state.Item, error)
-	LinearizableGet(key string) (state.Item, error)
+	TryFastLinearizableGet(key string) (state.Item, bool, error)
 	ExecuteOrForwardLinearizableGet(key string) (state.Item, error)
 	ExecuteOrForwardPut(key, value string, expectedVersion *uint64) (state.Item, error)
 	ExecuteOrForwardDelete(key string) (state.Item, error)
@@ -187,14 +186,16 @@ func (s *Server) serveConn(c net.Conn) {
 				}
 				continue
 			}
-			if stale || s.rs.HasValidLease() {
-				var item state.Item
-				var getErr error
-				if stale {
-					item, getErr = s.rs.Get(key)
-				} else {
-					item, getErr = s.rs.LinearizableGet(key)
+			if stale {
+				item, getErr := s.rs.Get(key)
+				st, respPayload := encodeItemOrErr(item, getErr)
+				select {
+				case writeCh <- outFrame{reqID: reqID, status: st, payload: respPayload}:
+				case <-connDone:
 				}
+				continue
+			}
+			if item, ok, getErr := s.rs.TryFastLinearizableGet(key); ok {
 				st, respPayload := encodeItemOrErr(item, getErr)
 				select {
 				case writeCh <- outFrame{reqID: reqID, status: st, payload: respPayload}:

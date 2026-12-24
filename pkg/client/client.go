@@ -75,20 +75,26 @@ func New(cfg Config) (*Client, error) {
 	if len(cfg.Endpoints) > 0 {
 		epPool = newEndpointPool(cfg.Endpoints)
 	}
-	var bPool *binaryPool
-	if len(cfg.BinaryEndpoints) > 0 {
-		bPool = newBinaryPool(cfg.BinaryEndpoints, cfg.Username, cfg.Password, cfg.DialTimeout, cfg.RequestTimeout)
-	}
-
 	c := &Client{
 		cfg:       cfg,
 		pool:      epPool,
-		binPool:   bPool,
 		transport: transport,
 		httpClient: &http.Client{
 			Transport: transport,
 		},
 		closeCh: make(chan struct{}),
+	}
+	if len(cfg.BinaryEndpoints) > 0 {
+		c.binPool = newBinaryPool(
+			cfg.BinaryEndpoints,
+			cfg.Username,
+			cfg.Password,
+			cfg.DialTimeout,
+			cfg.RequestTimeout,
+			cfg.RetryAttempts,
+			cfg.RetryBackoff,
+			&c.stats,
+		)
 	}
 	return c, nil
 }
@@ -142,6 +148,11 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 	if c.closed.Load() {
 		c.stats.finalFailures.Add(1)
 		return nil, 0, ErrClientClosed
+	}
+
+	if c.pool == nil {
+		c.stats.finalFailures.Add(1)
+		return nil, 0, ErrHTTPNotConfigured
 	}
 
 	// Apply default RequestTimeout if caller context has no deadline
