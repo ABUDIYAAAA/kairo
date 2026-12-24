@@ -45,8 +45,9 @@ type ClusterTracker struct {
 	lastMeta   atomic.Pointer[metaSnapshot]
 	leaderNode atomic.Pointer[Node]
 
-	stopCh chan struct{}
-	doneCh chan struct{}
+	stopOnce sync.Once
+	stopCh   chan struct{}
+	wg       sync.WaitGroup
 }
 
 // NewClusterTracker creates a new cluster tracker seeded with endpoints and optional credentials.
@@ -85,7 +86,6 @@ func NewClusterTracker(endpoints []string, pollInterval time.Duration, auth ...s
 			Timeout: 0, // Persistent SSE stream must not time out every 1s
 		},
 		stopCh: make(chan struct{}),
-		doneCh: make(chan struct{}),
 	}
 
 	for _, n := range nodes {
@@ -101,10 +101,14 @@ func (ct *ClusterTracker) Start() {
 	ct.pollAll(context.Background())
 
 	// Start real-time leader event stream (heartbeat health + dynamic topology push)
-	go ct.runEventStream()
+	ct.wg.Add(2)
+	go func() {
+		defer ct.wg.Done()
+		ct.runEventStream()
+	}()
 
 	go func() {
-		defer close(ct.doneCh)
+		defer ct.wg.Done()
 		ticker := time.NewTicker(ct.pollInterval)
 		defer ticker.Stop()
 
@@ -119,14 +123,22 @@ func (ct *ClusterTracker) Start() {
 	}()
 }
 
-// Close stops the tracker loop.
+// Close stops the tracker and event-stream goroutines cleanly and is safe for concurrent callers.
 func (ct *ClusterTracker) Close() {
+	ct.stopOnce.Do(func() {
+		close(ct.stopCh)
+	})
+	ct.wg.Wait()
+}
+
+func (ct *ClusterTracker) sleepOrStop(d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
 	select {
 	case <-ct.stopCh:
-		return
-	default:
-		close(ct.stopCh)
-		<-ct.doneCh
+		return false
+	case <-t.C:
+		return true
 	}
 }
 
@@ -153,7 +165,7 @@ func (ct *ClusterTracker) pollAll(ctx context.Context) {
 }
 
 func (ct *ClusterTracker) pollNode(ctx context.Context, n *Node) {
-	statusURL := fmt.Sprintf("%s/status", n.RawAddr)
+	statusURL := fmt.Sprintf("%s/status", strings.TrimRight(n.RawAddr, "/"))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, statusURL, nil)
 	if err != nil {
 		n.SetHealthy(false)
@@ -304,7 +316,9 @@ func (ct *ClusterTracker) runEventStream() {
 
 		leader := ct.Leader()
 		if leader == nil {
-			time.Sleep(200 * time.Millisecond)
+			if !ct.sleepOrStop(200 * time.Millisecond) {
+				return
+			}
 			continue
 		}
 
@@ -317,11 +331,13 @@ func (ct *ClusterTracker) runEventStream() {
 			}
 		}()
 
-		eventsURL := fmt.Sprintf("%s/cluster/events", leader.RawAddr)
+		eventsURL := fmt.Sprintf("%s/cluster/events", strings.TrimRight(leader.RawAddr, "/"))
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, eventsURL, nil)
 		if err != nil {
 			cancel()
-			time.Sleep(500 * time.Millisecond)
+			if !ct.sleepOrStop(500 * time.Millisecond) {
+				return
+			}
 			continue
 		}
 		if ct.authUser != "" || ct.authPassword != "" {
@@ -334,7 +350,9 @@ func (ct *ClusterTracker) runEventStream() {
 				_ = resp.Body.Close()
 			}
 			cancel()
-			time.Sleep(500 * time.Millisecond)
+			if !ct.sleepOrStop(500 * time.Millisecond) {
+				return
+			}
 			continue
 		}
 
@@ -342,10 +360,8 @@ func (ct *ClusterTracker) runEventStream() {
 		_ = resp.Body.Close()
 		cancel()
 
-		select {
-		case <-ct.stopCh:
+		if !ct.sleepOrStop(200 * time.Millisecond) {
 			return
-		case <-time.After(200 * time.Millisecond):
 		}
 	}
 }

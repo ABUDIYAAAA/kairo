@@ -296,10 +296,17 @@ func (c *Client) resyncWatch(
 		if err != nil {
 			return err
 		}
+		if len(kvs) == 0 {
+			// All matching keys were deleted prior to compaction; resume from head instead of looping on 410
+			*lastSeenRev = 0
+			return nil
+		}
 	} else {
 		kv, err := c.Get(ctx, key)
 		if err != nil {
 			if errors.Is(err, ErrKeyNotFound) {
+				// Key was deleted prior to compaction; resume from head instead of looping 410 -> 404 -> 410
+				*lastSeenRev = 0
 				return nil
 			}
 			return err

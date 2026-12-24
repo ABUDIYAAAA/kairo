@@ -960,3 +960,54 @@ func TestClientBinaryOnly_NoNilPoolPanicAndCtxCancel(t *testing.T) {
 		t.Fatalf("expected binaryPool to record stats, got %+v", stats)
 	}
 }
+
+// TestClientWatch_AutoResyncDeletedKeyBreaks410Loop verifies Finding 08:
+// When a watched key was deleted prior to compaction, 410 -> Get(404) resets since_rev to 0
+// so the next reconnect subscribes from head instead of looping 410 -> 404 -> 410.
+func TestClientWatch_AutoResyncDeletedKeyBreaks410Loop(t *testing.T) {
+	var watchCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/watch":
+			watchCalls.Add(1)
+			if r.URL.Query().Get("since_rev") != "" {
+				w.WriteHeader(http.StatusGone)
+				_, _ = w.Write([]byte(`{"code":"COMPACTED","error":"compacted"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			_, _ = w.Write([]byte("data: {\"type\":\"PUT\",\"key\":\"k\",\"value\":\"recreated\",\"version\":1,\"mod_revision\":50}\n\n"))
+			flusher.Flush()
+			<-r.Context().Done()
+		case "/get":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":"KEY_NOT_FOUND","error":"key not found"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	cli, err := New(Config{Endpoints: []string{server.URL}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer cli.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	ch := cli.Watch(ctx, "k", WithSinceRevision(5), WithAutoResync(true))
+	select {
+	case resp := <-ch:
+		if resp.Err != nil || resp.Event.Value != "recreated" {
+			t.Fatalf("expected live event after resync reset, got %+v", resp)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for watch to recover from 410->404")
+	}
+	if watchCalls.Load() != 2 {
+		t.Fatalf("expected exactly 2 /watch calls (410 then head), got %d", watchCalls.Load())
+	}
+}

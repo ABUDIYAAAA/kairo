@@ -738,3 +738,28 @@ func TestProxyContractAlignment(t *testing.T) {
 		t.Fatalf("expected 200 on GET /members without leader, got %d", resp.StatusCode)
 	}
 }
+
+// TestClusterTracker_ConcurrentCloseSafe verifies Finding 08:
+// Close() is idempotent under concurrent callers and exits promptly while runEventStream is sleeping.
+func TestClusterTracker_ConcurrentCloseSafe(t *testing.T) {
+	ct, err := NewClusterTracker([]string{"http://127.0.0.1:1/"}, 50*time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewClusterTracker: %v", err)
+	}
+	ct.Start()
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ct.Close()
+		}()
+	}
+	wg.Wait()
+
+	if time.Since(start) > 1*time.Second {
+		t.Fatalf("Close() took too long (%v); runEventStream likely slept without checking stopCh", time.Since(start))
+	}
+}

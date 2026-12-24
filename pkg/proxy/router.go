@@ -134,13 +134,19 @@ func (rt *Router) routeMutation(w http.ResponseWriter, r *http.Request) {
 
 	node.TotalRequests.Add(1)
 
-	// Buffer request body to allow retry if the leader returns 503 or fails
+	// Buffer request body (capped at 16MB) to allow leader failover retry without unbounded memory use
+	const maxMutationBodyBytes = 16 << 20
 	var bodyBytes []byte
 	if r.Body != nil {
+		limited := io.LimitReader(r.Body, maxMutationBodyBytes+1)
 		var err error
-		bodyBytes, err = io.ReadAll(r.Body)
+		bodyBytes, err = io.ReadAll(limited)
 		if err != nil {
 			writeProxyError(w, http.StatusBadRequest, "INVALID_REQUEST", "failed to read request body")
+			return
+		}
+		if len(bodyBytes) > maxMutationBodyBytes {
+			writeProxyError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
@@ -156,6 +162,8 @@ func (rt *Router) executeWithLeaderFailover(w http.ResponseWriter, r *http.Reque
 		if leaderID, term, confRev, activePeers, ok := parseMetadataHeaders(resp.Header); ok {
 			rt.tracker.IngestMetadata(leaderID, term, confRev, activePeers)
 		}
+		w.Header().Set("X-Kairo-Target-Node", strconv.Itoa(leader.GetID()))
+		w.Header().Set("X-Kairo-Target-Role", leader.GetRole())
 		copyResponse(w, resp)
 		return
 	}
@@ -169,6 +177,8 @@ func (rt *Router) executeWithLeaderFailover(w http.ResponseWriter, r *http.Reque
 			rt.proxyToNode(w, r, newLeader)
 			return
 		}
+		w.Header().Set("X-Kairo-Target-Node", strconv.Itoa(leader.GetID()))
+		w.Header().Set("X-Kairo-Target-Role", leader.GetRole())
 		copyResponse(w, resp)
 		return
 	}
@@ -208,11 +218,23 @@ func (rt *Router) roundTripToNode(r *http.Request, node *Node, body []byte) (*ht
 	return upstreamTransport.RoundTrip(outReq)
 }
 
+func isHopByHopHeader(k string) bool {
+	switch http.CanonicalHeaderKey(k) {
+	case "Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade":
+		return true
+	default:
+		return false
+	}
+}
+
 func copyResponse(w http.ResponseWriter, resp *http.Response) {
 	defer resp.Body.Close()
 	dst := w.Header()
 	for k, vals := range resp.Header {
-		dst[k] = vals
+		if isHopByHopHeader(k) {
+			continue
+		}
+		dst[k] = append([]string(nil), vals...)
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
@@ -274,46 +296,4 @@ func (rt *Router) handleProxyStatus(w http.ResponseWriter, _ *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"nodes": list,
 	})
-}
-
-// responseRecorder captures an HTTP response for potential failover retry.
-type responseRecorder struct {
-	headers    http.Header
-	body       bytes.Buffer
-	statusCode int
-	headerErr  error
-}
-
-func newResponseRecorder() *responseRecorder {
-	return &responseRecorder{
-		headers:    make(http.Header),
-		statusCode: http.StatusOK,
-	}
-}
-
-func (r *responseRecorder) Header() http.Header {
-	return r.headers
-}
-
-func (r *responseRecorder) Write(b []byte) (int, error) {
-	return r.body.Write(b)
-}
-
-func (r *responseRecorder) WriteHeader(statusCode int) {
-	r.statusCode = statusCode
-}
-
-func (r *responseRecorder) copyTo(w http.ResponseWriter) {
-	for k, vv := range r.headers {
-		for _, v := range vv {
-			w.Header().Add(k, v)
-		}
-	}
-	if r.headerErr != nil && r.statusCode == http.StatusOK {
-		r.statusCode = http.StatusBadGateway
-	}
-	w.WriteHeader(r.statusCode)
-	if r.body.Len() > 0 {
-		_, _ = w.Write(r.body.Bytes())
-	}
 }
