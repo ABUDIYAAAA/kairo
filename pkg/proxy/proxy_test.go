@@ -681,3 +681,60 @@ func TestClusterTracker_EventSemantics(t *testing.T) {
 		}
 	}
 }
+
+// TestProxyContractAlignment verifies Finding 06:
+// 1. /docs and /openapi.yaml bypass auth through the proxy (matching internal/auth.Manager).
+// 2. GET /members routes via routeDefault (any healthy node) instead of leader-only routeMutation.
+func TestProxyContractAlignment(t *testing.T) {
+	followerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/status":
+			_ = json.NewEncoder(w).Encode(StatusResponse{NodeID: 2, Role: "Follower", Term: 1, LeaderID: 0})
+		case "/docs":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>docs</html>"))
+		case "/openapi.yaml":
+			w.Header().Set("Content-Type", "text/yaml")
+			_, _ = w.Write([]byte("openapi: 3.1.0"))
+		case "/members":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"voters":[1,2,3]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer followerSrv.Close()
+
+	// Cluster has ONLY a healthy follower (no leader)
+	tracker, err := NewClusterTracker([]string{followerSrv.URL}, time.Hour)
+	if err != nil {
+		t.Fatalf("NewClusterTracker: %v", err)
+	}
+	defer tracker.Close()
+	tracker.Start()
+
+	proxySrv := httptest.NewServer(NewRouter(tracker))
+	defer proxySrv.Close()
+
+	// 1. /docs and /openapi.yaml succeed without Authorization header
+	for _, p := range []string{"/docs", "/openapi.yaml"} {
+		resp, err := http.Get(proxySrv.URL + p)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", p, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 on unauthenticated %s via proxy, got %d", p, resp.StatusCode)
+		}
+	}
+
+	// 2. GET /members succeeds on follower without an elected leader
+	resp, err := authedGet(proxySrv.URL + "/members")
+	if err != nil {
+		t.Fatalf("GET /members failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on GET /members without leader, got %d", resp.StatusCode)
+	}
+}

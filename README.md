@@ -60,7 +60,7 @@ Kairo is a **distributed key-value database**—meaning it stores simple `key ->
 - **Strict Linearizability (Raft §8 ReadIndex)**: Default reads verify leader quorum before responding—eliminating stale reads during network partitions.
 - **Sub-Millisecond Stale Reads**: Opt-in `?stale=true` reads directly from local node memory with zero network coordination.
 - **Pre-Vote Protocol (Ongaro §9.6)**: Enabled by default to prevent partitioned nodes from causing disruptive leader elections when rejoining.
-- **Crash-Recoverable Storage (`internal/storage`)**: Synchronous `fsync`-backed write-ahead log (`raft.log`) with CRC32 integrity verification, durable `HardState` (`state.json`), and log compaction via point-in-time snapshots.
+- **Crash-Recoverable Storage (`internal/storage`)**: Synchronous `fsync`-backed segmented write-ahead log (`*.wal`) with CRC32C integrity verification, durable binary `HardState` (`state.bin`), and O(1) segment-unlink log compaction via point-in-time snapshots (`snapshot.dat` / `snapshot.meta`).
 
 ### Developer & Operations Features
 - **Atomic CAS & OCC Loops**: Server-enforced `expected_version` checks (`CompareAndSwap`) and client-side retry loops with exponential backoff + jitter.

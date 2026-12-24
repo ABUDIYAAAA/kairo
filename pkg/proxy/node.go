@@ -209,9 +209,10 @@ func (n *Node) IsLeader() bool {
 	return n.Healthy && n.Role == "Leader"
 }
 
-// IsNonLeader returns true if the node is healthy and not a leader (Follower or Learner).
+// IsNonLeader returns true if the node is healthy and serving as a Follower
+// (both voting followers and non-voting learners report Raft FSM role "Follower").
 func (n *Node) IsNonLeader() bool {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	return n.Healthy && (n.Role == "Follower" || n.Role == "Learner")
+	return n.Healthy && n.Role == "Follower"
 }

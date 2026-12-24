@@ -2,39 +2,35 @@ package proxy
 
 import (
 	"bytes"
-	"crypto/subtle"
-	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ABUDIYAAAA/kairo/internal/auth"
 )
 
 // Router handles path-based L7 routing across the Kairo cluster.
 type Router struct {
-	tracker        *ClusterTracker
-	authUser       string
-	authPassword   string
-	expectedHeader []byte
+	tracker *ClusterTracker
+	authMgr *auth.Manager
 }
 
 // NewRouter creates a new L7 reverse proxy router with auth credentials (defaults to kairo / kairo-secret).
-func NewRouter(tracker *ClusterTracker, auth ...string) *Router {
-	user := "kairo"
-	pass := "kairo-secret"
-	if len(auth) > 0 && auth[0] != "" {
-		user = auth[0]
+func NewRouter(tracker *ClusterTracker, creds ...string) *Router {
+	user := auth.DefaultUsername
+	pass := auth.DefaultPassword
+	if len(creds) > 0 && creds[0] != "" {
+		user = creds[0]
 	}
-	if len(auth) > 1 && auth[1] != "" {
-		pass = auth[1]
+	if len(creds) > 1 && creds[1] != "" {
+		pass = creds[1]
 	}
 	return &Router{
-		tracker:        tracker,
-		authUser:       user,
-		authPassword:   pass,
-		expectedHeader: []byte("Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))),
+		tracker: tracker,
+		authMgr: auth.NewStaticManager(user, pass),
 	}
 }
 
@@ -43,7 +39,7 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	path := r.URL.Path
 
-	// Health and proxy internal inspection endpoints bypass auth
+	// Local proxy health probes respond directly without hitting backend nodes
 	if path == "/healthz" || path == "/livez" || path == "/proxy/healthz" {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -51,15 +47,13 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Zero-alloc constant-time Auth verification (Always enabled)
-	authHdr := r.Header.Get("Authorization")
-	if len(authHdr) != len(rt.expectedHeader) || subtle.ConstantTimeCompare([]byte(authHdr), rt.expectedHeader) != 1 {
-		w.Header().Set("WWW-Authenticate", `Basic realm="kairo"`)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"error":"unauthorized: invalid kairo credentials"}`))
-		return
-	}
+	// Reuse canonical auth.Manager.Middleware (exempts /docs and /openapi.yaml in sync with nodes)
+	rt.authMgr.Middleware(http.HandlerFunc(rt.routeAuthenticated)).ServeHTTP(w, r)
+}
+
+func (rt *Router) routeAuthenticated(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+
 	if path == "/proxy/status" || path == "/proxy/nodes" {
 		rt.handleProxyStatus(w, r)
 		return
@@ -70,10 +64,10 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rt.routeWatch(w, r)
 	case path == "/get":
 		rt.routeGet(w, r)
-	case path == "/put" || path == "/delete" || path == "/snapshot" || strings.HasPrefix(path, "/member"):
+	case path == "/put" || path == "/delete" || path == "/snapshot" || strings.HasPrefix(path, "/member/"):
 		rt.routeMutation(w, r)
 	default:
-		// Forward other queries (like /status or /members) to leader or any healthy node
+		// Forward other queries (like /status, /members, /docs, /openapi.yaml) to leader or any healthy node
 		rt.routeDefault(w, r)
 	}
 }
