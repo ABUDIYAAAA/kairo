@@ -24,9 +24,10 @@ const (
 
 // ConfChange represents a configuration change request encoded into an EntryConfChange log entry.
 type ConfChange struct {
-	Type   ConfChangeType `json:"type"`
-	NodeID int            `json:"node_id"`
-	Addr   string         `json:"addr,omitempty"`
+	Type       ConfChangeType `json:"type"`
+	NodeID     int            `json:"node_id"`
+	Addr       string         `json:"addr,omitempty"`
+	ClientAddr string         `json:"client_addr,omitempty"`
 }
 
 // ConfState captures the active membership topology of a cluster.

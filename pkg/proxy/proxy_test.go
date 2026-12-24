@@ -614,3 +614,70 @@ func TestProxyClusterEventsHealthPush(t *testing.T) {
 		t.Fatalf("expected node 2 to be marked UNHEALTHY via SSE heartbeat push within 500ms")
 	}
 }
+
+// TestClusterTracker_EventSemantics verifies Finding 03 proxy fixes:
+// 1. leader_change with leader_id=0 demotes existing leader and clears atomic leader cache.
+// 2. init does not force an unhealthy node back to healthy.
+// 3. conf_change prunes nodes removed from ev.Peers.
+func TestClusterTracker_EventSemantics(t *testing.T) {
+	ct, err := NewClusterTracker([]string{"http://kairo-1:9000", "http://kairo-2:9000", "http://kairo-3:9000"}, time.Hour)
+	if err != nil {
+		t.Fatalf("NewClusterTracker: %v", err)
+	}
+
+	nodes := ct.Nodes()
+	nodes[0].SetID(1)
+	nodes[0].SetRole("Leader")
+	nodes[0].SetHealthy(true)
+	nodes[1].SetID(2)
+	nodes[1].SetRole("Follower")
+	nodes[1].SetHealthy(false) // currently down
+	nodes[2].SetID(3)
+	nodes[2].SetRole("Follower")
+	nodes[2].SetHealthy(true)
+	ct.mu.Lock()
+	ct.refreshLeaderCacheLocked()
+	ct.mu.Unlock()
+
+	if ct.Leader() == nil || ct.Leader().GetID() != 1 {
+		t.Fatalf("expected initial cached leader 1, got %v", ct.Leader())
+	}
+
+	// 1. init must NOT force unhealthy node 2 back to healthy
+	ct.handleClusterEvent(clusterEventPayload{
+		Type:     "init",
+		LeaderID: 1,
+		Peers:    map[string]string{"1": "kairo-1:9000", "2": "kairo-2:9000", "3": "kairo-3:9000"},
+	})
+	if nodes[1].IsHealthy() {
+		t.Fatalf("init event must not force unhealthy node 2 back to healthy")
+	}
+
+	// 2. leader_change with leader_id=0 must demote node 1 and clear Leader() cache
+	ct.handleClusterEvent(clusterEventPayload{
+		Type:     "leader_change",
+		LeaderID: 0,
+	})
+	if nodes[0].GetRole() == "Leader" {
+		t.Fatalf("expected node 1 to be demoted on leader_id=0")
+	}
+	if ct.Leader() != nil {
+		t.Fatalf("expected Leader() cache to be nil after step-down, got %v", ct.Leader())
+	}
+
+	// 3. conf_change without node 3 must prune node 3
+	ct.handleClusterEvent(clusterEventPayload{
+		Type:     "conf_change",
+		LeaderID: 1,
+		Peers:    map[string]string{"1": "kairo-1:9000", "2": "kairo-2:9000"},
+	})
+	remaining := ct.Nodes()
+	if len(remaining) != 2 {
+		t.Fatalf("expected node 3 to be pruned on conf_change, got %d nodes", len(remaining))
+	}
+	for _, n := range remaining {
+		if n.GetID() == 3 {
+			t.Fatalf("removed node 3 still present after conf_change")
+		}
+	}
+}

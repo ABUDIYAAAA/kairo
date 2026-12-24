@@ -166,7 +166,9 @@ func main() {
 	serverCfg := raft.ServerConfig{
 		ID:             cfg.NodeID,
 		Addr:           cfg.Addr,
+		ClientAddr:     cfg.AdvertiseClientAddr,
 		Peers:          cfg.Peers,
+		ClientPeers:    cfg.ClientPeers,
 		Storage:        store,
 		DisablePreVote: !cfg.PreVote,
 		MaxMemoryBytes: cfg.MaxMemoryBytes,

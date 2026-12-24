@@ -26,17 +26,43 @@ const (
 	maxPeerInflightRPCs      = 16
 )
 
+var processEpoch = time.Now()
+
+// monoNow returns strictly monotonic nanoseconds elapsed since processEpoch (> 0),
+// immune to wall-clock NTP adjustments.
+func monoNow() int64 {
+	return int64(time.Since(processEpoch)) + 1
+}
+
 type applyBatch struct {
 	entries  []storage.LogEntry
 	snapshot *Snapshot
+}
+
+type snapCapture struct {
+	index     uint64
+	confState storage.ConfState
+	data      []byte
+	noop      bool
+}
+
+type snapCaptureResp struct {
+	cap snapCapture
+	err error
+}
+
+type snapCaptureReq struct {
+	resp chan snapCaptureResp
 }
 
 // ServerConfig configures the Raft cluster node runner.
 type ServerConfig struct {
 	ID                 int
 	Addr               string
-	Peers              map[int]string // PeerID -> Address (Voters)
-	Learners           map[int]string // PeerID -> Address (Learners, optional)
+	ClientAddr         string         // Advertised HTTP client address for proxy/client discovery (never internal Raft RPC port)
+	Peers              map[int]string // PeerID -> Internal Raft RPC Address (Voters)
+	Learners           map[int]string // PeerID -> Internal Raft RPC Address (Learners, optional)
+	ClientPeers        map[int]string // PeerID -> Advertised HTTP client address (optional)
 	Storage            storage.Storage
 	Transport          transport.Transport
 	KVStore            *state.KVStore
@@ -80,8 +106,9 @@ type RaftServer struct {
 	leaseUntilNano atomic.Int64
 	leaseCommitIdx atomic.Uint64
 
-	// Async apply channel and apply latency metrics
+	// Async apply channel, serialized snapshot capture channel, and apply latency metrics
 	applyCh        chan applyBatch
+	snapReqCh      chan snapCaptureReq
 	totalApplies   atomic.Uint64
 	applyLatencyNs atomic.Uint64
 	maxApplyNs     atomic.Uint64
@@ -211,12 +238,13 @@ func NewRaftServer(cfg ServerConfig) (*RaftServer, error) {
 		disableLeaderLease: cfg.DisableLeaderLease,
 		onFatalError:       cfg.OnFatalError,
 		applyCh:            make(chan applyBatch, 256),
+		snapReqCh:          make(chan snapCaptureReq, 8),
 		stopCh:             stopCh,
 	}
 	s.lastSnapshotIndex.Store(snapIdx)
 	s.lastApplied.Store(snapIdx)
 
-	s.directory = newClusterDirectory(cfg.ID, cfg.Addr, allPeers, node, tr, stopCh, &s.wg)
+	s.directory = newClusterDirectory(cfg.ID, cfg.Addr, cfg.ClientAddr, allPeers, cfg.ClientPeers, node, tr, stopCh, &s.wg)
 	s.router = newClientRouter(s)
 
 	s.wg.Add(2)
@@ -285,7 +313,37 @@ func (s *RaftServer) Meta() *ServerMeta {
 // HasValidLease returns true if this node is the leader with an active monotonic quorum lease.
 func (s *RaftServer) HasValidLease() bool {
 	until := s.leaseUntilNano.Load()
-	return until > 0 && time.Now().UnixNano() < until && s.node.Role() == state.Leader
+	return until > 0 && monoNow() < until && s.node.Role() == state.Leader
+}
+
+func (s *RaftServer) extendLeaseUntil(newUntil int64, commitIdx uint64) {
+	for {
+		cur := s.leaseUntilNano.Load()
+		if newUntil <= cur || s.leaseUntilNano.CompareAndSwap(cur, newUntil) {
+			break
+		}
+	}
+	s.leaseCommitIdx.Store(commitIdx)
+}
+
+// captureSnapshotOnApplyWorker captures (lastApplied, ConfState, kv.Snapshot()) atomically
+// on the applyWorker goroutine between apply batches, eliminating snapshot-index skew.
+func (s *RaftServer) captureSnapshotOnApplyWorker() (snapCapture, error) {
+	snapIndex := s.lastApplied.Load()
+	if snapIndex <= s.lastSnapshotIndex.Load() {
+		return snapCapture{noop: true}, nil
+	}
+	confState := s.node.ConfState()
+	data, err := s.kv.Snapshot()
+	if err != nil {
+		slog.Error("failed to serialize KV snapshot", slog.Any("error", err))
+		return snapCapture{}, err
+	}
+	return snapCapture{
+		index:     snapIndex,
+		confState: confState,
+		data:      data,
+	}, nil
 }
 
 func (s *RaftServer) applyWorker() {
@@ -297,6 +355,9 @@ func (s *RaftServer) applyWorker() {
 		select {
 		case <-s.stopCh:
 			return
+		case req := <-s.snapReqCh:
+			cap, err := s.captureSnapshotOnApplyWorker()
+			req.resp <- snapCaptureResp{cap: cap, err: err}
 		case batch := <-s.applyCh:
 			if batch.snapshot != nil {
 				if err := s.kv.Restore(batch.snapshot.Data); err != nil {
@@ -360,14 +421,19 @@ func (s *RaftServer) applyWorker() {
 			curApplied := s.lastApplied.Load()
 			s.proposals.unblockReads(curApplied, s.kv)
 
-			// Async background log compaction check (Raft §7)
+			// Consistent point-in-time snapshot capture on applyWorker + async disk persistence (Raft §7)
 			curSnap := s.lastSnapshotIndex.Load()
 			if s.snapshotThreshold > 0 && curApplied > curSnap && (curApplied-curSnap) >= s.snapshotThreshold {
 				if s.snapshotting.CompareAndSwap(false, true) {
-					go func() {
-						defer s.snapshotting.Store(false)
-						_ = s.maybeCompact()
-					}()
+					cap, capErr := s.captureSnapshotOnApplyWorker()
+					if capErr != nil || cap.noop {
+						s.snapshotting.Store(false)
+					} else {
+						go func(c snapCapture) {
+							defer s.snapshotting.Store(false)
+							_ = s.persistSnapshot(c)
+						}(cap)
+					}
 				}
 			}
 		}
@@ -380,15 +446,12 @@ func (s *RaftServer) run() {
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 
-	leaseRoundStart := time.Now()
-
 	for {
 		select {
 		case <-s.stopCh:
 			return
 
 		case <-ticker.C:
-			leaseRoundStart = time.Now()
 			s.node.Tick()
 
 		case rd := <-s.node.Ready():
@@ -398,8 +461,6 @@ func (s *RaftServer) run() {
 					// Immediately revoke Leader Lease on step-down and drop waiting proposals/reads
 					s.leaseUntilNano.Store(0)
 					s.proposals.failAll(ErrNotLeader)
-				} else {
-					leaseRoundStart = time.Now()
 				}
 
 				switch rd.SoftState.Role {
@@ -442,10 +503,13 @@ func (s *RaftServer) run() {
 				})
 			}
 
-			// Renew Leader Lease when quorum has confirmed this leader in current term
-			if rd.QuorumAck && s.node.Role() == state.Leader {
-				s.leaseCommitIdx.Store(rd.CommitIndex)
-				s.leaseUntilNano.Store(leaseRoundStart.Add(defaultLeaseDuration).UnixNano())
+			// Renew Leader Lease from quorum-confirmed monotonic SentAt (immune to stale ACKs & NTP jumps)
+			if s.node.Role() == state.Leader {
+				if rd.LeaseStartNano > 0 {
+					s.extendLeaseUntil(rd.LeaseStartNano+int64(defaultLeaseDuration), rd.CommitIndex)
+				} else if rd.SingleNodeLease {
+					s.extendLeaseUntil(monoNow()+int64(defaultLeaseDuration), rd.CommitIndex)
+				}
 			}
 
 			// 1. Persist HardState synchronously (Raft Figure 2) — fail-stop on error
@@ -530,48 +594,61 @@ func decodeUint64(b []byte) uint64 {
 		uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
 }
 
+// maybeCompact captures a consistent snapshot on applyWorker and persists it synchronously.
 func (s *RaftServer) maybeCompact() error {
+	respCh := make(chan snapCaptureResp, 1)
+	select {
+	case s.snapReqCh <- snapCaptureReq{resp: respCh}:
+	case <-s.stopCh:
+		return s.stoppedErr()
+	}
+
+	var resp snapCaptureResp
+	select {
+	case resp = <-respCh:
+	case <-s.stopCh:
+		return s.stoppedErr()
+	}
+	if resp.err != nil || resp.cap.noop {
+		return resp.err
+	}
+	return s.persistSnapshot(resp.cap)
+}
+
+func (s *RaftServer) persistSnapshot(cap snapCapture) error {
 	s.compactMu.Lock()
 	defer s.compactMu.Unlock()
 
-	snapIndex := s.lastApplied.Load()
-	lastSnap := s.lastSnapshotIndex.Load()
-	if snapIndex <= lastSnap {
+	if cap.index <= s.lastSnapshotIndex.Load() {
 		return nil
 	}
 
-	snapTerm, err := s.storage.Term(snapIndex)
+	snapTerm, err := s.storage.Term(cap.index)
 	if err != nil {
 		slog.Warn("cannot determine term for compaction index",
-			slog.Uint64("index", snapIndex),
+			slog.Uint64("index", cap.index),
 			slog.Any("error", err),
 		)
 		return err
 	}
 
-	data, err := s.kv.Snapshot()
-	if err != nil {
-		slog.Error("failed to serialize KV snapshot", slog.Any("error", err))
-		return err
-	}
-
 	meta := storage.SnapshotMeta{
-		LastIncludedIndex: snapIndex,
+		LastIncludedIndex: cap.index,
 		LastIncludedTerm:  snapTerm,
-		ConfState:         s.node.ConfState(),
+		ConfState:         cap.confState,
 	}
 
-	if err := s.storage.SaveSnapshot(meta, data); err != nil {
+	if err := s.storage.SaveSnapshot(meta, cap.data); err != nil {
 		slog.Error("failed to save snapshot in storage", slog.Any("error", err))
 		return err
 	}
 
-	s.node.CompactLog(meta, data)
-	s.lastSnapshotIndex.Store(snapIndex)
+	s.node.CompactLog(meta, cap.data)
+	s.lastSnapshotIndex.Store(cap.index)
 
 	slog.Info("log compacted and snapshot saved",
 		slog.Int("node_id", s.id),
-		slog.Uint64("snapshot_index", snapIndex),
+		slog.Uint64("snapshot_index", cap.index),
 		slog.Uint64("snapshot_term", snapTerm),
 	)
 	return nil
@@ -995,9 +1072,14 @@ func (s *RaftServer) SubscribeClusterEvents() (<-chan ClusterEvent, func()) {
 	return s.directory.SubscribeClusterEvents()
 }
 
-// Members returns the active leader ID, term, current ConfState (voters and learners), and known peer addresses.
+// Members returns the active leader ID, term, current ConfState (voters and learners), and known peer Raft addresses.
 func (s *RaftServer) Members() (int, uint64, storage.ConfState, map[int]string) {
 	return s.Leader(), s.Term(), s.node.ConfState(), s.directory.PeersCopy()
+}
+
+// ClientPeers returns known node ID -> advertised HTTP client address mappings.
+func (s *RaftServer) ClientPeers() map[int]string {
+	return s.directory.ClientPeersCopy()
 }
 
 // WatcherHub returns the active WatcherHub attached to the node's state machine.

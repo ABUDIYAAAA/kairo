@@ -38,6 +38,7 @@ type ClusterService interface {
 	ConfRev() uint64
 	PeerHealth() map[int]bool
 	Members() (int, uint64, storage.ConfState, map[int]string)
+	ClientPeers() map[int]string
 	SubscribeClusterEvents() (<-chan raft.ClusterEvent, func())
 	ExecuteOrForwardConfChange(ctx context.Context, cc storage.ConfChange) (storage.ConfState, error)
 	Meta() *raft.ServerMeta
@@ -164,10 +165,11 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		ch, unsub := rs.SubscribeClusterEvents()
 		defer unsub()
 
-		// Initial cluster snapshot event
-		leaderID, term, _, peers := rs.Members()
-		peersMap := make(map[string]string, len(peers))
-		for id, addr := range peers {
+		// Initial cluster snapshot event (strictly advertised HTTP client addresses)
+		leaderID, term, _, _ := rs.Members()
+		clientPeers := rs.ClientPeers()
+		peersMap := make(map[string]string, len(clientPeers))
+		for id, addr := range clientPeers {
 			peersMap[strconv.Itoa(id)] = addr
 		}
 		initEv := raft.ClusterEvent{
@@ -435,13 +437,14 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 	mux.HandleFunc("/members", func(w http.ResponseWriter, r *http.Request) {
 		leaderID, term, confState, peers := rs.Members()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"leader_id":   leaderID,
-			"term":        term,
-			"conf_rev":    rs.ConfRev(),
-			"voters":      confState.Voters,
-			"learners":    confState.Learners,
-			"peers":       peers,
-			"peer_health": rs.PeerHealth(),
+			"leader_id":    leaderID,
+			"term":         term,
+			"conf_rev":     rs.ConfRev(),
+			"voters":       confState.Voters,
+			"learners":     confState.Learners,
+			"peers":        peers,
+			"client_peers": rs.ClientPeers(),
+			"peer_health":  rs.PeerHealth(),
 		})
 	})
 
@@ -451,8 +454,9 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			return
 		}
 		var req struct {
-			ID   int    `json:"id"`
-			Addr string `json:"addr"`
+			ID         int    `json:"id"`
+			Addr       string `json:"addr"`
+			ClientAddr string `json:"client_addr,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID <= 0 || req.Addr == "" {
 			writeError(w, http.StatusBadRequest, "valid positive id and addr required")
@@ -460,9 +464,10 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		}
 
 		cc := storage.ConfChange{
-			Type:   storage.ConfAddLearner,
-			NodeID: req.ID,
-			Addr:   req.Addr,
+			Type:       storage.ConfAddLearner,
+			NodeID:     req.ID,
+			Addr:       req.Addr,
+			ClientAddr: req.ClientAddr,
 		}
 		confState, err := rs.ExecuteOrForwardConfChange(r.Context(), cc)
 		if err != nil {
@@ -573,7 +578,7 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			hdr.Set("X-Kairo-Leader-Id", strconv.Itoa(meta.LeaderID))
 			hdr.Set("X-Kairo-Term", strconv.FormatUint(meta.Term, 10))
 			hdr.Set("X-Kairo-Conf-Rev", strconv.FormatUint(meta.ConfRev, 10))
-			if meta.Role == state.Leader {
+			if meta.Role == state.Leader && meta.ActivePeersHeader != "" {
 				hdr.Set("X-Kairo-Active-Peers", meta.ActivePeersHeader)
 			}
 		}

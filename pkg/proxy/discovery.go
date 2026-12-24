@@ -188,8 +188,25 @@ func (ct *ClusterTracker) pollNode(ctx context.Context, n *Node) {
 	n.UpdateStatus(status.NodeID, status.Role, status.Term, status.LeaderID)
 }
 
+func normalizeNodeURL(addr string) (string, string) {
+	nodeURL := strings.TrimSpace(addr)
+	if !strings.HasPrefix(nodeURL, "http://") && !strings.HasPrefix(nodeURL, "https://") {
+		nodeURL = "http://" + nodeURL
+	}
+	host := strings.TrimPrefix(strings.TrimPrefix(nodeURL, "http://"), "https://")
+	if idx := strings.IndexByte(host, '/'); idx >= 0 {
+		host = host[:idx]
+	}
+	return nodeURL, host
+}
+
 func (ct *ClusterTracker) updateLeaderRoleLocked(leaderID int, markHealthy bool) {
 	if leaderID <= 0 {
+		for _, n := range ct.nodes {
+			if n.GetRole() == "Leader" {
+				n.SetRole("Follower")
+			}
+		}
 		return
 	}
 	for _, n := range ct.nodes {
@@ -204,27 +221,30 @@ func (ct *ClusterTracker) updateLeaderRoleLocked(leaderID int, markHealthy bool)
 	}
 }
 
-func (ct *ClusterTracker) upsertNodeLocked(id int, addr string, leaderID int, source string) {
+func (ct *ClusterTracker) upsertNodeLocked(id int, addr string, leaderID int, source string, markHealthy bool) {
+	nodeURL, targetHost := normalizeNodeURL(addr)
+	if targetHost == "" {
+		return
+	}
+
 	for _, n := range ct.nodes {
-		if n.GetID() == id || strings.Contains(n.RawAddr, addr) || strings.Contains(addr, n.URL.Host) {
-			if n.GetID() <= 0 {
+		if (id > 0 && n.GetID() == id) || n.URL.Host == targetHost {
+			if id > 0 && n.GetID() <= 0 {
 				n.SetID(id)
 			}
-			n.SetHealthy(true)
+			if markHealthy {
+				n.SetHealthy(true)
+			}
 			return
 		}
 	}
 
-	nodeURL := addr
-	if !strings.HasPrefix(nodeURL, "http://") && !strings.HasPrefix(nodeURL, "https://") {
-		nodeURL = "http://" + nodeURL
-	}
 	newNode, err := NewNode(nodeURL)
 	if err != nil {
 		return
 	}
 	newNode.SetID(id)
-	newNode.SetHealthy(true)
+	newNode.SetHealthy(markHealthy)
 	if id == leaderID {
 		newNode.SetRole("Leader")
 	} else {
@@ -232,7 +252,7 @@ func (ct *ClusterTracker) upsertNodeLocked(id int, addr string, leaderID int, so
 	}
 	newNode.SetMetadataCallback(ct.IngestMetadata)
 	ct.nodes = append(ct.nodes, newNode)
-	slog.Info("dynamically discovered new node", slog.String("source", source), slog.Int("node_id", id), slog.String("addr", addr))
+	slog.Info("dynamically discovered new node", slog.String("source", source), slog.Int("node_id", id), slog.String("addr", nodeURL))
 }
 
 // IngestMetadata dynamically updates routing state from piggybacked response headers.
@@ -261,7 +281,7 @@ func (ct *ClusterTracker) IngestMetadata(leaderID int, term uint64, confRev uint
 			if err != nil || id <= 0 {
 				continue
 			}
-			ct.upsertNodeLocked(id, parts[1], leaderID, "metadata")
+			ct.upsertNodeLocked(id, parts[1], leaderID, "metadata", true)
 		}
 	}
 
@@ -374,8 +394,12 @@ func (ct *ClusterTracker) handleClusterEvent(ev clusterEventPayload) {
 
 	switch ev.Type {
 	case "peer_health":
+		var targetHost string
+		if ev.Addr != "" {
+			_, targetHost = normalizeNodeURL(ev.Addr)
+		}
 		for _, n := range ct.nodes {
-			if n.GetID() == ev.NodeID || (ev.Addr != "" && (strings.Contains(n.RawAddr, ev.Addr) || strings.Contains(ev.Addr, n.URL.Host))) {
+			if (ev.NodeID > 0 && n.GetID() == ev.NodeID) || (targetHost != "" && n.URL.Host == targetHost) {
 				n.SetHealthy(ev.Healthy)
 				break
 			}
@@ -386,14 +410,30 @@ func (ct *ClusterTracker) handleClusterEvent(ev clusterEventPayload) {
 
 	case "init", "conf_change":
 		ct.updateLeaderRoleLocked(ev.LeaderID, false)
+		activeIDs := make(map[int]struct{}, len(ev.Peers))
 		for idStr, addr := range ev.Peers {
 			id, _ := strconv.Atoi(idStr)
 			if id <= 0 || addr == "" {
 				continue
 			}
-			ct.upsertNodeLocked(id, addr, ev.LeaderID, "cluster_events")
+			activeIDs[id] = struct{}{}
+			ct.upsertNodeLocked(id, addr, ev.LeaderID, "cluster_events", false)
+		}
+		if ev.Type == "conf_change" && len(activeIDs) > 0 {
+			kept := ct.nodes[:0]
+			for _, n := range ct.nodes {
+				if id := n.GetID(); id > 0 {
+					if _, exists := activeIDs[id]; !exists {
+						continue
+					}
+				}
+				kept = append(kept, n)
+			}
+			ct.nodes = kept
 		}
 	}
+
+	ct.refreshLeaderCacheLocked()
 }
 
 func (ct *ClusterTracker) refreshLeaderCacheLocked() {

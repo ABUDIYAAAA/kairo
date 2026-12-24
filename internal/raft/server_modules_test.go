@@ -228,3 +228,195 @@ func TestRaftServer_FailStopOnStorageError(t *testing.T) {
 		t.Fatalf("unpersisted entry k1 should not have been applied; got err=%v", getErr)
 	}
 }
+
+// TestLeaderLease_StaleAckDoesNotExtendLease verifies B1:
+// 1. A delayed MsgAppResp with an old SentAt produces an already-expired LeaseStartNano.
+// 2. On a 5-node cluster, quorum LeaseStartNano requires 2 fresh voter peers (3/5 with self).
+func TestLeaderLease_StaleAckDoesNotExtendLease(t *testing.T) {
+	// 5-node cluster: voters = {1 (self), 2, 3, 4, 5}, majority = 3 (need 2 peer ACKs)
+	r := NewRaft(Config{ID: 1, Peers: []int{2, 3, 4, 5}})
+	_ = r.Step(Message{Type: MsgHup, From: 1})
+	_ = r.Step(Message{Type: MsgVoteResp, From: 2, To: 1, Term: 1, Reject: false})
+	_ = r.Step(Message{Type: MsgVoteResp, From: 3, To: 1, Term: 1, Reject: false})
+	if r.Role() != state.Leader {
+		t.Fatalf("expected Leader, got %v", r.Role())
+	}
+	r.Advance()
+
+	now := monoNow()
+	staleTs := now - int64(400*time.Millisecond)
+	freshTs1 := now - int64(10*time.Millisecond)
+	freshTs2 := now - int64(5*time.Millisecond)
+
+	// Commit current-term no-op entry (index 1) via peer 2 (stale) and peer 3 (stale)
+	_ = r.Step(Message{Type: MsgAppResp, From: 2, To: 1, Term: 1, Index: 1, SentAt: staleTs})
+	_ = r.Step(Message{Type: MsgAppResp, From: 3, To: 1, Term: 1, Index: 1, SentAt: staleTs})
+	rd := r.Ready()
+	if rd.LeaseStartNano != staleTs {
+		t.Fatalf("expected LeaseStartNano=%d (staleTs), got %d", staleTs, rd.LeaseStartNano)
+	}
+	if rd.LeaseStartNano+int64(defaultLeaseDuration) >= now {
+		t.Fatalf("stale ACK must yield an already-expired lease deadline")
+	}
+	r.Advance()
+
+	// Only 1 fresh peer (peer 2) ACKs; quorum-th timestamp must still be bounded by peer 3's staleTs
+	_ = r.Step(Message{Type: MsgAppResp, From: 2, To: 1, Term: 1, Index: 1, SentAt: freshTs1})
+	rd = r.Ready()
+	if rd.LeaseStartNano != staleTs {
+		t.Fatalf("with only 1 fresh peer in 5-node cluster, expected LeaseStartNano=%d, got %d", staleTs, rd.LeaseStartNano)
+	}
+	r.Advance()
+
+	// 2nd fresh peer (peer 4) ACKs; now quorum (self + peer 2 + peer 4) is confirmed at min(freshTs1, freshTs2) = freshTs1
+	_ = r.Step(Message{Type: MsgAppResp, From: 4, To: 1, Term: 1, Index: 1, SentAt: freshTs2})
+	rd = r.Ready()
+	if rd.LeaseStartNano != freshTs1 {
+		t.Fatalf("expected quorum LeaseStartNano=%d, got %d", freshTs1, rd.LeaseStartNano)
+	}
+	if rd.LeaseStartNano+int64(defaultLeaseDuration) <= now {
+		t.Fatalf("fresh quorum ACKs should yield a valid lease deadline")
+	}
+	r.Advance()
+}
+
+// TestSnapshotCompaction_NoIndexSkewUnderConcurrentWrites verifies A1:
+// Capturing snapshots concurrently with continuous mutations to the same key produces
+// a snapshot whose LastIncludedIndex matches the exact KVStore Version/ModRevision,
+// so restoring the snapshot + replaying remaining WAL entries yields identical state.
+func TestSnapshotCompaction_NoIndexSkewUnderConcurrentWrites(t *testing.T) {
+	store := storage.NewMemoryStorage()
+	rs, err := NewRaftServer(ServerConfig{
+		ID:                1,
+		Addr:              "127.0.0.1:0",
+		Peers:             map[int]string{},
+		Storage:           store,
+		SnapshotThreshold: 5,
+	})
+	if err != nil {
+		t.Fatalf("NewRaftServer: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if rs.Role() == state.Leader {
+			if _, err := rs.Put("counter", "0"); err == nil {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if rs.Role() != state.Leader {
+		rs.Stop()
+		t.Fatalf("single node failed to become leader")
+	}
+
+	// Hammer the same key while concurrently triggering manual snapshots alongside threshold compaction
+	doneSnap := make(chan struct{})
+	go func() {
+		defer close(doneSnap)
+		for i := 0; i < 15; i++ {
+			_ = rs.Snapshot()
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+
+	const totalWrites = 40
+	for i := 1; i <= totalWrites; i++ {
+		if _, err := rs.Put("counter", "v"); err != nil {
+			t.Fatalf("Put #%d failed: %v", i, err)
+		}
+	}
+	<-doneSnap
+
+	liveItem, err := rs.Get("counter")
+	if err != nil {
+		rs.Stop()
+		t.Fatalf("live Get failed: %v", err)
+	}
+	rs.Stop()
+
+	// Reconstruct state machine from persisted snapshot + remaining uncompacted log entries
+	snapMeta, snapData, err := store.GetSnapshot()
+	if err != nil || snapMeta == nil {
+		t.Fatalf("expected persisted snapshot, meta=%v err=%v", snapMeta, err)
+	}
+
+	rebuilt := state.NewKVStore()
+	if err := rebuilt.Restore(snapData); err != nil {
+		t.Fatalf("Restore snapshot failed: %v", err)
+	}
+
+	firstIdx := store.FirstIndex()
+	lastIdx := store.LastIndex()
+	if lastIdx >= firstIdx {
+		entries, err := store.GetEntries(firstIdx, lastIdx+1)
+		if err != nil {
+			t.Fatalf("GetEntries(%d, %d): %v", firstIdx, lastIdx+1, err)
+		}
+		for _, e := range entries {
+			if e.Type == storage.EntryNormal && len(e.Data) > 0 {
+				if _, err := rebuilt.Apply(e.Data); err != nil {
+					t.Fatalf("replay entry %d failed: %v", e.Index, err)
+				}
+			}
+		}
+	}
+
+	rebuiltItem, err := rebuilt.Get("counter")
+	if err != nil {
+		t.Fatalf("rebuilt Get failed: %v", err)
+	}
+	if rebuiltItem != liveItem {
+		t.Fatalf("snapshot-index skew detected: live=%+v rebuilt=%+v (snapIdx=%d lastIdx=%d)",
+			liveItem, rebuiltItem, snapMeta.LastIncludedIndex, lastIdx)
+	}
+}
+
+// TestClusterDirectory_ActivePeersHeaderNeverLeaksRaftPort verifies Finding 03:
+// ActivePeersHeader and ClientPeers strictly expose advertised HTTP client addresses
+// and never leak internal Raft RPC addresses (:8000).
+func TestClusterDirectory_ActivePeersHeaderNeverLeaksRaftPort(t *testing.T) {
+	store := storage.NewMemoryStorage()
+	rs, err := NewRaftServer(ServerConfig{
+		ID:          1,
+		Addr:        "0.0.0.0:8000",
+		ClientAddr:  "kairo-1:9000",
+		Peers:       map[int]string{2: "kairo-2:8000", 3: "kairo-3:8000"},
+		ClientPeers: map[int]string{2: "kairo-2:9000"}, // node 3 intentionally has no client addr
+		Storage:     store,
+	})
+	if err != nil {
+		t.Fatalf("NewRaftServer: %v", err)
+	}
+	defer rs.Stop()
+
+	hdr := rs.ActivePeersHeader()
+	if hdr == "" {
+		t.Fatalf("expected non-empty ActivePeersHeader")
+	}
+	for _, forbidden := range []string{":8000", "0.0.0.0"} {
+		if containsSubstr(hdr, forbidden) {
+			t.Fatalf("ActivePeersHeader leaked internal Raft address %q: %s", forbidden, hdr)
+		}
+	}
+	if !containsSubstr(hdr, "1=kairo-1:9000") || !containsSubstr(hdr, "2=kairo-2:9000") {
+		t.Fatalf("expected advertised HTTP client addresses in ActivePeersHeader, got %q", hdr)
+	}
+	if containsSubstr(hdr, "3=") {
+		t.Fatalf("peer without ClientAddr should be omitted from ActivePeersHeader, got %q", hdr)
+	}
+}
+
+func containsSubstr(s, sub string) bool {
+	return len(sub) == 0 || (len(s) >= len(sub) && indexSubstr(s, sub) >= 0)
+}
+
+func indexSubstr(s, sub string) int {
+	for i := 0; i <= len(s)-len(sub); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}

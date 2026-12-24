@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"sort"
 
 	"github.com/ABUDIYAAAA/kairo/internal/state"
 	"github.com/ABUDIYAAAA/kairo/internal/storage"
@@ -58,9 +59,10 @@ type Raft struct {
 	deferBroadcast   bool
 	pendingBroadcast bool
 
-	// Leader Lease quorum ACK tracking (Raft §6.4.1)
-	leaseAcks   map[int]bool
-	quorumAcked bool
+	// Leader Lease quorum ACK tracking (Raft §6.4.1): voter peer ID -> highest confirmed SentAt (monotonic ns)
+	leaseAckAt      map[int]int64
+	leaseStartNano  int64
+	singleNodeLease bool
 
 	// Membership configuration tracking (Ongaro §4.1 / etcd semantics)
 	pendingConfIndex uint64 // Highest uncommitted EntryConfChange index
@@ -167,7 +169,7 @@ func NewRaft(c Config) *Raft {
 		nextIndex:          make(map[int]uint64),
 		matchIndex:         make(map[int]uint64),
 		inflight:           make(map[int]int),
-		leaseAcks:          make(map[int]bool),
+		leaseAckAt:         make(map[int]int64),
 		votes:              make(map[int]bool),
 		minElectionTimeout: c.ElectionTimeout,
 		heartbeatTimeout:   c.HeartbeatTimeout,
@@ -340,9 +342,12 @@ func (r *Raft) ApplyConfChange(cc storage.ConfChange) (storage.ConfState, error)
 		return r.ConfState(), fmt.Errorf("unknown conf change type: %s", cc.Type)
 	}
 
-	// Clear pendingConfIndex and bump configuration revision on committed application
+	// Clear pendingConfIndex, reset lease acks for new membership, and bump configuration revision
 	r.pendingConfIndex = 0
 	r.confRev++
+	clear(r.leaseAckAt)
+	r.leaseStartNano = 0
+	r.singleNodeLease = false
 
 	// Quorum may have changed (e.g. node removed); check if new commits are possible
 	if r.role == state.Leader {
@@ -404,10 +409,8 @@ func (r *Raft) Step(m Message) error {
 
 	case MsgBeat:
 		if r.role == state.Leader {
-			// Reset lease ACK tracking for this new heartbeat round
-			clear(r.leaseAcks)
-			if !r.learners[r.id] {
-				r.leaseAcks[r.id] = true
+			if len(r.voters) == 0 && !r.learners[r.id] && !r.removed && r.termAt(r.commitIndex) == r.currentTerm {
+				r.singleNodeLease = true
 			}
 			// Reset stale inflight counters on heartbeat so stalled peers recover
 			for p := range r.inflight {
@@ -633,25 +636,12 @@ func (r *Raft) Step(m Message) error {
 
 	case MsgAppResp:
 		if r.role == state.Leader && m.Term == r.currentTerm {
-			// Update Leader Lease quorum confirmation
-			if r.voters[m.From] {
-				r.leaseAcks[m.From] = true
+			// Update Leader Lease per-peer SentAt timestamp (any reply in currentTerm confirms peer term).
+			// Delayed ACKs from earlier rounds carry an older SentAt and can never extend the lease.
+			if r.voters[m.From] && m.SentAt > r.leaseAckAt[m.From] {
+				r.leaseAckAt[m.From] = m.SentAt
 			}
 			majority := r.voterQuorum()
-			if r.termAt(r.commitIndex) == r.currentTerm {
-				leaseCount := 0
-				if !r.learners[r.id] && !r.removed {
-					leaseCount = 1
-				}
-				for peer := range r.leaseAcks {
-					if peer != r.id && r.voters[peer] {
-						leaseCount++
-					}
-				}
-				if leaseCount >= majority {
-					r.quorumAcked = true
-				}
-			}
 
 			// Batched ReadIndex quorum confirmation (§8, Ongaro §6.4): O(W) instead of O(W * P)
 			if r.readBatchInFlight {
@@ -721,6 +711,14 @@ func (r *Raft) Step(m Message) error {
 				// Pipeline next chunk immediately if follower is still behind
 				if r.nextIndex[m.From] <= r.lastIndex() {
 					r.sendAppendTo(m.From)
+				}
+			}
+
+			// Re-evaluate quorum lease start AFTER maybeCommit so committing the leader's
+			// initial current-term no-op entry establishes the lease immediately.
+			if r.termAt(r.commitIndex) == r.currentTerm {
+				if qStart := r.quorumLeaseStart(); qStart > r.leaseStartNano {
+					r.leaseStartNano = qStart
 				}
 			}
 		}
@@ -855,8 +853,8 @@ func (r *Raft) maybeCommit() {
 
 		if matches >= majority {
 			r.commitIndex = n
-			if len(r.voters) == 0 {
-				r.quorumAcked = true
+			if len(r.voters) == 0 && !r.learners[r.id] && !r.removed {
+				r.singleNodeLease = true
 			}
 			if r.deferBroadcast {
 				r.pendingBroadcast = true
@@ -1009,7 +1007,9 @@ func (r *Raft) becomeCandidate() {
 	r.votes = map[int]bool{r.id: true}
 	r.unstableHardState = &storage.HardState{CurrentTerm: r.currentTerm, VotedFor: r.votedFor}
 	r.resetReadBatch()
-	r.quorumAcked = false
+	clear(r.leaseAckAt)
+	r.leaseStartNano = 0
+	r.singleNodeLease = false
 	r.electionElapsed = 0
 	r.resetRandomElectionTimeout(r.minElectionTimeout)
 }
@@ -1021,7 +1021,9 @@ func (r *Raft) becomeFollower(term uint64, lead int) {
 	r.lead = lead
 	r.unstableHardState = &storage.HardState{CurrentTerm: r.currentTerm, VotedFor: r.votedFor}
 	r.resetReadBatch()
-	r.quorumAcked = false
+	clear(r.leaseAckAt)
+	r.leaseStartNano = 0
+	r.singleNodeLease = false
 	r.electionElapsed = 0
 	r.resetRandomElectionTimeout(r.minElectionTimeout)
 }
@@ -1031,6 +1033,28 @@ func (r *Raft) resetReadBatch() {
 	r.readBatchWaiters = r.readBatchWaiters[:0]
 	r.nextReadBatchWaiters = r.nextReadBatchWaiters[:0]
 	clear(r.readBatchAcks)
+}
+
+// quorumLeaseStart returns the quorum-th largest confirmed SentAt across voting peers.
+func (r *Raft) quorumLeaseStart() int64 {
+	needed := r.voterQuorum()
+	if !r.learners[r.id] && !r.removed {
+		needed--
+	}
+	if needed <= 0 {
+		return 0
+	}
+	times := make([]int64, 0, len(r.voters))
+	for peer := range r.voters {
+		if ts := r.leaseAckAt[peer]; ts > 0 {
+			times = append(times, ts)
+		}
+	}
+	if len(times) < needed {
+		return 0
+	}
+	sort.Slice(times, func(i, j int) bool { return times[i] > times[j] })
+	return times[needed-1]
 }
 
 func (r *Raft) becomeLeader() {
@@ -1043,11 +1067,9 @@ func (r *Raft) becomeLeader() {
 		r.matchIndex[peer] = 0
 		r.inflight[peer] = 0
 	}
-	clear(r.leaseAcks)
-	if !r.learners[r.id] {
-		r.leaseAcks[r.id] = true
-	}
-	r.quorumAcked = false
+	clear(r.leaseAckAt)
+	r.leaseStartNano = 0
+	r.singleNodeLease = false
 	r.heartbeatElapsed = 0
 
 	// Raft Paper §8: Leader appends blank entry at start of its term to establish commit boundary
@@ -1165,7 +1187,7 @@ func (r *Raft) newCommittedEntries() []storage.LogEntry {
 func (r *Raft) HasReady() bool {
 	return len(r.msgs) > 0 || r.unstableHardState != nil || len(r.unstableEntries) > 0 ||
 		r.unstableSnapshot != nil || len(r.newCommittedEntries()) > 0 || len(r.readStates) > 0 ||
-		r.softStateChanged() || r.quorumAcked
+		r.softStateChanged() || r.leaseStartNano > 0 || r.singleNodeLease
 }
 
 // Ready creates the point-in-time Ready batch.
@@ -1183,7 +1205,8 @@ func (r *Raft) Ready() Ready {
 		CommittedEntries: committedCopy,
 		ReadStates:       r.readStates,
 		Messages:         r.msgs,
-		QuorumAck:        r.quorumAcked,
+		LeaseStartNano:   r.leaseStartNano,
+		SingleNodeLease:  r.singleNodeLease,
 		CommitIndex:      r.commitIndex,
 	}
 	if r.softStateChanged() {
@@ -1200,7 +1223,8 @@ func (r *Raft) Advance() {
 	r.unstableSnapshot = nil
 	r.readStates = nil
 	r.msgs = nil
-	r.quorumAcked = false
+	r.leaseStartNano = 0
+	r.singleNodeLease = false
 	r.lastApplied = r.commitIndex
 }
 

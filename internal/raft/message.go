@@ -84,6 +84,7 @@ type Message struct {
 	Snapshot *Snapshot          `json:"snapshot,omitempty"`
 	Reject   bool               `json:"reject"`
 	ReqID    uint64             `json:"-"` // Local RPC correlation ID echoed onto response messages
+	SentAt   int64              `json:"-"` // Local monotonic send timestamp (ns) for Leader Lease validation
 }
 
 // SoftState contains volatile state that does not need to be written to disk.
@@ -120,9 +121,12 @@ type Ready struct {
 	// Messages to send over the network to peers.
 	Messages []Message
 
-	// QuorumAck is true when a majority of voters have confirmed this leader in the current term
-	// (used to renew the monotonic Leader Lease for zero-RTT linearizable reads).
-	QuorumAck bool
+	// LeaseStartNano is the quorum-confirmed monotonic send timestamp (ns) across voters
+	// in the current term, used to extend the Leader Lease without stale-ACK risk.
+	LeaseStartNano int64
+
+	// SingleNodeLease is true on a single-voter leader when its current-term lease may renew.
+	SingleNodeLease bool
 
 	// CommitIndex is the leader's commitIndex at the time Ready was created.
 	CommitIndex uint64

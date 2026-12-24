@@ -35,18 +35,21 @@ type ClusterEvent struct {
 	Peers    map[string]string `json:"peers,omitempty"`
 }
 
-// ClusterDirectory owns peer membership addresses, per-peer outbound RPC sender loops,
+// ClusterDirectory owns peer membership addresses (both internal Raft RPC and
+// advertised HTTP client addresses), per-peer outbound RPC sender loops,
 // peer liveness tracking, lock-free ServerMeta snapshots, and ClusterEvent pub/sub.
 type ClusterDirectory struct {
-	id        int
-	addr      string
-	node      *Node
-	transport transport.Transport
-	stopCh    <-chan struct{}
-	wg        *sync.WaitGroup
+	id         int
+	addr       string
+	clientAddr string
+	node       *Node
+	transport  transport.Transport
+	stopCh     <-chan struct{}
+	wg         *sync.WaitGroup
 
 	mu               sync.Mutex
-	peers            map[int]string
+	peers            map[int]string // PeerID -> internal Raft RPC address
+	clientPeers      map[int]string // PeerID -> advertised HTTP client address
 	peerChans        map[int]chan Message
 	peerHealth       map[int]bool
 	eventSubscribers map[chan ClusterEvent]struct{}
@@ -57,7 +60,9 @@ type ClusterDirectory struct {
 func newClusterDirectory(
 	id int,
 	addr string,
+	clientAddr string,
 	initialPeers map[int]string,
+	initialClientPeers map[int]string,
 	node *Node,
 	tr transport.Transport,
 	stopCh <-chan struct{},
@@ -69,15 +74,23 @@ func newClusterDirectory(
 		peers[pid] = paddr
 		health[pid] = true
 	}
+	cPeers := make(map[int]string, len(initialClientPeers))
+	for pid, caddr := range initialClientPeers {
+		if caddr != "" && pid != id {
+			cPeers[pid] = caddr
+		}
+	}
 
 	d := &ClusterDirectory{
 		id:               id,
 		addr:             addr,
+		clientAddr:       clientAddr,
 		node:             node,
 		transport:        tr,
 		stopCh:           stopCh,
 		wg:               wg,
 		peers:            peers,
+		clientPeers:      cPeers,
 		peerChans:        make(map[int]chan Message, len(peers)),
 		peerHealth:       health,
 		eventSubscribers: make(map[chan ClusterEvent]struct{}),
@@ -96,18 +109,29 @@ func newClusterDirectory(
 }
 
 // RefreshMeta atomically publishes an updated ServerMeta snapshot for lock-free middleware reads.
+// ActivePeersHeader strictly emits advertised HTTP client addresses (never internal Raft RPC ports).
 func (d *ClusterDirectory) RefreshMeta() {
 	d.mu.Lock()
 	var b strings.Builder
-	b.WriteString(strconv.Itoa(d.id))
-	b.WriteByte('=')
-	b.WriteString(d.addr)
-	for id, addr := range d.peers {
+	wrote := false
+	if d.clientAddr != "" {
+		b.WriteString(strconv.Itoa(d.id))
+		b.WriteByte('=')
+		b.WriteString(d.clientAddr)
+		wrote = true
+	}
+	for id, caddr := range d.clientPeers {
+		if caddr == "" {
+			continue
+		}
 		if h, ok := d.peerHealth[id]; !ok || h {
-			b.WriteByte(',')
+			if wrote {
+				b.WriteByte(',')
+			}
 			b.WriteString(strconv.Itoa(id))
 			b.WriteByte('=')
-			b.WriteString(addr)
+			b.WriteString(caddr)
+			wrote = true
 		}
 	}
 	header := b.String()
@@ -162,6 +186,9 @@ func (d *ClusterDirectory) ApplyConfChange(cc storage.ConfChange) {
 	switch cc.Type {
 	case storage.ConfAddLearner:
 		d.peers[cc.NodeID] = cc.Addr
+		if cc.ClientAddr != "" && cc.NodeID != d.id {
+			d.clientPeers[cc.NodeID] = cc.ClientAddr
+		}
 		d.peerHealth[cc.NodeID] = true
 		if cc.NodeID != d.id {
 			if _, exists := d.peerChans[cc.NodeID]; !exists {
@@ -171,7 +198,7 @@ func (d *ClusterDirectory) ApplyConfChange(cc storage.ConfChange) {
 				go d.peerSender(cc.NodeID, cc.Addr, ch)
 			}
 		}
-		slog.Info("added learner to cluster", slog.Int("node_id", cc.NodeID), slog.String("addr", cc.Addr))
+		slog.Info("added learner to cluster", slog.Int("node_id", cc.NodeID), slog.String("addr", cc.Addr), slog.String("client_addr", cc.ClientAddr))
 
 	case storage.ConfPromoteVoter:
 		slog.Info("promoted learner to voter", slog.Int("node_id", cc.NodeID))
@@ -182,6 +209,7 @@ func (d *ClusterDirectory) ApplyConfChange(cc storage.ConfChange) {
 			delete(d.peerChans, cc.NodeID)
 		}
 		delete(d.peers, cc.NodeID)
+		delete(d.clientPeers, cc.NodeID)
 		delete(d.peerHealth, cc.NodeID)
 
 		if cc.NodeID == d.id {
@@ -189,22 +217,26 @@ func (d *ClusterDirectory) ApplyConfChange(cc storage.ConfChange) {
 		}
 	}
 
-	peersCopy := make(map[string]string, len(d.peers)+1)
-	for id, addr := range d.peers {
-		peersCopy[strconv.Itoa(id)] = addr
+	clientPeersCopy := make(map[string]string, len(d.clientPeers)+1)
+	for id, caddr := range d.clientPeers {
+		if caddr != "" {
+			clientPeersCopy[strconv.Itoa(id)] = caddr
+		}
 	}
-	peersCopy[strconv.Itoa(d.id)] = d.addr
+	if d.clientAddr != "" {
+		clientPeersCopy[strconv.Itoa(d.id)] = d.clientAddr
+	}
 	d.mu.Unlock()
 
 	d.RefreshMeta()
 	d.Broadcast(ClusterEvent{
 		Type:     "conf_change",
 		NodeID:   cc.NodeID,
-		Addr:     cc.Addr,
+		Addr:     cc.ClientAddr,
 		LeaderID: d.node.Lead(),
 		Term:     d.node.Term(),
 		ConfRev:  d.node.ConfRev(),
-		Peers:    peersCopy,
+		Peers:    clientPeersCopy,
 	})
 }
 
@@ -217,14 +249,14 @@ func (d *ClusterDirectory) UpdatePeerLiveness(peerID int, healthy bool) {
 		return
 	}
 	d.peerHealth[peerID] = healthy
-	addr := d.peers[peerID]
+	caddr := d.clientPeers[peerID]
 	d.mu.Unlock()
 
 	d.RefreshMeta()
 	d.Broadcast(ClusterEvent{
 		Type:     "peer_health",
 		NodeID:   peerID,
-		Addr:     addr,
+		Addr:     caddr,
 		Healthy:  healthy,
 		LeaderID: d.node.Lead(),
 		Term:     d.node.Term(),
@@ -274,7 +306,7 @@ func (d *ClusterDirectory) PeerHealth() map[int]bool {
 	return res
 }
 
-// PeersCopy returns a snapshot of all known node ID -> Raft address mappings including self.
+// PeersCopy returns a snapshot of all known node ID -> Raft RPC address mappings including self.
 func (d *ClusterDirectory) PeersCopy() map[int]string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -284,6 +316,22 @@ func (d *ClusterDirectory) PeersCopy() map[int]string {
 	}
 	peersCopy[d.id] = d.addr
 	return peersCopy
+}
+
+// ClientPeersCopy returns a snapshot of all known node ID -> advertised HTTP client address mappings.
+func (d *ClusterDirectory) ClientPeersCopy() map[int]string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	res := make(map[int]string, len(d.clientPeers)+1)
+	for id, caddr := range d.clientPeers {
+		if caddr != "" {
+			res[id] = caddr
+		}
+	}
+	if d.clientAddr != "" {
+		res[d.id] = d.clientAddr
+	}
+	return res
 }
 
 func (d *ClusterDirectory) peerSender(_ int, addr string, ch chan Message) {
@@ -398,6 +446,7 @@ func (d *ClusterDirectory) sendRPC(m Message, addr string) {
 			LeaderCommit: m.Commit,
 		}
 		var reply transport.AppendEntriesReply
+		sentAt := monoNow()
 		if err := d.transport.AppendEntries(addr, &args, &reply); err == nil {
 			d.UpdatePeerLiveness(m.To, true)
 			_ = d.node.Step(Message{
@@ -407,6 +456,7 @@ func (d *ClusterDirectory) sendRPC(m Message, addr string) {
 				Term:   reply.Term,
 				Reject: !reply.Success,
 				Index:  reply.MatchIndex,
+				SentAt: sentAt,
 			})
 		} else {
 			d.UpdatePeerLiveness(m.To, false)

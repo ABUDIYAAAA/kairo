@@ -14,19 +14,22 @@ var trailingDigitsRegex = regexp.MustCompile(`[-_](\d+)$|^[a-zA-Z]+(\d+)$`)
 
 // Config holds the fully resolved configuration for a Kairo Raft Node.
 type Config struct {
-	NodeID         int
-	Addr           string
-	ClientAddr     string
-	BinaryAddr     string
-	ClusterSize    int
-	Peers          map[int]string
-	DataDir        string
-	LogLevel       string
-	LogFormat      string
-	PreVote        bool
-	PeerTemplate   string
-	MaxMemoryBytes int64
-	EvictionPolicy string
+	NodeID              int
+	Addr                string
+	ClientAddr          string
+	AdvertiseClientAddr string
+	BinaryAddr          string
+	ClusterSize         int
+	Peers               map[int]string
+	ClientPeers         map[int]string
+	DataDir             string
+	LogLevel            string
+	LogFormat           string
+	PreVote             bool
+	PeerTemplate        string
+	ClientTemplate      string
+	MaxMemoryBytes      int64
+	EvictionPolicy      string
 }
 
 // ConfigFlags contains raw command-line flag inputs.
@@ -67,20 +70,27 @@ func detectIDFromHostname(hostname string) (int, bool) {
 //  4. Default fallbacks
 func ResolveConfig(flags ConfigFlags) (Config, error) {
 	cfg := Config{
-		Addr:         "0.0.0.0:8000",
-		ClientAddr:   "0.0.0.0:9000",
-		BinaryAddr:   "0.0.0.0:9100",
-		LogLevel:     "info",
-		LogFormat:    "text",
-		PreVote:      true,
-		PeerTemplate: "kairo-%d:8000",
+		Addr:           "0.0.0.0:8000",
+		ClientAddr:     "0.0.0.0:9000",
+		BinaryAddr:     "0.0.0.0:9100",
+		LogLevel:       "info",
+		LogFormat:      "text",
+		PreVote:        true,
+		PeerTemplate:   "kairo-%d:8000",
+		ClientTemplate: "kairo-%d:9000",
 	}
 
-	// 1. Peer Template
+	// 1. Peer & Client Host Templates
 	if flags.PeerTemplate != "" {
 		cfg.PeerTemplate = flags.PeerTemplate
 	} else if env := os.Getenv("KAIRO_PEER_HOST_TEMPLATE"); env != "" {
 		cfg.PeerTemplate = env
+	}
+	if env := os.Getenv("KAIRO_CLIENT_HOST_TEMPLATE"); env != "" {
+		tpl := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(env), "http://"), "https://")
+		if tpl != "" {
+			cfg.ClientTemplate = tpl
+		}
 	}
 
 	// 2. Cluster Size
@@ -145,16 +155,29 @@ func ResolveConfig(flags ConfigFlags) (Config, error) {
 			return cfg, err
 		}
 		cfg.Peers = peers
+		cfg.ClientPeers = make(map[int]string)
 	} else if cfg.ClusterSize > 1 {
-		// Auto-derive peers based on ClusterSize and PeerTemplate
+		// Auto-derive both internal Raft peers and advertised HTTP client peers
 		cfg.Peers = make(map[int]string)
+		cfg.ClientPeers = make(map[int]string)
 		for i := 1; i <= cfg.ClusterSize; i++ {
 			if i != cfg.NodeID {
 				cfg.Peers[i] = fmt.Sprintf(cfg.PeerTemplate, i)
+				cfg.ClientPeers[i] = fmt.Sprintf(cfg.ClientTemplate, i)
 			}
 		}
 	} else {
 		cfg.Peers = make(map[int]string)
+		cfg.ClientPeers = make(map[int]string)
+	}
+
+	// Advertised HTTP client address (never wildcard 0.0.0.0 or internal Raft port)
+	if env := strings.TrimSpace(os.Getenv("KAIRO_ADVERTISE_CLIENT_ADDR")); env != "" {
+		cfg.AdvertiseClientAddr = env
+	} else if cfg.ClusterSize > 1 && peersStr == "" {
+		cfg.AdvertiseClientAddr = fmt.Sprintf(cfg.ClientTemplate, cfg.NodeID)
+	} else if !strings.HasPrefix(cfg.ClientAddr, "0.0.0.0:") && !strings.HasPrefix(cfg.ClientAddr, ":") {
+		cfg.AdvertiseClientAddr = cfg.ClientAddr
 	}
 
 	// 7. Data Directory
