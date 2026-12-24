@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -860,9 +861,13 @@ func TestClientWatchAutoResyncOnCompacted(t *testing.T) {
 }
 
 func TestClientMemoryLimitError(t *testing.T) {
+	var hits atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/put" {
-			http.Error(w, `{"error":"memory limit exceeded: quota exhausted"}`, http.StatusInsufficientStorage)
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInsufficientStorage)
+			_, _ = w.Write([]byte(`{"code":"MEMORY_LIMIT","error":"memory limit exceeded: quota exhausted"}`))
 			return
 		}
 		http.NotFound(w, r)
@@ -870,7 +875,9 @@ func TestClientMemoryLimitError(t *testing.T) {
 	defer server.Close()
 
 	cli, err := New(Config{
-		Endpoints: []string{server.URL},
+		Endpoints:     []string{server.URL},
+		RetryAttempts: 4,
+		RetryBackoff:  10 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("failed to create client: %v", err)
@@ -880,5 +887,44 @@ func TestClientMemoryLimitError(t *testing.T) {
 	_, err = cli.Put(context.Background(), "some-key", "some-value")
 	if !errors.Is(err, ErrMemoryLimitExceeded) {
 		t.Fatalf("expected ErrMemoryLimitExceeded, got: %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected HTTP 507 to be terminal (1 attempt), got %d attempts", hits.Load())
+	}
+	if stats := cli.Stats(); stats.AbsorbedFailures != 0 || stats.EndpointsCooledDown != 0 {
+		t.Fatalf("HTTP 507 must not cool down endpoint or count as absorbed failure: %+v", stats)
+	}
+}
+
+func TestClientWatch_FailsFastOn401(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"unauthorized: invalid kairo credentials"}`))
+	}))
+	defer server.Close()
+
+	cli, err := New(Config{Endpoints: []string{server.URL}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer cli.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	ch := cli.Watch(ctx, "k")
+	select {
+	case resp, ok := <-ch:
+		if !ok || resp.Err == nil || !strings.Contains(resp.Err.Error(), "authentication failed") {
+			t.Fatalf("expected authentication error from Watch, got ok=%v resp=%+v", ok, resp)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("Watch did not fail fast on 401")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 Watch attempt on 401, got %d", hits.Load())
 	}
 }

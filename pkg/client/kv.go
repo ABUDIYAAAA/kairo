@@ -90,7 +90,7 @@ func (c *Client) Get(ctx context.Context, key string, opts ...GetOption) (*KeyVa
 		return nil, ErrKeyNotFound
 
 	case http.StatusServiceUnavailable:
-		if strings.Contains(string(body), "no elected leader") {
+		if isNoLeaderError(body) {
 			return nil, ErrNoLeader
 		}
 		return nil, errors.New(extractErrorMessage(body))
@@ -187,7 +187,7 @@ func (c *Client) putInternal(ctx context.Context, key, value string, expectedVer
 		return nil, ErrMemoryLimitExceeded
 
 	case http.StatusServiceUnavailable:
-		if strings.Contains(string(body), "no elected leader") {
+		if isNoLeaderError(body) {
 			return nil, ErrNoLeader
 		}
 		return nil, errors.New(extractErrorMessage(body))
@@ -233,7 +233,7 @@ func (c *Client) Delete(ctx context.Context, key string) (*KeyValue, error) {
 		return nil, ErrKeyNotFound
 
 	case http.StatusServiceUnavailable:
-		if strings.Contains(string(body), "no elected leader") {
+		if isNoLeaderError(body) {
 			return nil, ErrNoLeader
 		}
 		return nil, errors.New(extractErrorMessage(body))
@@ -320,12 +320,26 @@ func (c *Client) Update(
 	return nil, ErrMaxRetriesExceeded
 }
 
-func extractErrorMessage(body []byte) string {
+func extractError(body []byte) (code, msg string) {
 	var errResp struct {
+		Code  string `json:"code"`
 		Error string `json:"error"`
 	}
-	if err := json.Unmarshal(body, &errResp); err == nil && errResp.Error != "" {
-		return errResp.Error
+	if err := json.Unmarshal(body, &errResp); err == nil && (errResp.Error != "" || errResp.Code != "") {
+		return errResp.Code, errResp.Error
 	}
-	return strings.TrimSpace(string(body))
+	return "", strings.TrimSpace(string(body))
+}
+
+func extractErrorMessage(body []byte) string {
+	_, msg := extractError(body)
+	return msg
+}
+
+func isNoLeaderError(body []byte) bool {
+	code, msg := extractError(body)
+	if code != "" {
+		return code == "NOT_LEADER" || code == "NO_LEADER"
+	}
+	return strings.Contains(msg, "no elected leader")
 }

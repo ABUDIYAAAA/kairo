@@ -235,17 +235,24 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 			return nil, resp.StatusCode, fmt.Errorf("kairo: authentication failed: %s", extractErrorMessage(respBytes))
 		}
 
-		// If server responded with 5xx (internal server error / bad gateway), treat as endpoint failure
+		// HTTP 507 Insufficient Storage is a terminal quota error on a healthy node — never retry or cool down.
+		if resp.StatusCode == http.StatusInsufficientStorage {
+			c.pool.MarkSuccess(idx)
+			return respBytes, resp.StatusCode, nil
+		}
+
+		// If server responded with other 5xx (internal server error / bad gateway / 503), treat as endpoint failure
 		if resp.StatusCode >= http.StatusInternalServerError {
 			c.pool.MarkFailed(idx)
 			c.stats.absorbedFailures.Add(1)
 			c.stats.endpointsCooledDown.Add(1)
-			if resp.StatusCode == http.StatusServiceUnavailable || strings.Contains(string(respBytes), "leader") {
+			errCode, errMsg := extractError(respBytes)
+			if resp.StatusCode == http.StatusServiceUnavailable || errCode == "NOT_LEADER" || errCode == "NO_LEADER" || strings.Contains(errMsg, "leader") {
 				c.stats.leaderElectionErrors.Add(1)
 			} else {
 				c.stats.networkDropErrors.Add(1)
 			}
-			lastErr = fmt.Errorf("server error (HTTP %d): %s", resp.StatusCode, extractErrorMessage(respBytes))
+			lastErr = fmt.Errorf("server error (HTTP %d): %s", resp.StatusCode, errMsg)
 
 			if attempt+1 < attempts {
 				if err := c.sleep(reqCtx, c.cfg.RetryBackoff*time.Duration(1<<attempt)); err != nil {

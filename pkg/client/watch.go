@@ -134,6 +134,16 @@ func (c *Client) runWatchStream(
 			return
 		}
 
+		if resp.StatusCode == http.StatusUnauthorized {
+			errBody, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			select {
+			case ch <- WatchResponse{Err: fmt.Errorf("kairo: authentication failed: %s", extractErrorMessage(errBody))}:
+			case <-streamCtx.Done():
+			}
+			return
+		}
+
 		if resp.StatusCode != http.StatusOK {
 			c.pool.MarkFailed(idx)
 			_ = resp.Body.Close()

@@ -135,6 +135,11 @@ func TestSimulationMembershipRemoveNode(t *testing.T) {
 	leaderID, _ := h.WaitSingleLeader(t, 4*time.Second)
 	leader := h.nodes[leaderID]
 
+	// Ensure leader has committed a current-term entry (Raft §5.4.2) before membership change
+	if _, err := leader.Put("init", "ok"); err != nil {
+		t.Fatalf("initial write failed: %v", err)
+	}
+
 	// Pick a follower to remove
 	targetID := 1
 	if leaderID == 1 {
@@ -180,6 +185,11 @@ func TestSimulationMembershipRemoveLeader(t *testing.T) {
 
 	leaderID, _ := h.WaitSingleLeader(t, 4*time.Second)
 	leader := h.nodes[leaderID]
+
+	// Ensure leader has committed a current-term entry (Raft §5.4.2) before membership change
+	if _, err := leader.Put("init", "ok"); err != nil {
+		t.Fatalf("initial write failed: %v", err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()

@@ -62,10 +62,30 @@ type ClientForwardArgs struct {
 	ConfChange      *storage.ConfChange
 }
 
+// ForwardErrorCode identifies a canonical domain error returned across ClientForward RPCs,
+// avoiding fragile error-string matching between follower and leader.
+type ForwardErrorCode uint8
+
+const (
+	FwdErrNone               ForwardErrorCode = 0
+	FwdErrUnknown            ForwardErrorCode = 1
+	FwdErrNotLeader          ForwardErrorCode = 2
+	FwdErrKeyNotFound        ForwardErrorCode = 3
+	FwdErrVersionMismatch    ForwardErrorCode = 4
+	FwdErrMemoryLimit        ForwardErrorCode = 5
+	FwdErrPendingConfChange  ForwardErrorCode = 6
+	FwdErrNoCurrentTermEntry ForwardErrorCode = 7
+	FwdErrInvalidNodeID      ForwardErrorCode = 8
+	FwdErrNodeExists         ForwardErrorCode = 9
+	FwdErrNodeNotFound       ForwardErrorCode = 10
+	FwdErrLearnerNotCaughtUp ForwardErrorCode = 11
+)
+
 // ClientForwardReply contains the leader's response to a forwarded client operation.
 type ClientForwardReply struct {
 	Item      state.Item
 	Status    string
+	ErrorCode ForwardErrorCode
 	Error     string
 	ConfState storage.ConfState
 	ReadIndex uint64

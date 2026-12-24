@@ -21,12 +21,83 @@ func newClientRouter(s *RaftServer) *ClientRouter {
 	return &ClientRouter{server: s}
 }
 
+func encodeForwardError(err error) transport.ForwardErrorCode {
+	switch {
+	case err == nil:
+		return transport.FwdErrNone
+	case errors.Is(err, ErrNotLeader):
+		return transport.FwdErrNotLeader
+	case errors.Is(err, state.ErrKeyNotFound):
+		return transport.FwdErrKeyNotFound
+	case errors.Is(err, state.ErrVersionMismatch):
+		return transport.FwdErrVersionMismatch
+	case errors.Is(err, state.ErrMemoryLimitExceeded):
+		return transport.FwdErrMemoryLimit
+	case errors.Is(err, ErrPendingConfChange):
+		return transport.FwdErrPendingConfChange
+	case errors.Is(err, ErrNoCurrentTermEntry):
+		return transport.FwdErrNoCurrentTermEntry
+	case errors.Is(err, ErrInvalidNodeID):
+		return transport.FwdErrInvalidNodeID
+	case errors.Is(err, ErrNodeExists):
+		return transport.FwdErrNodeExists
+	case errors.Is(err, ErrNodeNotFound):
+		return transport.FwdErrNodeNotFound
+	case errors.Is(err, ErrLearnerNotCaughtUp):
+		return transport.FwdErrLearnerNotCaughtUp
+	default:
+		return transport.FwdErrUnknown
+	}
+}
+
+func decodeForwardError(code transport.ForwardErrorCode, msg string) error {
+	switch code {
+	case transport.FwdErrNone:
+		if msg == "" {
+			return nil
+		}
+		return errors.New(msg)
+	case transport.FwdErrNotLeader:
+		return ErrNotLeader
+	case transport.FwdErrKeyNotFound:
+		return state.ErrKeyNotFound
+	case transport.FwdErrVersionMismatch:
+		return state.ErrVersionMismatch
+	case transport.FwdErrMemoryLimit:
+		return state.ErrMemoryLimitExceeded
+	case transport.FwdErrPendingConfChange:
+		return ErrPendingConfChange
+	case transport.FwdErrNoCurrentTermEntry:
+		return ErrNoCurrentTermEntry
+	case transport.FwdErrInvalidNodeID:
+		return ErrInvalidNodeID
+	case transport.FwdErrNodeExists:
+		return ErrNodeExists
+	case transport.FwdErrNodeNotFound:
+		return ErrNodeNotFound
+	case transport.FwdErrLearnerNotCaughtUp:
+		return ErrLearnerNotCaughtUp
+	default:
+		if msg == "" {
+			return errors.New("forwarded operation failed")
+		}
+		return errors.New(msg)
+	}
+}
+
+func setReplyError(reply *transport.ClientForwardReply, err error) {
+	reply.ErrorCode = encodeForwardError(err)
+	reply.Error = err.Error()
+}
+
 // HandleClientForward handles forwarded operations from follower nodes to the leader.
+// Domain errors are returned inside reply.ErrorCode/reply.Error with a nil transport error
+// so the typed ErrorCode survives the RPC framing seam intact.
 func (r *ClientRouter) HandleClientForward(args *transport.ClientForwardArgs, reply *transport.ClientForwardReply) error {
 	s := r.server
 	if s.Role() != state.Leader {
-		reply.Error = ErrNotLeader.Error()
-		return ErrNotLeader
+		setReplyError(reply, ErrNotLeader)
+		return nil
 	}
 
 	switch args.Op {
@@ -40,8 +111,8 @@ func (r *ClientRouter) HandleClientForward(args *transport.ClientForwardArgs, re
 			ExpectedVersion: args.ExpectedVersion,
 		})
 		if err != nil {
-			reply.Error = err.Error()
-			return err
+			setReplyError(reply, err)
+			return nil
 		}
 		reply.Item = item
 		reply.Status = "ok"
@@ -55,8 +126,8 @@ func (r *ClientRouter) HandleClientForward(args *transport.ClientForwardArgs, re
 			SequenceNum: args.SeqNum,
 		})
 		if err != nil {
-			reply.Error = err.Error()
-			return err
+			setReplyError(reply, err)
+			return nil
 		}
 		reply.Item = item
 		reply.Status = "deleted"
@@ -65,8 +136,8 @@ func (r *ClientRouter) HandleClientForward(args *transport.ClientForwardArgs, re
 	case "READ_INDEX":
 		readIndex, err := s.LinearizableReadIndex(s.proposeTimeout)
 		if err != nil {
-			reply.Error = err.Error()
-			return err
+			setReplyError(reply, err)
+			return nil
 		}
 		reply.ReadIndex = readIndex
 		reply.Status = "ok"
@@ -74,20 +145,22 @@ func (r *ClientRouter) HandleClientForward(args *transport.ClientForwardArgs, re
 
 	case "CONF_CHANGE":
 		if args.ConfChange == nil {
-			return errors.New("missing ConfChange in forwarded request")
+			setReplyError(reply, errors.New("missing ConfChange in forwarded request"))
+			return nil
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := s.ProposeConfChange(ctx, *args.ConfChange); err != nil {
-			reply.Error = err.Error()
-			return err
+			setReplyError(reply, err)
+			return nil
 		}
 		reply.Status = "applied"
 		reply.ConfState = s.node.ConfState()
 		return nil
 
 	default:
-		return fmt.Errorf("unknown forwarded operation: %s", args.Op)
+		setReplyError(reply, fmt.Errorf("unknown forwarded operation: %s", args.Op))
+		return nil
 	}
 }
 
@@ -105,40 +178,9 @@ func (r *ClientRouter) forwardToLeader(args transport.ClientForwardArgs) (transp
 
 	var reply transport.ClientForwardReply
 	if err := s.transport.ClientForward(leaderAddr, &args, &reply); err != nil {
-		return transport.ClientForwardReply{}, translateForwardedError(err.Error(), fmt.Errorf("failed to forward %s to leader %d: %w", args.Op, leaderID, err))
+		return transport.ClientForwardReply{}, fmt.Errorf("failed to forward %s to leader %d: %w", args.Op, leaderID, err)
 	}
 	return reply, nil
-}
-
-// translateForwardedError restores known domain sentinel errors serialized across the forward RPC seam.
-func translateForwardedError(msg string, fallback error) error {
-	switch msg {
-	case state.ErrVersionMismatch.Error():
-		return state.ErrVersionMismatch
-	case state.ErrMemoryLimitExceeded.Error():
-		return state.ErrMemoryLimitExceeded
-	case state.ErrKeyNotFound.Error():
-		return state.ErrKeyNotFound
-	case ErrNotLeader.Error():
-		return ErrNotLeader
-	case ErrPendingConfChange.Error():
-		return ErrPendingConfChange
-	case ErrNoCurrentTermEntry.Error():
-		return ErrNoCurrentTermEntry
-	case ErrInvalidNodeID.Error():
-		return ErrInvalidNodeID
-	case ErrNodeExists.Error():
-		return ErrNodeExists
-	case ErrNodeNotFound.Error():
-		return ErrNodeNotFound
-	case ErrLearnerNotCaughtUp.Error():
-		return ErrLearnerNotCaughtUp
-	default:
-		if fallback != nil {
-			return fallback
-		}
-		return errors.New(msg)
-	}
 }
 
 // ExecuteOrForwardPut executes a PUT if leader, or transparently forwards to the cluster leader if follower.
@@ -157,8 +199,8 @@ func (r *ClientRouter) ExecuteOrForwardPut(key, value string, expectedVersion *u
 	if err != nil {
 		return state.Item{}, err
 	}
-	if reply.Error != "" {
-		return state.Item{}, translateForwardedError(reply.Error, nil)
+	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
+		return state.Item{}, decodeForwardError(reply.ErrorCode, reply.Error)
 	}
 	return reply.Item, nil
 }
@@ -177,8 +219,8 @@ func (r *ClientRouter) ExecuteOrForwardDelete(key string) (state.Item, error) {
 	if err != nil {
 		return state.Item{}, err
 	}
-	if reply.Error != "" {
-		return state.Item{}, translateForwardedError(reply.Error, nil)
+	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
+		return state.Item{}, decodeForwardError(reply.ErrorCode, reply.Error)
 	}
 	return reply.Item, nil
 }
@@ -194,8 +236,8 @@ func (r *ClientRouter) ExecuteOrForwardLinearizableGet(key string) (state.Item, 
 	if err != nil {
 		return state.Item{}, err
 	}
-	if reply.Error != "" {
-		return state.Item{}, translateForwardedError(reply.Error, nil)
+	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
+		return state.Item{}, decodeForwardError(reply.ErrorCode, reply.Error)
 	}
 
 	return s.waitAppliedAndGet(key, reply.ReadIndex, s.proposeTimeout)
@@ -218,8 +260,8 @@ func (r *ClientRouter) ExecuteOrForwardConfChange(ctx context.Context, cc storag
 	if err != nil {
 		return storage.ConfState{}, err
 	}
-	if reply.Error != "" {
-		return storage.ConfState{}, translateForwardedError(reply.Error, nil)
+	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
+		return storage.ConfState{}, decodeForwardError(reply.ErrorCode, reply.Error)
 	}
 	return reply.ConfState, nil
 }

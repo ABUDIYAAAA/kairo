@@ -420,3 +420,32 @@ func indexSubstr(s, sub string) int {
 	}
 	return -1
 }
+
+// TestForwardErrorCode_RoundTrip verifies Finding 04: wrapped domain sentinels
+// survive ClientForwardReply.ErrorCode encoding without string matching.
+func TestForwardErrorCode_RoundTrip(t *testing.T) {
+	sentinels := []error{
+		ErrNotLeader,
+		state.ErrKeyNotFound,
+		state.ErrVersionMismatch,
+		state.ErrMemoryLimitExceeded,
+		ErrPendingConfChange,
+		ErrNoCurrentTermEntry,
+		ErrInvalidNodeID,
+		ErrNodeExists,
+		ErrNodeNotFound,
+		ErrLearnerNotCaughtUp,
+	}
+
+	for _, want := range sentinels {
+		// Wrap sentinel to prove encoding uses errors.Is, not string equality
+		code := encodeForwardError(errors.Join(errors.New("wrapped context"), want))
+		if code == transport.FwdErrNone || code == transport.FwdErrUnknown {
+			t.Fatalf("expected typed ForwardErrorCode for %v, got %d", want, code)
+		}
+		got := decodeForwardError(code, "ignored message")
+		if !errors.Is(got, want) {
+			t.Fatalf("expected decoded error %v to match %v", got, want)
+		}
+	}
+}

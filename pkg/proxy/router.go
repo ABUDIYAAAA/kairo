@@ -78,11 +78,21 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func writeProxyError(w http.ResponseWriter, status int, code, msg string) {
+	b, _ := json.Marshal(struct {
+		Code  string `json:"code"`
+		Error string `json:"error"`
+	}{Code: code, Error: msg})
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(b)
+}
+
 // routeWatch aggressively isolates long-lived SSE connections to non-leaders (followers/learners).
 func (rt *Router) routeWatch(w http.ResponseWriter, r *http.Request) {
 	node := rt.tracker.PickForWatch()
 	if node == nil {
-		http.Error(w, `{"error":"no healthy nodes available for watch"}`, http.StatusServiceUnavailable)
+		writeProxyError(w, http.StatusServiceUnavailable, "UNAVAILABLE", "no healthy nodes available for watch")
 		return
 	}
 
@@ -103,7 +113,7 @@ func (rt *Router) routeGet(w http.ResponseWriter, r *http.Request) {
 		node = rt.tracker.PickForLinearRead()
 	}
 	if node == nil {
-		http.Error(w, `{"error":"no healthy nodes available for read"}`, http.StatusServiceUnavailable)
+		writeProxyError(w, http.StatusServiceUnavailable, "UNAVAILABLE", "no healthy nodes available for read")
 		return
 	}
 
@@ -124,7 +134,7 @@ func (rt *Router) routeMutation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if node == nil {
-		http.Error(w, `{"error":"no elected cluster leader available"}`, http.StatusServiceUnavailable)
+		writeProxyError(w, http.StatusServiceUnavailable, "NO_LEADER", "no elected cluster leader available")
 		return
 	}
 
@@ -136,7 +146,7 @@ func (rt *Router) routeMutation(w http.ResponseWriter, r *http.Request) {
 		var err error
 		bodyBytes, err = io.ReadAll(r.Body)
 		if err != nil {
-			http.Error(w, `{"error":"failed to read request body"}`, http.StatusBadRequest)
+			writeProxyError(w, http.StatusBadRequest, "INVALID_REQUEST", "failed to read request body")
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
@@ -176,7 +186,7 @@ func (rt *Router) executeWithLeaderFailover(w http.ResponseWriter, r *http.Reque
 		rt.proxyToNode(w, r, newLeader)
 		return
 	}
-	http.Error(w, `{"error":"leader unavailable"}`, http.StatusBadGateway)
+	writeProxyError(w, http.StatusBadGateway, "LEADER_UNAVAILABLE", "leader unavailable")
 }
 
 func (rt *Router) refreshNewLeader(r *http.Request, oldLeaderID int) *Node {
@@ -220,7 +230,7 @@ func (rt *Router) routeDefault(w http.ResponseWriter, r *http.Request) {
 		node = rt.tracker.PickForLinearRead()
 	}
 	if node == nil {
-		http.Error(w, `{"error":"no healthy cluster nodes available"}`, http.StatusServiceUnavailable)
+		writeProxyError(w, http.StatusServiceUnavailable, "UNAVAILABLE", "no healthy cluster nodes available")
 		return
 	}
 

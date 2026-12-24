@@ -51,6 +51,7 @@ type NodeBackend interface {
 }
 
 type errorResponse struct {
+	Code  string `json:"code,omitempty"`
 	Error string `json:"error"`
 }
 
@@ -78,6 +79,40 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, errorResponse{Error: msg})
+}
+
+func writeCodedError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, errorResponse{Code: code, Error: msg})
+}
+
+// writeDomainError maps canonical state and raft domain errors to HTTP status + structured code.
+func writeDomainError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, state.ErrKeyNotFound):
+		writeCodedError(w, http.StatusNotFound, "KEY_NOT_FOUND", "key not found")
+	case errors.Is(err, state.ErrVersionMismatch):
+		writeCodedError(w, http.StatusConflict, "VERSION_MISMATCH", "version mismatch")
+	case errors.Is(err, state.ErrMemoryLimitExceeded):
+		writeCodedError(w, http.StatusInsufficientStorage, "MEMORY_LIMIT", "memory limit exceeded: quota exhausted")
+	case errors.Is(err, state.ErrCompacted):
+		writeCodedError(w, http.StatusGone, "COMPACTED", "requested revision has been compacted")
+	case errors.Is(err, state.ErrMaxWatchersLimit):
+		writeCodedError(w, http.StatusTooManyRequests, "MAX_WATCHERS", "maximum active watchers limit reached")
+	case errors.Is(err, raft.ErrNotLeader):
+		writeCodedError(w, http.StatusServiceUnavailable, "NOT_LEADER", "cluster has no elected leader")
+	case errors.Is(err, raft.ErrPendingConfChange):
+		writeCodedError(w, http.StatusConflict, "PENDING_CONF_CHANGE", "another configuration change is already pending commit")
+	case errors.Is(err, raft.ErrNodeExists):
+		writeCodedError(w, http.StatusConflict, "NODE_EXISTS", "node already exists in cluster")
+	case errors.Is(err, raft.ErrNodeNotFound):
+		writeCodedError(w, http.StatusNotFound, "NODE_NOT_FOUND", "node not found in cluster")
+	case errors.Is(err, raft.ErrLearnerNotCaughtUp):
+		writeCodedError(w, http.StatusBadRequest, "LEARNER_NOT_CAUGHT_UP", "learner is not caught up with leader log yet")
+	case errors.Is(err, raft.ErrNoCurrentTermEntry):
+		writeCodedError(w, http.StatusServiceUnavailable, "NO_CURRENT_TERM_ENTRY", "leader must commit a current-term entry before membership change")
+	default:
+		writeCodedError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
+	}
 }
 
 // NewHandler creates an http.Handler that routes client requests to a NodeBackend.
@@ -234,14 +269,7 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		}
 
 		if err != nil {
-			switch {
-			case errors.Is(err, state.ErrKeyNotFound):
-				writeError(w, http.StatusNotFound, "key not found")
-			case errors.Is(err, raft.ErrNotLeader):
-				writeError(w, http.StatusServiceUnavailable, "cluster has no elected leader")
-			default:
-				writeError(w, http.StatusInternalServerError, err.Error())
-			}
+			writeDomainError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, getResponse{
@@ -268,16 +296,7 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		}
 		item, err := rs.ExecuteOrForwardPut(req.Key, req.Value, req.ExpectedVersion)
 		if err != nil {
-			switch {
-			case errors.Is(err, state.ErrVersionMismatch):
-				writeError(w, http.StatusConflict, "version mismatch")
-			case errors.Is(err, state.ErrMemoryLimitExceeded):
-				writeError(w, http.StatusInsufficientStorage, "memory limit exceeded: quota exhausted")
-			case errors.Is(err, raft.ErrNotLeader):
-				writeError(w, http.StatusServiceUnavailable, "cluster has no elected leader")
-			default:
-				writeError(w, http.StatusInternalServerError, err.Error())
-			}
+			writeDomainError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, mutResponse{
@@ -303,14 +322,7 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		}
 		item, err := rs.ExecuteOrForwardDelete(req.Key)
 		if err != nil {
-			switch {
-			case errors.Is(err, state.ErrKeyNotFound):
-				writeError(w, http.StatusNotFound, "key not found")
-			case errors.Is(err, raft.ErrNotLeader):
-				writeError(w, http.StatusServiceUnavailable, "cluster has no elected leader")
-			default:
-				writeError(w, http.StatusInternalServerError, err.Error())
-			}
+			writeDomainError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, mutResponse{
@@ -350,14 +362,7 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 
 		eventsCh, replayed, cancel, err := rs.Watch(r.Context(), key, prefix, sinceRev)
 		if err != nil {
-			switch {
-			case errors.Is(err, state.ErrCompacted):
-				writeError(w, http.StatusGone, "requested revision has been compacted")
-			case errors.Is(err, state.ErrMaxWatchersLimit):
-				writeError(w, http.StatusTooManyRequests, "maximum active watchers limit reached")
-			default:
-				writeError(w, http.StatusInternalServerError, err.Error())
-			}
+			writeDomainError(w, err)
 			return
 		}
 		defer cancel()
@@ -471,16 +476,7 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		}
 		confState, err := rs.ExecuteOrForwardConfChange(r.Context(), cc)
 		if err != nil {
-			switch {
-			case errors.Is(err, raft.ErrPendingConfChange):
-				writeError(w, http.StatusConflict, "another configuration change is already pending commit")
-			case errors.Is(err, raft.ErrNodeExists):
-				writeError(w, http.StatusConflict, "node already exists in cluster")
-			case errors.Is(err, raft.ErrNoCurrentTermEntry):
-				writeError(w, http.StatusServiceUnavailable, "leader must commit a current-term entry before membership change")
-			default:
-				writeError(w, http.StatusInternalServerError, err.Error())
-			}
+			writeDomainError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -509,16 +505,7 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		}
 		confState, err := rs.ExecuteOrForwardConfChange(r.Context(), cc)
 		if err != nil {
-			switch {
-			case errors.Is(err, raft.ErrLearnerNotCaughtUp):
-				writeError(w, http.StatusBadRequest, "learner is not caught up with leader log yet")
-			case errors.Is(err, raft.ErrNodeNotFound):
-				writeError(w, http.StatusNotFound, "learner node not found")
-			case errors.Is(err, raft.ErrPendingConfChange):
-				writeError(w, http.StatusConflict, "another configuration change is already pending commit")
-			default:
-				writeError(w, http.StatusInternalServerError, err.Error())
-			}
+			writeDomainError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -547,14 +534,7 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		}
 		confState, err := rs.ExecuteOrForwardConfChange(r.Context(), cc)
 		if err != nil {
-			switch {
-			case errors.Is(err, raft.ErrNodeNotFound):
-				writeError(w, http.StatusNotFound, "node not found in cluster")
-			case errors.Is(err, raft.ErrPendingConfChange):
-				writeError(w, http.StatusConflict, "another configuration change is already pending commit")
-			default:
-				writeError(w, http.StatusInternalServerError, err.Error())
-			}
+			writeDomainError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{

@@ -342,9 +342,11 @@ func encodeClientForwardReply(r *ClientForwardReply) []byte {
 	if len(r.ConfState.Voters) > 0 || len(r.ConfState.Learners) > 0 {
 		csBytes, _ = json.Marshal(r.ConfState)
 	}
-	size := 4 + len(r.Item.Value) + 8 + 8 + 4 + len(r.Status) + 4 + len(r.Error) + 8 + 4 + len(csBytes)
+	size := 1 + 4 + len(r.Item.Value) + 8 + 8 + 4 + len(r.Status) + 4 + len(r.Error) + 8 + 4 + len(csBytes)
 	buf := make([]byte, size)
 	pos := 0
+	buf[pos] = byte(r.ErrorCode)
+	pos++
 	pos = putString(buf, pos, r.Item.Value)
 	binary.LittleEndian.PutUint64(buf[pos:pos+8], r.Item.Version)
 	pos += 8
@@ -361,7 +363,11 @@ func encodeClientForwardReply(r *ClientForwardReply) []byte {
 }
 
 func decodeClientForwardReply(b []byte, r *ClientForwardReply) error {
-	pos := 0
+	if len(b) < 1 {
+		return errors.New("truncated ClientForwardReply")
+	}
+	r.ErrorCode = ForwardErrorCode(b[0])
+	pos := 1
 	var err error
 	var val string
 	if val, pos, err = getString(b, pos); err != nil {
