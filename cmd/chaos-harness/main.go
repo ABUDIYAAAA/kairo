@@ -417,7 +417,7 @@ func main() {
 	durationFlag := flag.Duration("duration", 5*time.Second, "Benchmark duration (e.g. 5s, 10s, 30s)")
 	workersFlag := flag.Int("workers", 100, "Number of concurrent client workers")
 	chaosRateFlag := flag.Duration("chaos-rate", 100*time.Millisecond, "Interval between Chaos Monkey strikes")
-	targetOpsFlag := flag.Float64("target-ops", 10000.0, "Target minimum throughput (ops/sec)")
+	targetOpsFlag := flag.Float64("target-ops", 100000.0, "Target minimum throughput (ops/sec)")
 	retriesFlag := flag.Int("retries", 5, "Number of client-side retry attempts on transient failure (1 = no retries, exposes raw failures)")
 	proxyFlag := flag.Bool("proxy", true, "Route client traffic through Kairo Cluster Proxy with Auth & custom protocol")
 	verboseFlag := flag.Bool("verbose", false, "Enable verbose Raft server logging")
@@ -436,7 +436,7 @@ func main() {
 
 	if *containersFlag {
 		targetOps := *targetOpsFlag
-		if targetOps == 10000.0 {
+		if targetOps == 100000.0 {
 			targetOps = 500.0 // Adjusted target throughput for real Docker containers
 		}
 		runContainerChaosHarness(numNodes, *durationFlag, *workersFlag, *chaosRateFlag, targetOps, *retriesFlag, *proxyFlag, *verboseFlag)

@@ -72,10 +72,10 @@ func setupLogger(levelStr, formatStr string) {
 	slog.SetDefault(logger)
 }
 
-func startClientHTTP(addr string, rs *raft.RaftServer, authMgr *auth.Manager) *http.Server {
+func startClientHTTP(addr string, backend api.NodeBackend, authMgr *auth.Manager) *http.Server {
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           api.NewHandler(rs, authMgr),
+		Handler:           api.NewHandler(backend, authMgr),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -160,6 +160,8 @@ func main() {
 	}
 	defer store.Close()
 
+	fatalCh := make(chan error, 1)
+
 	// 3. Initialize RaftServer (coordinates I/O around pure Raft FSM via Ready batches)
 	serverCfg := raft.ServerConfig{
 		ID:             cfg.NodeID,
@@ -169,6 +171,12 @@ func main() {
 		DisablePreVote: !cfg.PreVote,
 		MaxMemoryBytes: cfg.MaxMemoryBytes,
 		EvictionPolicy: cfg.EvictionPolicy,
+		OnFatalError: func(err error) {
+			select {
+			case fatalCh <- err:
+			default:
+			}
+		},
 	}
 
 	rServer, err := raft.NewRaftServer(serverCfg)
@@ -225,7 +233,11 @@ func main() {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	<-sigCh
-
-	slog.Info("shutting down gracefully", "node_id", cfg.NodeID)
+	select {
+	case <-sigCh:
+		slog.Info("shutting down gracefully", "node_id", cfg.NodeID)
+	case err := <-fatalCh:
+		slog.Error("node fail-stopped due to fatal storage error; exiting", "node_id", cfg.NodeID, "error", err)
+		os.Exit(1)
+	}
 }

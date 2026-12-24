@@ -302,7 +302,7 @@ func TestClientChaosHarnessHighThroughput(t *testing.T) {
 	errs := atomic.LoadUint64(&totalErrors)
 	throughput := float64(ops) / elapsed.Seconds()
 
-	targetThroughput := 10000.0
+	targetThroughput := 100000.0
 	if RaceEnabled {
 		// Go's -race instrumentation incurs ~3x memory synchronization overhead across 120 goroutines
 		targetThroughput = 5000.0

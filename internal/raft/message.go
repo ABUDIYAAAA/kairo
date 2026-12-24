@@ -83,6 +83,7 @@ type Message struct {
 	Commit   uint64             `json:"commit"`
 	Snapshot *Snapshot          `json:"snapshot,omitempty"`
 	Reject   bool               `json:"reject"`
+	ReqID    uint64             `json:"-"` // Local RPC correlation ID echoed onto response messages
 }
 
 // SoftState contains volatile state that does not need to be written to disk.

@@ -1,0 +1,439 @@
+package raft
+
+import (
+	"log/slog"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/ABUDIYAAAA/kairo/internal/state"
+	"github.com/ABUDIYAAAA/kairo/internal/storage"
+	"github.com/ABUDIYAAAA/kairo/internal/transport"
+)
+
+// ServerMeta is an immutable point-in-time snapshot of hot-path node metadata,
+// served lock-free via atomic.Pointer to HTTP/binary middleware.
+type ServerMeta struct {
+	NodeID            int
+	Role              state.Role
+	Term              uint64
+	LeaderID          int
+	ConfRev           uint64
+	ActivePeersHeader string
+}
+
+// ClusterEvent represents a real-time topology or health change notification.
+type ClusterEvent struct {
+	Type     string            `json:"type"` // "peer_health", "conf_change", "leader_change", "init"
+	NodeID   int               `json:"node_id,omitempty"`
+	Addr     string            `json:"addr,omitempty"`
+	Healthy  bool              `json:"healthy,omitempty"`
+	LeaderID int               `json:"leader_id,omitempty"`
+	Term     uint64            `json:"term,omitempty"`
+	ConfRev  uint64            `json:"conf_rev,omitempty"`
+	Peers    map[string]string `json:"peers,omitempty"`
+}
+
+// ClusterDirectory owns peer membership addresses, per-peer outbound RPC sender loops,
+// peer liveness tracking, lock-free ServerMeta snapshots, and ClusterEvent pub/sub.
+type ClusterDirectory struct {
+	id        int
+	addr      string
+	node      *Node
+	transport transport.Transport
+	stopCh    <-chan struct{}
+	wg        *sync.WaitGroup
+
+	mu               sync.Mutex
+	peers            map[int]string
+	peerChans        map[int]chan Message
+	peerHealth       map[int]bool
+	eventSubscribers map[chan ClusterEvent]struct{}
+
+	meta atomic.Pointer[ServerMeta]
+}
+
+func newClusterDirectory(
+	id int,
+	addr string,
+	initialPeers map[int]string,
+	node *Node,
+	tr transport.Transport,
+	stopCh <-chan struct{},
+	wg *sync.WaitGroup,
+) *ClusterDirectory {
+	peers := make(map[int]string, len(initialPeers))
+	health := make(map[int]bool, len(initialPeers))
+	for pid, paddr := range initialPeers {
+		peers[pid] = paddr
+		health[pid] = true
+	}
+
+	d := &ClusterDirectory{
+		id:               id,
+		addr:             addr,
+		node:             node,
+		transport:        tr,
+		stopCh:           stopCh,
+		wg:               wg,
+		peers:            peers,
+		peerChans:        make(map[int]chan Message, len(peers)),
+		peerHealth:       health,
+		eventSubscribers: make(map[chan ClusterEvent]struct{}),
+	}
+
+	d.RefreshMeta()
+
+	for pid, paddr := range peers {
+		ch := make(chan Message, 8192)
+		d.peerChans[pid] = ch
+		d.wg.Add(1)
+		go d.peerSender(pid, paddr, ch)
+	}
+
+	return d
+}
+
+// RefreshMeta atomically publishes an updated ServerMeta snapshot for lock-free middleware reads.
+func (d *ClusterDirectory) RefreshMeta() {
+	d.mu.Lock()
+	var b strings.Builder
+	b.WriteString(strconv.Itoa(d.id))
+	b.WriteByte('=')
+	b.WriteString(d.addr)
+	for id, addr := range d.peers {
+		if h, ok := d.peerHealth[id]; !ok || h {
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(id))
+			b.WriteByte('=')
+			b.WriteString(addr)
+		}
+	}
+	header := b.String()
+	d.mu.Unlock()
+
+	d.meta.Store(&ServerMeta{
+		NodeID:            d.id,
+		Role:              d.node.Role(),
+		Term:              d.node.Term(),
+		LeaderID:          d.node.Lead(),
+		ConfRev:           d.node.ConfRev(),
+		ActivePeersHeader: header,
+	})
+}
+
+// Meta returns a lock-free snapshot of node metadata for HTTP/binary middleware.
+func (d *ClusterDirectory) Meta() *ServerMeta {
+	return d.meta.Load()
+}
+
+// ActivePeersHeader returns a precomputed comma-separated list of active peers (lock-free, zero-alloc).
+func (d *ClusterDirectory) ActivePeersHeader() string {
+	return d.meta.Load().ActivePeersHeader
+}
+
+// PeerAddr returns the configured Raft RPC address for peerID.
+func (d *ClusterDirectory) PeerAddr(peerID int) (string, bool) {
+	d.mu.Lock()
+	addr, ok := d.peers[peerID]
+	d.mu.Unlock()
+	return addr, ok
+}
+
+// Send enqueues an outbound Raft protocol message to the target peer's dedicated sender goroutine.
+func (d *ClusterDirectory) Send(msg Message) {
+	d.mu.Lock()
+	ch, ok := d.peerChans[msg.To]
+	d.mu.Unlock()
+	if ok {
+		select {
+		case ch <- msg:
+		default:
+			// Queue full or peer backlogged; drop to avoid blocking the Ready loop
+		}
+	}
+}
+
+// ApplyConfChange updates peer routing tables, spawns or tears down peer senders,
+// refreshes metadata, and broadcasts a conf_change event.
+func (d *ClusterDirectory) ApplyConfChange(cc storage.ConfChange) {
+	d.mu.Lock()
+	switch cc.Type {
+	case storage.ConfAddLearner:
+		d.peers[cc.NodeID] = cc.Addr
+		d.peerHealth[cc.NodeID] = true
+		if cc.NodeID != d.id {
+			if _, exists := d.peerChans[cc.NodeID]; !exists {
+				ch := make(chan Message, 8192)
+				d.peerChans[cc.NodeID] = ch
+				d.wg.Add(1)
+				go d.peerSender(cc.NodeID, cc.Addr, ch)
+			}
+		}
+		slog.Info("added learner to cluster", slog.Int("node_id", cc.NodeID), slog.String("addr", cc.Addr))
+
+	case storage.ConfPromoteVoter:
+		slog.Info("promoted learner to voter", slog.Int("node_id", cc.NodeID))
+
+	case storage.ConfRemoveNode:
+		if ch, exists := d.peerChans[cc.NodeID]; exists {
+			close(ch)
+			delete(d.peerChans, cc.NodeID)
+		}
+		delete(d.peers, cc.NodeID)
+		delete(d.peerHealth, cc.NodeID)
+
+		if cc.NodeID == d.id {
+			slog.Info("node removed from cluster", slog.Int("node_id", d.id))
+		}
+	}
+
+	peersCopy := make(map[string]string, len(d.peers)+1)
+	for id, addr := range d.peers {
+		peersCopy[strconv.Itoa(id)] = addr
+	}
+	peersCopy[strconv.Itoa(d.id)] = d.addr
+	d.mu.Unlock()
+
+	d.RefreshMeta()
+	d.Broadcast(ClusterEvent{
+		Type:     "conf_change",
+		NodeID:   cc.NodeID,
+		Addr:     cc.Addr,
+		LeaderID: d.node.Lead(),
+		Term:     d.node.Term(),
+		ConfRev:  d.node.ConfRev(),
+		Peers:    peersCopy,
+	})
+}
+
+// UpdatePeerLiveness updates a peer's observed liveness and emits a peer_health event on transitions.
+func (d *ClusterDirectory) UpdatePeerLiveness(peerID int, healthy bool) {
+	d.mu.Lock()
+	old, exists := d.peerHealth[peerID]
+	if exists && old == healthy {
+		d.mu.Unlock()
+		return
+	}
+	d.peerHealth[peerID] = healthy
+	addr := d.peers[peerID]
+	d.mu.Unlock()
+
+	d.RefreshMeta()
+	d.Broadcast(ClusterEvent{
+		Type:     "peer_health",
+		NodeID:   peerID,
+		Addr:     addr,
+		Healthy:  healthy,
+		LeaderID: d.node.Lead(),
+		Term:     d.node.Term(),
+		ConfRev:  d.node.ConfRev(),
+	})
+}
+
+// Broadcast fans out a ClusterEvent non-blockingly to all active subscribers.
+func (d *ClusterDirectory) Broadcast(ev ClusterEvent) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for ch := range d.eventSubscribers {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+// SubscribeClusterEvents registers a listener for real-time cluster membership and health events.
+func (d *ClusterDirectory) SubscribeClusterEvents() (<-chan ClusterEvent, func()) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ch := make(chan ClusterEvent, 128)
+	d.eventSubscribers[ch] = struct{}{}
+	unsub := func() {
+		d.mu.Lock()
+		delete(d.eventSubscribers, ch)
+		d.mu.Unlock()
+	}
+	return ch, unsub
+}
+
+// PeerHealth returns a snapshot of peer liveness based on leader heartbeats.
+func (d *ClusterDirectory) PeerHealth() map[int]bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	res := make(map[int]bool, len(d.peers)+1)
+	res[d.id] = true
+	for id := range d.peers {
+		if h, ok := d.peerHealth[id]; ok {
+			res[id] = h
+		} else {
+			res[id] = true
+		}
+	}
+	return res
+}
+
+// PeersCopy returns a snapshot of all known node ID -> Raft address mappings including self.
+func (d *ClusterDirectory) PeersCopy() map[int]string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	peersCopy := make(map[int]string, len(d.peers)+1)
+	for id, addr := range d.peers {
+		peersCopy[id] = addr
+	}
+	peersCopy[d.id] = d.addr
+	return peersCopy
+}
+
+func (d *ClusterDirectory) peerSender(_ int, addr string, ch chan Message) {
+	defer d.wg.Done()
+	sem := make(chan struct{}, maxPeerInflightRPCs)
+	var inflightWG sync.WaitGroup
+	defer inflightWG.Wait()
+
+	for {
+		select {
+		case <-d.stopCh:
+			return
+		case m, ok := <-ch:
+			if !ok {
+				return
+			}
+			// Only drop redundant empty heartbeat MsgApps if newer messages are already queued;
+			// NEVER drop non-empty pipelined MsgApps!
+			if m.Type == MsgApp && len(m.Entries) == 0 {
+				coalescing := true
+				for coalescing {
+					select {
+					case nextM, ok := <-ch:
+						if !ok {
+							return
+						}
+						if nextM.Type == MsgApp && len(nextM.Entries) == 0 {
+							m = nextM
+						} else {
+							m = nextM
+							coalescing = false
+						}
+					default:
+						coalescing = false
+					}
+				}
+			}
+
+			// Pipeline up to maxPeerInflightRPCs concurrent AppendEntries per peer
+			if m.Type == MsgApp {
+				select {
+				case sem <- struct{}{}:
+				case <-d.stopCh:
+					return
+				}
+				inflightWG.Add(1)
+				go func(msg Message) {
+					defer func() {
+						<-sem
+						inflightWG.Done()
+					}()
+					d.sendRPC(msg, addr)
+				}(m)
+			} else {
+				d.sendRPC(m, addr)
+			}
+		}
+	}
+}
+
+func (d *ClusterDirectory) sendRPC(m Message, addr string) {
+	switch m.Type {
+	case MsgVote, MsgPreVote:
+		args := transport.RequestVoteArgs{
+			Term:         m.Term,
+			CandidateId:  m.From,
+			LastLogIndex: m.Index,
+			LastLogTerm:  m.LogTerm,
+			PreVote:      m.Type == MsgPreVote,
+		}
+		var reply transport.RequestVoteReply
+		if err := d.transport.RequestVote(addr, &args, &reply); err == nil {
+			if reply.VoteGranted {
+				action := "received vote"
+				if m.Type == MsgPreVote {
+					action = "received pre-vote"
+				}
+				slog.Info(action,
+					slog.Int("node_id", d.id),
+					slog.Int("from_peer", m.To),
+					slog.Uint64("term", reply.Term),
+				)
+			} else {
+				slog.Debug("peer rejected vote",
+					slog.Int("node_id", d.id),
+					slog.Int("from_peer", m.To),
+					slog.Uint64("term", m.Term),
+					slog.Uint64("peer_term", reply.Term),
+					slog.Bool("pre_vote", m.Type == MsgPreVote),
+				)
+			}
+			respType := MsgVoteResp
+			if m.Type == MsgPreVote {
+				respType = MsgPreVoteResp
+			}
+			_ = d.node.Step(Message{
+				Type:   respType,
+				From:   m.To,
+				To:     m.From,
+				Term:   reply.Term,
+				Reject: !reply.VoteGranted,
+			})
+		}
+
+	case MsgApp:
+		args := transport.AppendEntriesArgs{
+			Term:         m.Term,
+			LeaderId:     m.From,
+			PrevLogIndex: m.Index,
+			PrevLogTerm:  m.LogTerm,
+			Entries:      m.Entries,
+			LeaderCommit: m.Commit,
+		}
+		var reply transport.AppendEntriesReply
+		if err := d.transport.AppendEntries(addr, &args, &reply); err == nil {
+			d.UpdatePeerLiveness(m.To, true)
+			_ = d.node.Step(Message{
+				Type:   MsgAppResp,
+				From:   m.To,
+				To:     m.From,
+				Term:   reply.Term,
+				Reject: !reply.Success,
+				Index:  reply.MatchIndex,
+			})
+		} else {
+			d.UpdatePeerLiveness(m.To, false)
+		}
+
+	case MsgSnap:
+		if m.Snapshot == nil {
+			return
+		}
+		args := transport.InstallSnapshotArgs{
+			Term:              m.Term,
+			LeaderId:          m.From,
+			LastIncludedIndex: m.Snapshot.Metadata.LastIncludedIndex,
+			LastIncludedTerm:  m.Snapshot.Metadata.LastIncludedTerm,
+			Data:              m.Snapshot.Data,
+		}
+		var reply transport.InstallSnapshotReply
+		if err := d.transport.InstallSnapshot(addr, &args, &reply); err == nil {
+			d.UpdatePeerLiveness(m.To, true)
+			_ = d.node.Step(Message{
+				Type: MsgSnapResp,
+				From: m.To,
+				To:   m.From,
+				Term: reply.Term,
+			})
+		} else {
+			d.UpdatePeerLiveness(m.To, false)
+		}
+	}
+}

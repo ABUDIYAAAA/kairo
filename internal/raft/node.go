@@ -22,32 +22,45 @@ type nodeSnapshot struct {
 	confRev     uint64
 }
 
+type confPropReq struct {
+	data       []byte
+	onAssigned func(uint64)
+	resp       chan confPropResp
+}
+
+type confPropResp struct {
+	index uint64
+	err   error
+}
+
 // Node represents a Raft node powered by the pure state machine,
 // coordinating event delivery via channels, matching etcd/raft's Node architecture.
 type Node struct {
-	id     int
-	raft   *Raft
-	recvC  chan Message
-	tickC  chan struct{}
-	readyC chan Ready
-	advC   chan struct{}
-	stopCh chan struct{}
-	wg     sync.WaitGroup
-	mu     sync.RWMutex
-	snap   atomic.Pointer[nodeSnapshot]
+	id        int
+	raft      *Raft
+	recvC     chan Message
+	confPropC chan confPropReq
+	tickC     chan struct{}
+	readyC    chan Ready
+	advC      chan struct{}
+	stopCh    chan struct{}
+	wg        sync.WaitGroup
+	mu        sync.RWMutex
+	snap      atomic.Pointer[nodeSnapshot]
 }
 
 // StartNode launches the event-loop goroutine for a pure Raft state machine.
 func StartNode(c Config) *Node {
 	r := NewRaft(c)
 	n := &Node{
-		id:     c.ID,
-		raft:   r,
-		recvC:  make(chan Message, 16384),
-		tickC:  make(chan struct{}, 128),
-		readyC: make(chan Ready),
-		advC:   make(chan struct{}),
-		stopCh: make(chan struct{}),
+		id:        c.ID,
+		raft:      r,
+		recvC:     make(chan Message, 16384),
+		confPropC: make(chan confPropReq, 16),
+		tickC:     make(chan struct{}, 128),
+		readyC:    make(chan Ready),
+		advC:      make(chan struct{}),
+		stopCh:    make(chan struct{}),
 	}
 	n.publishSnapshotLocked()
 
@@ -114,6 +127,24 @@ func (n *Node) run() {
 			n.raft.Tick()
 			n.publishSnapshotLocked()
 			n.mu.Unlock()
+
+		case req := <-n.confPropC:
+			n.mu.Lock()
+			err := n.raft.Step(Message{
+				Type:    MsgProp,
+				From:    n.id,
+				Entries: []storage.LogEntry{{Type: storage.EntryConfChange, Data: req.data}},
+			})
+			var assignedIdx uint64
+			if err == nil {
+				assignedIdx = n.raft.LastIndex()
+			}
+			n.publishSnapshotLocked()
+			n.mu.Unlock()
+			if err == nil && req.onAssigned != nil {
+				req.onAssigned(assignedIdx)
+			}
+			req.resp <- confPropResp{index: assignedIdx, err: err}
 
 		case m := <-n.recvC:
 			n.mu.Lock()
@@ -246,17 +277,31 @@ func (n *Node) ReadIndex(ctx []byte) error {
 	})
 }
 
-// ProposeConfChange submits a configuration change entry to be replicated.
-func (n *Node) ProposeConfChange(cc storage.ConfChange) error {
+// ProposeConfChange synchronously validates and appends a configuration change entry
+// in the Raft state machine, returning its exact assigned log index or any validation error.
+// If onAssigned is provided, it runs inside the Node loop before any subsequent Ready batch
+// can emit the entry, guaranteeing waiter registration precedes apply even on single-node clusters.
+func (n *Node) ProposeConfChange(cc storage.ConfChange, onAssigned ...func(uint64)) (uint64, error) {
 	data, err := json.Marshal(cc)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return n.Step(Message{
-		Type:    MsgProp,
-		From:    n.id,
-		Entries: []storage.LogEntry{{Type: storage.EntryConfChange, Data: data}},
-	})
+	var hook func(uint64)
+	if len(onAssigned) > 0 {
+		hook = onAssigned[0]
+	}
+	respC := make(chan confPropResp, 1)
+	select {
+	case n.confPropC <- confPropReq{data: data, onAssigned: hook, resp: respC}:
+	case <-n.stopCh:
+		return 0, ErrStopped
+	}
+	select {
+	case res := <-respC:
+		return res.index, res.err
+	case <-n.stopCh:
+		return 0, ErrStopped
+	}
 }
 
 // ApplyConfChange applies a committed configuration change to the Raft state machine.

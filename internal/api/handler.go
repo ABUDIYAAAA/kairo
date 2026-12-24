@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,39 @@ import (
 	"github.com/ABUDIYAAAA/kairo/internal/state"
 	"github.com/ABUDIYAAAA/kairo/internal/storage"
 )
+
+// KVService defines the narrow KV and watch surface required by HTTP endpoints.
+type KVService interface {
+	Get(key string) (state.Item, error)
+	ScanPrefix(prefix string) map[string]state.Item
+	ExecuteOrForwardLinearizableGet(key string) (state.Item, error)
+	ExecuteOrForwardPut(key, value string, expectedVersion *uint64) (state.Item, error)
+	ExecuteOrForwardDelete(key string) (state.Item, error)
+	Snapshot() error
+	Watch(ctx context.Context, key string, prefix bool, sinceRev uint64) (<-chan state.WatchEvent, []state.WatchEvent, func(), error)
+	Revision() uint64
+	MemoryStats() (int64, int64, state.EvictionPolicy)
+}
+
+// ClusterService defines the narrow cluster status, membership, and event surface required by HTTP endpoints.
+type ClusterService interface {
+	ID() int
+	Role() state.Role
+	Term() uint64
+	Leader() int
+	ConfRev() uint64
+	PeerHealth() map[int]bool
+	Members() (int, uint64, storage.ConfState, map[int]string)
+	SubscribeClusterEvents() (<-chan raft.ClusterEvent, func())
+	ExecuteOrForwardConfChange(ctx context.Context, cc storage.ConfChange) (storage.ConfState, error)
+	Meta() *raft.ServerMeta
+}
+
+// NodeBackend composes the narrow KV and Cluster seams served by the HTTP API.
+type NodeBackend interface {
+	KVService
+	ClusterService
+}
 
 type errorResponse struct {
 	Error string `json:"error"`
@@ -45,9 +79,9 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, errorResponse{Error: msg})
 }
 
-// NewHandler creates an http.Handler that routes client requests to a RaftServer instance.
+// NewHandler creates an http.Handler that routes client requests to a NodeBackend.
 // Authentication is always enabled and mandatory for all operational endpoints.
-func NewHandler(rs *raft.RaftServer, authMgr ...*auth.Manager) http.Handler {
+func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 	mux := http.NewServeMux()
 
 	healthHandler := func(w http.ResponseWriter, r *http.Request) {

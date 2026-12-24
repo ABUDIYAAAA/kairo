@@ -23,11 +23,23 @@ type outFrame struct {
 	payload []byte
 }
 
+// KVBackend defines the narrow seam required by the binary TCP wire server.
+// Decouples wire framing and connection multiplexing from the full RaftServer surface.
+type KVBackend interface {
+	Leader() int
+	HasValidLease() bool
+	Get(key string) (state.Item, error)
+	LinearizableGet(key string) (state.Item, error)
+	ExecuteOrForwardLinearizableGet(key string) (state.Item, error)
+	ExecuteOrForwardPut(key, value string, expectedVersion *uint64) (state.Item, error)
+	ExecuteOrForwardDelete(key string) (state.Item, error)
+}
+
 // Server serves Kairo's multiplexed, pipelined binary client protocol over TCP.
 type Server struct {
 	mu       sync.Mutex
 	listener net.Listener
-	rs       *raft.RaftServer
+	rs       KVBackend
 	authMgr  *auth.Manager
 	conns    map[net.Conn]struct{}
 	quit     chan struct{}
@@ -35,7 +47,7 @@ type Server struct {
 }
 
 // NewServer starts a multiplexed binary client TCP server bound to addr.
-func NewServer(addr string, rs *raft.RaftServer, authMgr *auth.Manager) (*Server, error) {
+func NewServer(addr string, rs KVBackend, authMgr *auth.Manager) (*Server, error) {
 	if authMgr == nil {
 		authMgr = auth.NewStaticManager(auth.DefaultUsername, auth.DefaultPassword)
 	}

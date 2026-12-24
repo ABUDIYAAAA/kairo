@@ -484,13 +484,13 @@ func (r *Raft) Step(m Message) error {
 		// If we are the leader, or if we have heard from a leader within minElectionTimeout,
 		// ignore/reject the vote request to preserve the active leader.
 		if r.role == state.Leader || (r.lead != storage.NoVote && r.electionElapsed < r.minElectionTimeout) {
-			r.send(Message{To: m.From, From: r.id, Type: MsgVoteResp, Term: r.currentTerm, Reject: true})
+			r.send(Message{To: m.From, From: r.id, Type: MsgVoteResp, Term: r.currentTerm, Reject: true, ReqID: m.ReqID})
 			return nil
 		}
 
 		// Non-voters (learners or removed nodes) cannot vote or be voted for
 		if !r.isVoter(r.id) || !r.isVoter(m.From) {
-			r.send(Message{To: m.From, From: r.id, Type: MsgVoteResp, Term: r.currentTerm, Reject: true})
+			r.send(Message{To: m.From, From: r.id, Type: MsgVoteResp, Term: r.currentTerm, Reject: true, ReqID: m.ReqID})
 			return nil
 		}
 
@@ -499,14 +499,14 @@ func (r *Raft) Step(m Message) error {
 		logOk := (m.LogTerm > lastTerm) || (m.LogTerm == lastTerm && m.Index >= lastIdx)
 
 		if m.Term < r.currentTerm {
-			r.send(Message{To: m.From, From: r.id, Type: MsgVoteResp, Term: r.currentTerm, Reject: true})
+			r.send(Message{To: m.From, From: r.id, Type: MsgVoteResp, Term: r.currentTerm, Reject: true, ReqID: m.ReqID})
 		} else if canVote && logOk {
 			r.votedFor = m.From
 			r.unstableHardState = &storage.HardState{CurrentTerm: r.currentTerm, VotedFor: r.votedFor}
 			r.electionElapsed = 0
-			r.send(Message{To: m.From, From: r.id, Type: MsgVoteResp, Term: r.currentTerm, Reject: false})
+			r.send(Message{To: m.From, From: r.id, Type: MsgVoteResp, Term: r.currentTerm, Reject: false, ReqID: m.ReqID})
 		} else {
-			r.send(Message{To: m.From, From: r.id, Type: MsgVoteResp, Term: r.currentTerm, Reject: true})
+			r.send(Message{To: m.From, From: r.id, Type: MsgVoteResp, Term: r.currentTerm, Reject: true, ReqID: m.ReqID})
 		}
 
 	case MsgVoteResp:
@@ -530,19 +530,19 @@ func (r *Raft) Step(m Message) error {
 		// 1. Leader stickiness / lease check: if we are the leader or have heard from a leader
 		// within minElectionTimeout, reject speculative pre-vote.
 		if r.role == state.Leader || (r.lead != storage.NoVote && r.electionElapsed < r.minElectionTimeout) {
-			r.send(Message{To: m.From, From: r.id, Type: MsgPreVoteResp, Term: r.currentTerm, Reject: true})
+			r.send(Message{To: m.From, From: r.id, Type: MsgPreVoteResp, Term: r.currentTerm, Reject: true, ReqID: m.ReqID})
 			return nil
 		}
 
 		// Non-voters (learners or removed nodes) cannot participate in pre-votes
 		if !r.isVoter(r.id) || !r.isVoter(m.From) {
-			r.send(Message{To: m.From, From: r.id, Type: MsgPreVoteResp, Term: r.currentTerm, Reject: true})
+			r.send(Message{To: m.From, From: r.id, Type: MsgPreVoteResp, Term: r.currentTerm, Reject: true, ReqID: m.ReqID})
 			return nil
 		}
 
 		// 2. Reject if candidate's speculative term is strictly less than our current term
 		if m.Term < r.currentTerm {
-			r.send(Message{To: m.From, From: r.id, Type: MsgPreVoteResp, Term: r.currentTerm, Reject: true})
+			r.send(Message{To: m.From, From: r.id, Type: MsgPreVoteResp, Term: r.currentTerm, Reject: true, ReqID: m.ReqID})
 			return nil
 		}
 
@@ -551,9 +551,9 @@ func (r *Raft) Step(m Message) error {
 		logOk := (m.LogTerm > lastTerm) || (m.LogTerm == lastTerm && m.Index >= lastIdx)
 
 		if logOk {
-			r.send(Message{To: m.From, From: r.id, Type: MsgPreVoteResp, Term: r.currentTerm, Reject: false})
+			r.send(Message{To: m.From, From: r.id, Type: MsgPreVoteResp, Term: r.currentTerm, Reject: false, ReqID: m.ReqID})
 		} else {
-			r.send(Message{To: m.From, From: r.id, Type: MsgPreVoteResp, Term: r.currentTerm, Reject: true})
+			r.send(Message{To: m.From, From: r.id, Type: MsgPreVoteResp, Term: r.currentTerm, Reject: true, ReqID: m.ReqID})
 		}
 
 	case MsgPreVoteResp:
@@ -578,7 +578,7 @@ func (r *Raft) Step(m Message) error {
 
 	case MsgApp:
 		if m.Term < r.currentTerm {
-			r.send(Message{To: m.From, From: r.id, Type: MsgAppResp, Term: r.currentTerm, Reject: true, Index: r.lastIndex()})
+			r.send(Message{To: m.From, From: r.id, Type: MsgAppResp, Term: r.currentTerm, Reject: true, Index: r.lastIndex(), ReqID: m.ReqID})
 			return nil
 		}
 
@@ -591,18 +591,18 @@ func (r *Raft) Step(m Message) error {
 
 		// Consistency check (§5.3)
 		if m.Index > r.lastIndex() {
-			r.send(Message{To: m.From, From: r.id, Type: MsgAppResp, Term: r.currentTerm, Reject: true, Index: r.lastIndex()})
+			r.send(Message{To: m.From, From: r.id, Type: MsgAppResp, Term: r.currentTerm, Reject: true, Index: r.lastIndex(), ReqID: m.ReqID})
 			return nil
 		}
 
 		if m.Index >= r.snapshotIndex && r.termAt(m.Index) != m.LogTerm {
-			r.send(Message{To: m.From, From: r.id, Type: MsgAppResp, Term: r.currentTerm, Reject: true, Index: r.lastIndex()})
+			r.send(Message{To: m.From, From: r.id, Type: MsgAppResp, Term: r.currentTerm, Reject: true, Index: r.lastIndex(), ReqID: m.ReqID})
 			return nil
 		}
 
 		// If the entire message contains entries already compacted into our snapshot, ACK and return (§7)
 		if m.Index+uint64(len(m.Entries)) <= r.snapshotIndex {
-			r.send(Message{To: m.From, From: r.id, Type: MsgAppResp, Term: r.currentTerm, Reject: false, Index: r.lastIndex()})
+			r.send(Message{To: m.From, From: r.id, Type: MsgAppResp, Term: r.currentTerm, Reject: false, Index: r.lastIndex(), ReqID: m.ReqID})
 			return nil
 		}
 
@@ -629,7 +629,7 @@ func (r *Raft) Step(m Message) error {
 			r.commitIndex = min(m.Commit, r.lastIndex())
 		}
 
-		r.send(Message{To: m.From, From: r.id, Type: MsgAppResp, Term: r.currentTerm, Reject: false, Index: r.lastIndex()})
+		r.send(Message{To: m.From, From: r.id, Type: MsgAppResp, Term: r.currentTerm, Reject: false, Index: r.lastIndex(), ReqID: m.ReqID})
 
 	case MsgAppResp:
 		if r.role == state.Leader && m.Term == r.currentTerm {
@@ -781,7 +781,7 @@ func (r *Raft) Step(m Message) error {
 	case MsgSnap:
 		// InstallSnapshot RPC (§7)
 		if m.Term < r.currentTerm {
-			r.send(Message{To: m.From, From: r.id, Type: MsgSnapResp, Term: r.currentTerm, Reject: true})
+			r.send(Message{To: m.From, From: r.id, Type: MsgSnapResp, Term: r.currentTerm, Reject: true, ReqID: m.ReqID})
 			return nil
 		}
 
@@ -821,7 +821,7 @@ func (r *Raft) Step(m Message) error {
 			}
 		}
 
-		r.send(Message{To: m.From, From: r.id, Type: MsgSnapResp, Term: r.currentTerm, Reject: false})
+		r.send(Message{To: m.From, From: r.id, Type: MsgSnapResp, Term: r.currentTerm, Reject: false, ReqID: m.ReqID})
 
 	case MsgSnapResp:
 		if r.role == state.Leader && m.Term == r.currentTerm && !m.Reject {
