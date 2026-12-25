@@ -58,12 +58,14 @@ func (c *Client) Get(ctx context.Context, key string, opts ...GetOption) (*KeyVa
 		opt(&options)
 	}
 
-	if c.binPool != nil {
+	if c.useBinary() {
 		st, resp, err := c.binPool.do(ctx, wire.OpGet, wire.EncodeGetReq(key, options.Stale))
-		if err != nil {
+		if err == nil {
+			return decodeBinaryKV(key, st, resp)
+		}
+		if !errors.Is(err, errNotBinaryServer) {
 			return nil, err
 		}
-		return decodeBinaryKV(key, st, resp)
 	}
 
 	params := url.Values{}
@@ -104,6 +106,32 @@ func (c *Client) Get(ctx context.Context, key string, opts ...GetOption) (*KeyVa
 func (c *Client) PrefixScan(ctx context.Context, prefix string) ([]KeyValue, error) {
 	if prefix == "" {
 		return nil, errors.New("kairo: prefix cannot be empty")
+	}
+
+	if c.useBinary() {
+		st, resp, err := c.binPool.do(ctx, wire.OpScanPrefix, wire.EncodeScanReq(prefix))
+		if err == nil {
+			if st != wire.StatusOK {
+				return nil, fmt.Errorf("kairo: PrefixScan failed: %s", string(resp))
+			}
+			entries, decErr := wire.DecodeScanResp(resp)
+			if decErr != nil {
+				return nil, fmt.Errorf("kairo: failed to decode PrefixScan response: %w", decErr)
+			}
+			kvs := make([]KeyValue, len(entries))
+			for i, e := range entries {
+				kvs[i] = KeyValue{
+					Key:         e.Key,
+					Value:       e.Value,
+					Version:     e.Version,
+					ModRevision: e.ModRevision,
+				}
+			}
+			return kvs, nil
+		}
+		if !errors.Is(err, errNotBinaryServer) {
+			return nil, err
+		}
 	}
 
 	params := url.Values{}
@@ -150,12 +178,14 @@ func (c *Client) putInternal(ctx context.Context, key, value string, expectedVer
 		return nil, errors.New("kairo: key cannot be empty")
 	}
 
-	if c.binPool != nil {
+	if c.useBinary() {
 		st, resp, err := c.binPool.do(ctx, wire.OpPut, wire.EncodePutReq(key, value, expectedVersion))
-		if err != nil {
+		if err == nil {
+			return decodeBinaryKV(key, st, resp)
+		}
+		if !errors.Is(err, errNotBinaryServer) {
 			return nil, err
 		}
-		return decodeBinaryKV(key, st, resp)
 	}
 
 	reqBytes, err := json.Marshal(putRequestPayload{
@@ -203,12 +233,14 @@ func (c *Client) Delete(ctx context.Context, key string) (*KeyValue, error) {
 		return nil, errors.New("kairo: key cannot be empty")
 	}
 
-	if c.binPool != nil {
+	if c.useBinary() {
 		st, resp, err := c.binPool.do(ctx, wire.OpDelete, wire.EncodeDeleteReq(key))
-		if err != nil {
+		if err == nil {
+			return decodeBinaryKV(key, st, resp)
+		}
+		if !errors.Is(err, errNotBinaryServer) {
 			return nil, err
 		}
-		return decodeBinaryKV(key, st, resp)
 	}
 
 	reqBytes, err := json.Marshal(deleteRequestPayload{Key: key})

@@ -26,8 +26,11 @@ type Config struct {
 	Endpoints []string
 
 	// BinaryEndpoints is an optional slice of Kairo multiplexed binary TCP addresses (e.g. []string{"127.0.0.1:9101"}).
-	// When set, Get/Put/Delete automatically use the pipelined binary TCP protocol.
+	// By default, Endpoints automatically uses the multiplexed binary KRP1 protocol on the same port.
 	BinaryEndpoints []string
+
+	// ForceHTTP disables the default binary KRP1 protocol and forces HTTP/1.1 JSON transport.
+	ForceHTTP bool
 
 	// Username for Kairo authentication.
 	Username string

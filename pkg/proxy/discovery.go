@@ -21,6 +21,15 @@ type metaSnapshot struct {
 	term        uint64
 	confRev     uint64
 	activePeers string
+	leaderIDStr string
+	termStr     string
+	confRevStr  string
+}
+
+type routingSnapshot struct {
+	leader     *Node
+	nonLeaders []*Node
+	healthy    []*Node
 }
 
 // StatusResponse matches the JSON structure returned by Kairo's /status endpoint.
@@ -44,6 +53,8 @@ type ClusterTracker struct {
 	// Lock-free hot-path caches
 	lastMeta   atomic.Pointer[metaSnapshot]
 	leaderNode atomic.Pointer[Node]
+	routeSnap  atomic.Pointer[routingSnapshot]
+	staleRR    atomic.Uint64
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -91,6 +102,7 @@ func NewClusterTracker(endpoints []string, pollInterval time.Duration, auth ...s
 	for _, n := range nodes {
 		n.SetMetadataCallback(ct.IngestMetadata)
 	}
+	ct.refreshLeaderCacheLocked()
 
 	return ct, nil
 }
@@ -162,6 +174,10 @@ func (ct *ClusterTracker) pollAll(ctx context.Context) {
 		}(n)
 	}
 	wg.Wait()
+
+	ct.mu.Lock()
+	ct.refreshLeaderCacheLocked()
+	ct.mu.Unlock()
 }
 
 func (ct *ClusterTracker) pollNode(ctx context.Context, n *Node) {
@@ -303,7 +319,42 @@ func (ct *ClusterTracker) IngestMetadata(leaderID int, term uint64, confRev uint
 		term:        term,
 		confRev:     confRev,
 		activePeers: activePeers,
+		leaderIDStr: strconv.Itoa(leaderID),
+		termStr:     strconv.FormatUint(term, 10),
+		confRevStr:  strconv.FormatUint(confRev, 10),
 	})
+}
+
+func firstHeaderVal(h http.Header, key string) string {
+	if vals := h[key]; len(vals) > 0 {
+		return vals[0]
+	}
+	return ""
+}
+
+// IngestMetadataFromHeaders checks piggybacked response headers using a zero-alloc,
+// lock-free string comparison fast path before falling back to parsing and IngestMetadata.
+func (ct *ClusterTracker) IngestMetadataFromHeaders(h http.Header) {
+	leaderIDStr := firstHeaderVal(h, "X-Kairo-Leader-Id")
+	activePeers := firstHeaderVal(h, "X-Kairo-Active-Peers")
+	if leaderIDStr == "" && activePeers == "" {
+		return
+	}
+	termStr := firstHeaderVal(h, "X-Kairo-Term")
+	confRevStr := firstHeaderVal(h, "X-Kairo-Conf-Rev")
+
+	if last := ct.lastMeta.Load(); last != nil &&
+		last.leaderIDStr == leaderIDStr &&
+		last.termStr == termStr &&
+		last.confRevStr == confRevStr &&
+		last.activePeers == activePeers {
+		return
+	}
+
+	leaderID, _ := strconv.Atoi(leaderIDStr)
+	term, _ := strconv.ParseUint(termStr, 10, 64)
+	confRev, _ := strconv.ParseUint(confRevStr, 10, 64)
+	ct.IngestMetadata(leaderID, term, confRev, activePeers)
 }
 
 func (ct *ClusterTracker) runEventStream() {
@@ -453,24 +504,44 @@ func (ct *ClusterTracker) handleClusterEvent(ev clusterEventPayload) {
 }
 
 func (ct *ClusterTracker) refreshLeaderCacheLocked() {
+	var leader *Node
+	nonLeaders := make([]*Node, 0, len(ct.nodes))
+	healthy := make([]*Node, 0, len(ct.nodes))
+
 	for _, n := range ct.nodes {
-		if n.IsLeader() {
-			ct.leaderNode.Store(n)
-			return
+		if n.IsHealthy() {
+			healthy = append(healthy, n)
+			if n.IsLeader() && leader == nil {
+				leader = n
+			} else if n.IsNonLeader() {
+				nonLeaders = append(nonLeaders, n)
+			}
 		}
 	}
-	for _, n := range ct.nodes {
-		leaderID := n.GetLeaderID()
-		if n.IsHealthy() && leaderID > 0 {
-			for _, candidate := range ct.nodes {
-				if candidate.IsHealthy() && candidate.GetID() == leaderID {
-					ct.leaderNode.Store(candidate)
-					return
+
+	if leader == nil {
+		for _, n := range healthy {
+			leaderID := n.GetLeaderID()
+			if leaderID > 0 {
+				for _, candidate := range healthy {
+					if candidate.GetID() == leaderID {
+						leader = candidate
+						break
+					}
+				}
+				if leader != nil {
+					break
 				}
 			}
 		}
 	}
-	ct.leaderNode.Store(nil)
+
+	ct.leaderNode.Store(leader)
+	ct.routeSnap.Store(&routingSnapshot{
+		leader:     leader,
+		nonLeaders: nonLeaders,
+		healthy:    healthy,
+	})
 }
 
 // Leader returns the current healthy Leader node (lock-free fast path), or nil if none found.
@@ -506,6 +577,31 @@ func (ct *ClusterTracker) Leader() *Node {
 }
 
 func (ct *ClusterTracker) pickNonLeaderOrAny(metricFn func(*Node) int64) *Node {
+	if snap := ct.routeSnap.Load(); snap != nil {
+		if len(snap.nonLeaders) > 0 {
+			var best *Node
+			minVal := int64(math.MaxInt64)
+			for _, n := range snap.nonLeaders {
+				if !n.IsNonLeader() {
+					continue
+				}
+				val := metricFn(n)
+				if val < minVal {
+					minVal = val
+					best = n
+				}
+			}
+			if best != nil {
+				return best
+			}
+		}
+		for _, n := range snap.healthy {
+			if n.IsHealthy() {
+				return n
+			}
+		}
+	}
+
 	ct.mu.RLock()
 	defer ct.mu.RUnlock()
 
@@ -534,9 +630,29 @@ func (ct *ClusterTracker) PickForWatch() *Node {
 	return ct.pickNonLeaderOrAny(func(n *Node) int64 { return n.ActiveWatches.Load() })
 }
 
-// PickForStaleRead aggressively selects a healthy non-leader with the lowest active reads.
+// PickForStaleRead aggressively selects a healthy non-leader via lock-free round-robin.
 // Falls back to the leader or any healthy node if non-leaders are unavailable.
 func (ct *ClusterTracker) PickForStaleRead() *Node {
+	if snap := ct.routeSnap.Load(); snap != nil {
+		if nLen := len(snap.nonLeaders); nLen > 0 {
+			start := int(ct.staleRR.Add(1) % uint64(nLen))
+			for i := 0; i < nLen; i++ {
+				cand := snap.nonLeaders[(start+i)%nLen]
+				if cand.IsNonLeader() {
+					return cand
+				}
+			}
+		}
+		if hLen := len(snap.healthy); hLen > 0 {
+			start := int(ct.staleRR.Add(1) % uint64(hLen))
+			for i := 0; i < hLen; i++ {
+				cand := snap.healthy[(start+i)%hLen]
+				if cand.IsHealthy() {
+					return cand
+				}
+			}
+		}
+	}
 	return ct.pickNonLeaderOrAny(func(n *Node) int64 { return n.ActiveReads.Load() })
 }
 

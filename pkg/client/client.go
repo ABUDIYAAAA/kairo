@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -94,9 +95,41 @@ func New(cfg Config) (*Client, error) {
 			cfg.RetryAttempts,
 			cfg.RetryBackoff,
 			&c.stats,
+			false,
 		)
+	} else if !cfg.ForceHTTP && len(cfg.Endpoints) > 0 {
+		binAddrs := extractBinaryAddrs(cfg.Endpoints)
+		if len(binAddrs) > 0 {
+			c.binPool = newBinaryPool(
+				binAddrs,
+				cfg.Username,
+				cfg.Password,
+				cfg.DialTimeout,
+				cfg.RequestTimeout,
+				cfg.RetryAttempts,
+				cfg.RetryBackoff,
+				&c.stats,
+				true,
+			)
+		}
 	}
 	return c, nil
+}
+
+func extractBinaryAddrs(endpoints []string) []string {
+	addrs := make([]string, 0, len(endpoints))
+	for _, ep := range endpoints {
+		u, err := url.Parse(ep)
+		if err != nil || u.Host == "" || u.Scheme == "https" {
+			return nil
+		}
+		addrs = append(addrs, u.Host)
+	}
+	return addrs
+}
+
+func (c *Client) useBinary() bool {
+	return c.binPool != nil && !c.binPool.isUnsupported()
 }
 
 // Stats returns a snapshot of client metrics, absorbed failures, and retries.

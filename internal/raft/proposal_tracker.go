@@ -117,6 +117,36 @@ func (t *proposalTracker) cancelConf(index uint64) {
 	t.mu.Unlock()
 }
 
+// claimConf atomically detaches the waiter for a committed ConfChange before ApplyConfChange runs,
+// so a leader self-removal SoftState step-down cannot race and fail the committed waiter with ErrNotLeader.
+func (t *proposalTracker) claimConf(index uint64) *proposalState {
+	t.mu.Lock()
+	prop, ok := t.confProposals[index]
+	if ok {
+		delete(t.confProposals, index)
+	}
+	t.mu.Unlock()
+	return prop
+}
+
+func (t *proposalTracker) complete(prop *proposalState, item state.Item, err error) {
+	if prop == nil {
+		return
+	}
+	if !prop.submitTime.IsZero() {
+		commitNs := uint64(time.Since(prop.submitTime).Nanoseconds())
+		t.commitLatencyNs.Add(commitNs)
+		t.totalCommits.Add(1)
+		for {
+			cur := t.maxCommitNs.Load()
+			if commitNs <= cur || t.maxCommitNs.CompareAndSwap(cur, commitNs) {
+				break
+			}
+		}
+	}
+	prop.ch <- proposalResult{item: item, err: err}
+}
+
 func (t *proposalTracker) resolveApplied(notifs []appliedNotif) {
 	if len(notifs) == 0 {
 		return

@@ -46,6 +46,12 @@ export interface KairoConfig {
 
   /** Optional custom `fetch` implementation (defaults to `globalThis.fetch`). */
   fetch?: typeof globalThis.fetch;
+
+  /**
+   * Disable the default KRP1 multiplexed binary TCP protocol and force HTTP/1.1 JSON transport.
+   * Automatically enabled when a custom `fetch` implementation is provided.
+   */
+  forceHttp?: boolean;
 }
 
 /** @internal */
@@ -60,6 +66,7 @@ export interface ResolvedConfig {
   retryBackoffMs: number;
   endpointCooldownMs: number;
   fetchImpl: typeof globalThis.fetch;
+  forceHttp: boolean;
 }
 
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -192,5 +199,6 @@ export function resolveConfig(config: KairoConfig): ResolvedConfig {
         ? config.endpointCooldownMs
         : DEFAULT_ENDPOINT_COOLDOWN_MS,
     fetchImpl,
+    forceHttp: Boolean(config.forceHttp || config.fetch !== undefined),
   };
 }

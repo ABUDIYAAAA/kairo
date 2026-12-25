@@ -28,6 +28,22 @@ import {
   type WireKeyValue,
 } from './types.js';
 import { WatchStream } from './watch.js';
+import {
+  BinaryTransport,
+  decodeBinaryStatusError,
+  decodeItemResp,
+  decodeScanResp,
+  encodeDeleteReq,
+  encodeGetReq,
+  encodePutReq,
+  encodeScanReq,
+  NotBinaryServerError,
+  OP_DELETE,
+  OP_GET,
+  OP_PUT,
+  OP_SCAN_PREFIX,
+  STATUS_OK,
+} from './wire.js';
 
 /**
  * Production-grade TypeScript client for a Kairo distributed key-value cluster.
@@ -39,6 +55,7 @@ import { WatchStream } from './watch.js';
  */
 export class KairoClient implements Disposable {
   private readonly transport: HttpTransport;
+  private readonly binaryTransport: BinaryTransport | null;
 
   /** Cluster observability, health, snapshot, and dynamic membership API. */
   readonly cluster: ClusterClient;
@@ -46,6 +63,9 @@ export class KairoClient implements Disposable {
   constructor(config: KairoConfig) {
     const resolved = resolveConfig(config);
     this.transport = new HttpTransport(resolved);
+    this.binaryTransport = resolved.forceHttp
+      ? null
+      : new BinaryTransport(resolved, this.transport);
     this.cluster = new ClusterClient(this.transport);
   }
 
@@ -61,6 +81,24 @@ export class KairoClient implements Disposable {
   async get(key: string, options?: GetOptions): Promise<KeyValue> {
     if (!key) {
       throw new BadRequestError('kairo: key cannot be empty');
+    }
+
+    if (this.binaryTransport?.isAvailable()) {
+      try {
+        const res = await this.binaryTransport.do(
+          OP_GET,
+          encodeGetReq(key, Boolean(options?.stale)),
+          options,
+        );
+        if (res.status === STATUS_OK) {
+          return decodeItemResp(key, res.payload);
+        }
+        throw decodeBinaryStatusError(key, res.status, res.payload);
+      } catch (err) {
+        if (!(err instanceof NotBinaryServerError)) {
+          throw err;
+        }
+      }
     }
 
     const params = new URLSearchParams();
@@ -110,6 +148,20 @@ export class KairoClient implements Disposable {
   async prefixScan(prefix: string, options?: RequestOptions): Promise<KeyValue[]> {
     if (!prefix) {
       throw new BadRequestError('kairo: prefix cannot be empty');
+    }
+
+    if (this.binaryTransport?.isAvailable()) {
+      try {
+        const res = await this.binaryTransport.do(OP_SCAN_PREFIX, encodeScanReq(prefix), options);
+        if (res.status === STATUS_OK) {
+          return decodeScanResp(res.payload);
+        }
+        throw decodeBinaryStatusError(prefix, res.status, res.payload);
+      } catch (err) {
+        if (!(err instanceof NotBinaryServerError)) {
+          throw err;
+        }
+      }
     }
 
     const params = new URLSearchParams();
@@ -165,6 +217,20 @@ export class KairoClient implements Disposable {
   async delete(key: string, options?: RequestOptions): Promise<KeyValue> {
     if (!key) {
       throw new BadRequestError('kairo: key cannot be empty');
+    }
+
+    if (this.binaryTransport?.isAvailable()) {
+      try {
+        const res = await this.binaryTransport.do(OP_DELETE, encodeDeleteReq(key), options);
+        if (res.status === STATUS_OK) {
+          return decodeItemResp(key, res.payload);
+        }
+        throw decodeBinaryStatusError(key, res.status, res.payload);
+      } catch (err) {
+        if (!(err instanceof NotBinaryServerError)) {
+          throw err;
+        }
+      }
     }
 
     const res = await this.transport.request(
@@ -347,6 +413,7 @@ export class KairoClient implements Disposable {
    * Closes the client and cancels all active requests and streaming watches.
    */
   close(): void {
+    this.binaryTransport?.close();
     this.transport.close();
   }
 
@@ -362,6 +429,24 @@ export class KairoClient implements Disposable {
   ): Promise<KeyValue> {
     if (!key) {
       throw new BadRequestError('kairo: key cannot be empty');
+    }
+
+    if (this.binaryTransport?.isAvailable()) {
+      try {
+        const res = await this.binaryTransport.do(
+          OP_PUT,
+          encodePutReq(key, value, expectedVersion),
+          options,
+        );
+        if (res.status === STATUS_OK) {
+          return decodeItemResp(key, res.payload);
+        }
+        throw decodeBinaryStatusError(key, res.status, res.payload, expectedVersion);
+      } catch (err) {
+        if (!(err instanceof NotBinaryServerError)) {
+          throw err;
+        }
+      }
     }
 
     const payload: Record<string, unknown> = { key, value };

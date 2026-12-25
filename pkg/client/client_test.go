@@ -938,9 +938,11 @@ func TestClientBinaryOnly_NoNilPoolPanicAndCtxCancel(t *testing.T) {
 	}
 	defer cli.Close()
 
-	// PrefixScan must return ErrHTTPNotConfigured instead of panicking
-	if _, err := cli.PrefixScan(context.Background(), "k/"); !errors.Is(err, ErrHTTPNotConfigured) {
-		t.Fatalf("expected ErrHTTPNotConfigured from PrefixScan, got %v", err)
+	// PrefixScan now runs over binary KRP1; with a cancelled context it must return context.Canceled without panicking
+	scanCtx, scanCancel := context.WithCancel(context.Background())
+	scanCancel()
+	if _, err := cli.PrefixScan(scanCtx, "k/"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from binary PrefixScan, got %v", err)
 	}
 
 	// Watch must emit ErrHTTPNotConfigured instead of panicking

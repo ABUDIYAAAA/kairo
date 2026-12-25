@@ -376,12 +376,15 @@ func (s *RaftServer) applyWorker() {
 					s.lastApplied.Store(entry.Index)
 					var cc storage.ConfChange
 					if err := json.Unmarshal(entry.Data, &cc); err == nil {
+						// Claim waiter before ApplyConfChange so leader self-removal step-down
+						// cannot race and fail this committed ConfChange with ErrNotLeader.
+						confWaiter := s.proposals.claimConf(entry.Index)
 						_, applyErr := s.node.ApplyConfChange(cc)
 						if applyErr != nil {
 							slog.Error("failed to apply conf change", slog.Any("error", applyErr))
 						}
 						s.directory.ApplyConfChange(cc)
-						toNotify = append(toNotify, appliedNotif{confIdx: entry.Index, isConf: true, err: applyErr})
+						s.proposals.complete(confWaiter, state.Item{}, applyErr)
 					}
 				} else if len(entry.Data) > 0 {
 					tApply := time.Now()

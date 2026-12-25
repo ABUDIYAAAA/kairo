@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -14,9 +15,21 @@ import (
 )
 
 const (
-	binTCPBufSize   = 256 * 1024
-	binWriteChanCap = 2048
+	binTCPBufSize       = 256 * 1024
+	binWriteChanCap     = 4096
+	binConnsPerEndpoint = 4
 )
+
+var (
+	errNotBinaryServer = errors.New("kairo: endpoint does not speak KRP1 binary protocol")
+	errBinUnauthorized = errors.New("kairo: binary handshake unauthorized")
+)
+
+var respChanPool = sync.Pool{
+	New: func() any {
+		return make(chan binRespFrame, 1)
+	},
+}
 
 type binOutFrame struct {
 	reqID   uint64
@@ -62,11 +75,18 @@ func dialBinConn(ctx context.Context, addr, user, pass string, timeout time.Dura
 	status, _, err := wire.ReadHandshakeReply(conn)
 	if err != nil {
 		_ = conn.Close()
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, errNotBinaryServer
+		}
 		return nil, err
+	}
+	if status == wire.StatusUnauthorized {
+		_ = conn.Close()
+		return nil, errBinUnauthorized
 	}
 	if status != wire.StatusOK {
 		_ = conn.Close()
-		return nil, errors.New("kairo: binary handshake unauthorized")
+		return nil, errNotBinaryServer
 	}
 	_ = conn.SetDeadline(time.Time{})
 
@@ -75,7 +95,7 @@ func dialBinConn(ctx context.Context, addr, user, pass string, timeout time.Dura
 		conn:    conn,
 		writeCh: make(chan binOutFrame, binWriteChanCap),
 		done:    make(chan struct{}),
-		pending: make(map[uint64]chan binRespFrame),
+		pending: make(map[uint64]chan binRespFrame, 256),
 	}
 	go bc.writeLoop()
 	go bc.readLoop()
@@ -158,11 +178,17 @@ func (bc *binConn) call(ctx context.Context, opCode byte, payload []byte, timeou
 	}
 
 	reqID := bc.seq.Add(1)
-	ch := make(chan binRespFrame, 1)
+	ch := respChanPool.Get().(chan binRespFrame)
+	// Ensure channel is empty before reuse
+	select {
+	case <-ch:
+	default:
+	}
 
 	bc.mu.Lock()
 	if bc.closed.Load() {
 		bc.mu.Unlock()
+		respChanPool.Put(ch)
 		return 0, nil, ErrClientClosed
 	}
 	bc.pending[reqID] = ch
@@ -174,8 +200,14 @@ func (bc *binConn) call(ctx context.Context, opCode byte, payload []byte, timeou
 		return 0, nil, ErrClientClosed
 	case <-ctx.Done():
 		bc.mu.Lock()
-		delete(bc.pending, reqID)
+		_, stillPending := bc.pending[reqID]
+		if stillPending {
+			delete(bc.pending, reqID)
+		}
 		bc.mu.Unlock()
+		if stillPending {
+			respChanPool.Put(ch)
+		}
 		return 0, nil, ctx.Err()
 	}
 
@@ -184,33 +216,55 @@ func (bc *binConn) call(ctx context.Context, opCode byte, payload []byte, timeou
 
 	select {
 	case resp := <-ch:
+		respChanPool.Put(ch)
 		return resp.status, resp.payload, resp.err
 	case <-ctx.Done():
 		bc.mu.Lock()
-		delete(bc.pending, reqID)
+		_, stillPending := bc.pending[reqID]
+		if stillPending {
+			delete(bc.pending, reqID)
+		}
 		bc.mu.Unlock()
+		if stillPending {
+			respChanPool.Put(ch)
+		}
 		return 0, nil, ctx.Err()
 	case <-timer.C:
 		bc.mu.Lock()
-		delete(bc.pending, reqID)
+		_, stillPending := bc.pending[reqID]
+		if stillPending {
+			delete(bc.pending, reqID)
+		}
 		bc.mu.Unlock()
+		if stillPending {
+			respChanPool.Put(ch)
+		}
 		return 0, nil, fmt.Errorf("kairo binary rpc timed out after %v", timeout)
 	}
 }
 
+type endpointBinGroup struct {
+	addr   string
+	slots  [binConnsPerEndpoint]atomic.Pointer[binConn]
+	rr     atomic.Uint64
+	dialMu sync.Mutex
+}
+
 type binaryPool struct {
-	mu            sync.Mutex
-	endpoints     []string
-	user          string
-	pass          string
-	dialTO        time.Duration
-	reqTO         time.Duration
-	retryAttempts int
-	retryBackoff  time.Duration
-	stats         *clientStats
-	conns         map[string]*binConn
-	idx           atomic.Uint64
-	closed        bool
+	mu                sync.Mutex
+	endpoints         []string
+	groups            []*endpointBinGroup
+	user              string
+	pass              string
+	dialTO            time.Duration
+	reqTO             time.Duration
+	retryAttempts     int
+	retryBackoff      time.Duration
+	stats             *clientStats
+	allowHTTPFallback bool
+	unsupported       atomic.Bool
+	idx               atomic.Uint64
+	closed            atomic.Bool
 }
 
 func newBinaryPool(
@@ -220,60 +274,63 @@ func newBinaryPool(
 	retryAttempts int,
 	retryBackoff time.Duration,
 	stats *clientStats,
+	allowHTTPFallback bool,
 ) *binaryPool {
 	if retryAttempts <= 0 {
 		retryAttempts = 1
 	}
+	groups := make([]*endpointBinGroup, len(endpoints))
+	for i, ep := range endpoints {
+		groups[i] = &endpointBinGroup{addr: ep}
+	}
 	return &binaryPool{
-		endpoints:     endpoints,
-		user:          user,
-		pass:          pass,
-		dialTO:        dialTO,
-		reqTO:         reqTO,
-		retryAttempts: retryAttempts,
-		retryBackoff:  retryBackoff,
-		stats:         stats,
-		conns:         make(map[string]*binConn, len(endpoints)),
+		endpoints:         endpoints,
+		groups:            groups,
+		user:              user,
+		pass:              pass,
+		dialTO:            dialTO,
+		reqTO:             reqTO,
+		retryAttempts:     retryAttempts,
+		retryBackoff:      retryBackoff,
+		stats:             stats,
+		allowHTTPFallback: allowHTTPFallback,
 	}
 }
 
-func (p *binaryPool) getConn(ctx context.Context, addr string) (*binConn, error) {
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return nil, ErrClientClosed
-	}
-	if bc, ok := p.conns[addr]; ok && !bc.closed.Load() {
-		p.mu.Unlock()
-		return bc, nil
-	}
-	p.mu.Unlock()
+func (p *binaryPool) isUnsupported() bool {
+	return p.unsupported.Load()
+}
 
-	bc, err := dialBinConn(ctx, addr, p.user, p.pass, p.dialTO)
+func (p *binaryPool) getConn(ctx context.Context, g *endpointBinGroup) (*binConn, int, error) {
+	if p.closed.Load() {
+		return nil, -1, ErrClientClosed
+	}
+	slot := int(g.rr.Add(1) % binConnsPerEndpoint)
+	if bc := g.slots[slot].Load(); bc != nil && !bc.closed.Load() {
+		return bc, slot, nil
+	}
+
+	g.dialMu.Lock()
+	defer g.dialMu.Unlock()
+	if p.closed.Load() {
+		return nil, -1, ErrClientClosed
+	}
+	if bc := g.slots[slot].Load(); bc != nil && !bc.closed.Load() {
+		return bc, slot, nil
+	}
+	bc, err := dialBinConn(ctx, g.addr, p.user, p.pass, p.dialTO)
 	if err != nil {
-		return nil, err
+		return nil, -1, err
 	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
-		_ = bc.Close()
-		return nil, ErrClientClosed
-	}
-	if existing, ok := p.conns[addr]; ok && !existing.closed.Load() {
-		_ = bc.Close()
-		return existing, nil
-	}
-	p.conns[addr] = bc
-	return bc, nil
+	g.slots[slot].Store(bc)
+	return bc, slot, nil
 }
 
-func (p *binaryPool) evict(addr string, bc *binConn) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if cur, ok := p.conns[addr]; ok && cur == bc {
-		delete(p.conns, addr)
-		_ = bc.Close()
+func (p *binaryPool) evict(g *endpointBinGroup, slot int, bc *binConn) {
+	if slot >= 0 && slot < binConnsPerEndpoint {
+		if g.slots[slot].CompareAndSwap(bc, nil) {
+			_ = bc.Close()
+		}
 	}
 }
 
@@ -283,13 +340,17 @@ func (p *binaryPool) do(ctx context.Context, opCode byte, payload []byte) (byte,
 	}
 
 	var lastErr error
-	n := len(p.endpoints)
+	n := len(p.groups)
 	attempts := p.retryAttempts
 	if n > attempts {
 		attempts = n
 	}
+	start := int(p.idx.Load())
 
 	for attempt := 0; attempt < attempts; attempt++ {
+		if p.stats != nil {
+			p.stats.rawHTTPAttempts.Add(1)
+		}
 		if err := ctx.Err(); err != nil {
 			if p.stats != nil {
 				p.stats.finalFailures.Add(1)
@@ -297,10 +358,24 @@ func (p *binaryPool) do(ctx context.Context, opCode byte, payload []byte) (byte,
 			return 0, nil, err
 		}
 
-		start := int(p.idx.Load())
-		addr := p.endpoints[(start+attempt)%n]
-		bc, err := p.getConn(ctx, addr)
+		g := p.groups[(start+attempt)%n]
+		bc, slot, err := p.getConn(ctx, g)
 		if err != nil {
+			if errors.Is(err, errNotBinaryServer) && p.allowHTTPFallback {
+				p.unsupported.Store(true)
+				// Roll back stats so HTTP fallback records the op cleanly
+				if p.stats != nil {
+					p.stats.totalOperations.Add(^uint64(0))
+					p.stats.rawHTTPAttempts.Add(^uint64(0))
+				}
+				return 0, nil, errNotBinaryServer
+			}
+			if errors.Is(err, errBinUnauthorized) {
+				if p.stats != nil {
+					p.stats.finalFailures.Add(1)
+				}
+				return 0, nil, fmt.Errorf("kairo: authentication failed: %w", err)
+			}
 			if errors.Is(err, ErrClientClosed) || ctx.Err() != nil {
 				if p.stats != nil {
 					p.stats.finalFailures.Add(1)
@@ -326,7 +401,7 @@ func (p *binaryPool) do(ctx context.Context, opCode byte, payload []byte) (byte,
 
 		st, resp, err := bc.call(ctx, opCode, payload, p.reqTO)
 		if err != nil {
-			p.evict(addr, bc)
+			p.evict(g, slot, bc)
 			if ctx.Err() != nil {
 				if p.stats != nil {
 					p.stats.finalFailures.Add(1)
@@ -395,12 +470,15 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 }
 
 func (p *binaryPool) Close() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.closed = true
-	for addr, bc := range p.conns {
-		_ = bc.Close()
-		delete(p.conns, addr)
+	if !p.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	for _, g := range p.groups {
+		for i := 0; i < binConnsPerEndpoint; i++ {
+			if bc := g.slots[i].Swap(nil); bc != nil {
+				_ = bc.Close()
+			}
+		}
 	}
 	return nil
 }

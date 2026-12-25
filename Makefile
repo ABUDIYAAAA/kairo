@@ -203,15 +203,15 @@ chaos-harness-containers: build-harness build
 # ---------------------------------------------------------------------------
 build-local:
 	@mkdir -p $(BUILD_DIR)
-	go build -o $(BINARY) cmd/kairo/main.go
-	go build -o $(PROXY_BINARY) cmd/kairo-proxy/main.go
+	go build -o $(BINARY) ./cmd/kairo
+	go build -o $(PROXY_BINARY) ./cmd/kairo-proxy
 
 start-local: build-local
 	@echo "Starting 3-node cluster on host in background..."
 	@mkdir -p data
-	@nohup $(BINARY) -id=1 -addr=127.0.0.1:8001 -client-addr=127.0.0.1:9001 -peers=$(PEERS_NODE1) < /dev/null > node1.log 2>&1 & echo $$! >> .pids
-	@nohup $(BINARY) -id=2 -addr=127.0.0.1:8002 -client-addr=127.0.0.1:9002 -peers=$(PEERS_NODE2) < /dev/null > node2.log 2>&1 & echo $$! >> .pids
-	@nohup $(BINARY) -id=3 -addr=127.0.0.1:8003 -client-addr=127.0.0.1:9003 -peers=$(PEERS_NODE3) < /dev/null > node3.log 2>&1 & echo $$! >> .pids
+	@nohup $(BINARY) -id=1 -addr=127.0.0.1:8001 -client-addr=127.0.0.1:9001 -binary-addr=127.0.0.1:9101 -peers=$(PEERS_NODE1) < /dev/null > node1.log 2>&1 & echo $$! >> .pids
+	@nohup $(BINARY) -id=2 -addr=127.0.0.1:8002 -client-addr=127.0.0.1:9002 -binary-addr=127.0.0.1:9102 -peers=$(PEERS_NODE2) < /dev/null > node2.log 2>&1 & echo $$! >> .pids
+	@nohup $(BINARY) -id=3 -addr=127.0.0.1:8003 -client-addr=127.0.0.1:9003 -binary-addr=127.0.0.1:9103 -peers=$(PEERS_NODE3) < /dev/null > node3.log 2>&1 & echo $$! >> .pids
 	@echo "Local nodes started. PIDs saved to .pids."
 
 stop-local:

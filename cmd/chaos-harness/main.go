@@ -8,8 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"math/rand"
+	stdnet "net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"sort"
 	"strings"
@@ -23,6 +23,7 @@ import (
 	"github.com/ABUDIYAAAA/kairo/internal/state"
 	"github.com/ABUDIYAAAA/kairo/internal/storage"
 	"github.com/ABUDIYAAAA/kairo/internal/transport"
+	"github.com/ABUDIYAAAA/kairo/internal/wire"
 	"github.com/ABUDIYAAAA/kairo/pkg/client"
 	"github.com/ABUDIYAAAA/kairo/pkg/proxy"
 )
@@ -454,6 +455,101 @@ func (d *dynamicNodeHandler) SetHandler(h http.Handler) {
 	d.handler = h
 }
 
+// dynamicWireBackend wraps a RaftServer for wire.Server allowing clean simulated crashes and reboots.
+type dynamicWireBackend struct {
+	mu     sync.RWMutex
+	rs     *raft.RaftServer
+	nodeID int
+	net    *harnessNetwork
+	down   bool
+	stats  *nodeLoadStats
+}
+
+func (d *dynamicWireBackend) current() (*raft.RaftServer, error) {
+	d.mu.RLock()
+	rs := d.rs
+	down := d.down
+	d.mu.RUnlock()
+	if down || rs == nil || d.net.IsDisconnected(d.nodeID) {
+		return nil, raft.ErrNotLeader
+	}
+	if d.stats != nil {
+		d.stats.requests.Add(1)
+	}
+	return rs, nil
+}
+
+func (d *dynamicWireBackend) SetDown(down bool) {
+	d.mu.Lock()
+	d.down = down
+	d.mu.Unlock()
+}
+
+func (d *dynamicWireBackend) SetServer(rs *raft.RaftServer) {
+	d.mu.Lock()
+	d.rs = rs
+	d.mu.Unlock()
+}
+
+func (d *dynamicWireBackend) Leader() int {
+	d.mu.RLock()
+	rs := d.rs
+	down := d.down
+	d.mu.RUnlock()
+	if down || rs == nil {
+		return 0
+	}
+	return rs.Leader()
+}
+
+func (d *dynamicWireBackend) Get(key string) (state.Item, error) {
+	rs, err := d.current()
+	if err != nil {
+		return state.Item{}, err
+	}
+	return rs.Get(key)
+}
+
+func (d *dynamicWireBackend) TryFastLinearizableGet(key string) (state.Item, bool, error) {
+	rs, err := d.current()
+	if err != nil {
+		return state.Item{}, false, err
+	}
+	return rs.TryFastLinearizableGet(key)
+}
+
+func (d *dynamicWireBackend) ExecuteOrForwardLinearizableGet(key string) (state.Item, error) {
+	rs, err := d.current()
+	if err != nil {
+		return state.Item{}, err
+	}
+	return rs.ExecuteOrForwardLinearizableGet(key)
+}
+
+func (d *dynamicWireBackend) ExecuteOrForwardPut(key, value string, expectedVersion *uint64) (state.Item, error) {
+	rs, err := d.current()
+	if err != nil {
+		return state.Item{}, err
+	}
+	return rs.ExecuteOrForwardPut(key, value, expectedVersion)
+}
+
+func (d *dynamicWireBackend) ExecuteOrForwardDelete(key string) (state.Item, error) {
+	rs, err := d.current()
+	if err != nil {
+		return state.Item{}, err
+	}
+	return rs.ExecuteOrForwardDelete(key)
+}
+
+func (d *dynamicWireBackend) ScanPrefix(prefix string) map[string]state.Item {
+	rs, err := d.current()
+	if err != nil {
+		return nil
+	}
+	return rs.ScanPrefix(prefix)
+}
+
 type leaderTransition struct {
 	Timestamp time.Time
 	FromNode  int
@@ -521,8 +617,12 @@ func main() {
 	if *proxyFlag {
 		modeStr = "Proxy"
 	}
-	fmt.Printf("\nKairo Chaos Harness | %d nodes · %s workers · %s keys · %v · chaos %v · %s\n",
-		numNodes, formatCommaInt(*workersFlag), formatCommaInt(numBenchKeys), *durationFlag, *chaosRateFlag, modeStr)
+	chaosStr := fmt.Sprintf("chaos %v", *chaosRateFlag)
+	if *chaosRateFlag <= 0 {
+		chaosStr = "no chaos"
+	}
+	fmt.Printf("\nKairo Chaos Harness | %d nodes · %s workers · %s keys · %v · %s · %s\n",
+		numNodes, formatCommaInt(*workersFlag), formatCommaInt(numBenchKeys), *durationFlag, chaosStr, modeStr)
 	if !verbose {
 		fmt.Printf("Legend: L=Leader  F=Follower  C=Candidate  P=Partitioned  X=Down\n")
 	}
@@ -573,9 +673,11 @@ func main() {
 		nodesMu.Unlock()
 	}()
 
-	// 2. Start dynamic HTTP endpoints for each node
-	httpServers := make([]*httptest.Server, numNodes)
+	// 2. Start dynamic muxed (KRP1 binary + HTTP) endpoints for each node
+	httpServers := make([]*http.Server, numNodes)
+	wireServers := make([]*wire.Server, numNodes)
 	nodeHandlers := make(map[int]*dynamicNodeHandler)
+	nodeWireBackends := make(map[int]*dynamicWireBackend)
 	nodeStats := make(map[int]*nodeLoadStats)
 	endpoints := make([]string, numNodes)
 
@@ -596,13 +698,37 @@ func main() {
 		}
 		nodeHandlers[nodeID] = dyn
 
-		srv := httptest.NewServer(dyn)
+		dynWire := &dynamicWireBackend{
+			rs:     nodes[nodeID],
+			nodeID: nodeID,
+			net:    net,
+			stats:  stats,
+		}
+		nodeWireBackends[nodeID] = dynWire
+		wSrv := wire.NewHandlerServer(dynWire, nil)
+		wireServers[i-1] = wSrv
+
+		ln, err := stdnet.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			fmt.Printf("Error listening for node %d: %v\n", i, err)
+			os.Exit(1)
+		}
+		muxLn := wire.NewMuxListener(ln, wSrv.ServeConn)
+		srv := &http.Server{Handler: dyn}
+		go func() { _ = srv.Serve(muxLn) }()
 		httpServers[i-1] = srv
-		endpoints[i-1] = srv.URL
+		endpoints[i-1] = "http://" + ln.Addr().String()
 	}
 	defer func() {
+		for _, w := range wireServers {
+			if w != nil {
+				_ = w.Close()
+			}
+		}
 		for _, s := range httpServers {
-			s.Close()
+			if s != nil {
+				_ = s.Close()
+			}
 		}
 	}()
 
@@ -677,10 +803,20 @@ func main() {
 		proxyTracker.Start()
 
 		proxyRouter := proxy.NewRouter(proxyTracker, authUser, authPassword)
-		proxySrv := httptest.NewServer(proxyRouter)
+		wireProxy := proxy.NewWireProxy(proxyTracker, authUser, authPassword)
+		defer wireProxy.Close()
+
+		proxyLn, err := stdnet.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			fmt.Printf("Failed to listen for proxy: %v\n", err)
+			os.Exit(1)
+		}
+		proxyMuxLn := wire.NewMuxListener(proxyLn, wireProxy.ServeConn)
+		proxySrv := &http.Server{Handler: proxyRouter}
+		go func() { _ = proxySrv.Serve(proxyMuxLn) }()
 		defer proxySrv.Close()
 
-		clientEndpoints = []string{"kairo://" + proxySrv.Listener.Addr().String()}
+		clientEndpoints = []string{"kairo://" + proxyLn.Addr().String()}
 		clientUser = authUser
 		clientPass = authPassword
 	} else {
@@ -870,6 +1006,7 @@ func main() {
 
 		// 1. Crash victim
 		nodeHandlers[victim].SetDown(true)
+		nodeWireBackends[victim].SetDown(true)
 		net.Disconnect(victim)
 		harvestMetrics(oldRS)
 		oldRS.Stop()
@@ -926,6 +1063,8 @@ func main() {
 			apiHandler.ServeHTTP(w, r)
 		}))
 		nodeHandlers[victim].SetDown(false)
+		nodeWireBackends[victim].SetServer(newRS)
+		nodeWireBackends[victim].SetDown(false)
 
 		crashedMu.Lock()
 		delete(crashedNodes, victim)
@@ -1327,6 +1466,8 @@ func main() {
 				apiHandler.ServeHTTP(w, r)
 			}))
 			nodeHandlers[victim].SetDown(false)
+			nodeWireBackends[victim].SetServer(newRS)
+			nodeWireBackends[victim].SetDown(false)
 		}
 	}
 	crashedNodes = make(map[int]bool)

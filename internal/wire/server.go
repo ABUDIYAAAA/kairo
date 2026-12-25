@@ -66,8 +66,48 @@ func NewServer(addr string, rs KVBackend, authMgr *auth.Manager) (*Server, error
 	return s, nil
 }
 
+// NewHandlerServer creates a wire.Server without its own TCP listener,
+// intended for use with MuxListener via ServeConn.
+func NewHandlerServer(rs KVBackend, authMgr *auth.Manager) *Server {
+	if authMgr == nil {
+		authMgr = auth.NewStaticManager(auth.DefaultUsername, auth.DefaultPassword)
+	}
+	return &Server{
+		rs:      rs,
+		authMgr: authMgr,
+		conns:   make(map[net.Conn]struct{}),
+		quit:    make(chan struct{}),
+	}
+}
+
+// ServeConn serves a single binary client connection (e.g. dispatched by MuxListener).
+func (s *Server) ServeConn(conn net.Conn) {
+	select {
+	case <-s.quit:
+		_ = conn.Close()
+		return
+	default:
+	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetReadBuffer(tcpBufSize)
+		_ = tc.SetWriteBuffer(tcpBufSize)
+	}
+	s.trackConn(conn, true)
+	s.wg.Add(1)
+	defer s.wg.Done()
+	defer func() {
+		s.trackConn(conn, false)
+		_ = conn.Close()
+	}()
+	s.serveConn(conn)
+}
+
 // Addr returns the bound listener address.
 func (s *Server) Addr() string {
+	if s.listener == nil {
+		return ""
+	}
 	return s.listener.Addr().String()
 }
 
@@ -273,6 +313,29 @@ func (s *Server) dispatch(opCode byte, data []byte) (byte, []byte) {
 		item, err := s.rs.ExecuteOrForwardDelete(key)
 		return encodeItemOrErr(item, err)
 
+	case OpScanPrefix:
+		prefix, err := DecodeScanReq(data)
+		if err != nil {
+			return StatusError, []byte(err.Error())
+		}
+		scanner, ok := s.rs.(interface {
+			ScanPrefix(prefix string) map[string]state.Item
+		})
+		if !ok {
+			return StatusError, []byte("prefix scan unsupported")
+		}
+		items := scanner.ScanPrefix(prefix)
+		entries := make([]ScanEntry, 0, len(items))
+		for k, it := range items {
+			entries = append(entries, ScanEntry{
+				Key:         k,
+				Value:       it.Value,
+				Version:     it.Version,
+				ModRevision: it.ModRevision,
+			})
+		}
+		return StatusOK, EncodeScanResp(entries)
+
 	default:
 		return StatusError, []byte(fmt.Sprintf("unknown opcode %d", opCode))
 	}
@@ -298,7 +361,10 @@ func (s *Server) Close() error {
 	default:
 		close(s.quit)
 	}
-	err := s.listener.Close()
+	var err error
+	if s.listener != nil {
+		err = s.listener.Close()
+	}
 	for c := range s.conns {
 		_ = c.Close()
 		delete(s.conns, c)

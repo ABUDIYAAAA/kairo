@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -72,7 +73,8 @@ func setupLogger(levelStr, formatStr string) {
 	slog.SetDefault(logger)
 }
 
-func startClientHTTP(addr string, backend api.NodeBackend, authMgr *auth.Manager) *http.Server {
+func startClientServer(addr string, backend *raft.RaftServer, authMgr *auth.Manager) (*http.Server, *wire.Server) {
+	wireSrv := wire.NewHandlerServer(backend, authMgr)
 	server := &http.Server{
 		Addr:              addr,
 		Handler:           api.NewHandler(backend, authMgr),
@@ -80,13 +82,20 @@ func startClientHTTP(addr string, backend api.NodeBackend, authMgr *auth.Manager
 		IdleTimeout:       120 * time.Second,
 	}
 
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		slog.Error("client server failed to listen", "addr", addr, "error", err)
+		return server, wireSrv
+	}
+	muxLn := wire.NewMuxListener(ln, wireSrv.ServeConn)
+
 	go func() {
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Error("client HTTP server failed", "addr", addr, "error", err)
+		if err := server.Serve(muxLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("client server failed", "addr", addr, "error", err)
 		}
 	}()
 
-	return server
+	return server, wireSrv
 }
 
 func main() {
@@ -221,8 +230,9 @@ func main() {
 		}
 	}
 
-	httpSrv := startClientHTTP(cfg.ClientAddr, rServer, authMgr)
+	httpSrv, muxWireSrv := startClientServer(cfg.ClientAddr, rServer, authMgr)
 	defer func() {
+		_ = muxWireSrv.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(ctx)
