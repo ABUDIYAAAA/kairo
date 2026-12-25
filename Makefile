@@ -21,6 +21,11 @@ CHAOS_RATE ?= 200ms
 TARGET_OPS ?= 100000
 RETRIES ?= 5
 PROXY ?= true
+SDK ?= go
+DISK ?= false
+REAL_NET ?= false
+REALISTIC ?= false
+SNAPSHOT_THRESHOLD ?= 50000
 VERBOSE ?= false
 PROXY_LISTEN ?= :8999
 PROXY_ENDPOINTS ?= http://127.0.0.1:9001,http://127.0.0.1:9002,http://127.0.0.1:9003
@@ -66,7 +71,27 @@ help:
 	@echo "    make test-local      - Run go test directly on host (without Docker)"
 	@echo ""
 	@echo "  Chaos & Benchmarks:"
-	@echo "    make chaos-harness   - Run chaos benchmark against running Docker cluster"
+	@echo "    make chaos-harness            - Run in-process chaos benchmark harness"
+	@echo "    make chaos-harness-containers - Run chaos benchmark against Docker containers"
+	@echo "    make bench                    - Run Go micro-benchmarks"
+	@echo ""
+	@echo "  Chaos Harness Variables (override via KEY=VAL):"
+	@echo "    NODES=$(NODES)                  - Number of Raft nodes"
+	@echo "    WORKERS=$(WORKERS)                - Concurrent client workers"
+	@echo "    KEYS=$(KEYS)                  - Number of seeded benchmark keys"
+	@echo "    DURATION=$(DURATION)               - Benchmark duration (e.g. 10s, 1m)"
+	@echo "    CHAOS=$(CHAOS)                - Enable chaos monkey (true/false/0)"
+	@echo "    CHAOS_RATE=$(CHAOS_RATE)          - Interval between chaos strikes"
+	@echo "    PROXY=$(PROXY)                - Route traffic through Kairo Proxy (true/false)"
+	@echo "    SDK=$(SDK)                    - Client SDK driver: 'go' or 'ts'"
+	@echo "    REALISTIC=$(REALISTIC)           - Enable real FileStorage fsync + TCP Raft RPCs"
+	@echo "    DISK=$(DISK)                - Enable real FileStorage WAL + fsync only"
+	@echo "    REAL_NET=$(REAL_NET)            - Enable real TCP Raft transport only"
+	@echo "    SNAPSHOT_THRESHOLD=$(SNAPSHOT_THRESHOLD) - Raft entries between snapshots"
+	@echo "    RETRIES=$(RETRIES)                 - Client retry attempts on transient failure"
+	@echo "    TARGET_OPS=$(TARGET_OPS)        - Target throughput threshold (ops/sec)"
+	@echo "    VERBOSE=$(VERBOSE)             - Enable verbose Raft & chaos event logging"
+	@echo "    CONTAINER_NODES=$(CONTAINER_NODES), CONTAINER_WORKERS=$(CONTAINER_WORKERS), CONTAINER_CHAOS_RATE=$(CONTAINER_CHAOS_RATE)"
 	@echo ""
 	@echo "  API Documentation:"
 	@echo "    make docs            - Generate HTML (Redoc) and Markdown API docs"
@@ -192,7 +217,8 @@ build-harness:
 
 # Run chaos benchmark harness
 chaos-harness: build-harness
-	@$(HARNESS_BINARY) -nodes=$(NODES) -duration=$(DURATION) -workers=$(WORKERS) -keys=$(KEYS) -chaos-rate=$(CHAOS_RATE) -target-ops=$(TARGET_OPS) -retries=$(RETRIES) -proxy=$(PROXY) -verbose=$(VERBOSE)
+	@if [ "$(SDK)" = "ts" ] && [ ! -f sdk/typescript/dist/index.js ]; then (cd sdk/typescript && npm run build); fi
+	@$(HARNESS_BINARY) -nodes=$(NODES) -duration=$(DURATION) -workers=$(WORKERS) -keys=$(KEYS) -chaos-rate=$(CHAOS_RATE) -target-ops=$(TARGET_OPS) -retries=$(RETRIES) -proxy=$(PROXY) -sdk=$(SDK) -disk=$(DISK) -real-net=$(REAL_NET) -realistic=$(REALISTIC) -snapshot-threshold=$(SNAPSHOT_THRESHOLD) -verbose=$(VERBOSE)
 
 # Run container chaos harness via Testcontainers
 chaos-harness-containers: build-harness build

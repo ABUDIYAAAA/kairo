@@ -11,6 +11,7 @@ import (
 	stdnet "net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -611,9 +612,22 @@ func main() {
 	targetOpsFlag := flag.Float64("target-ops", 100000.0, "Target minimum throughput (ops/sec)")
 	retriesFlag := flag.Int("retries", 5, "Number of client-side retry attempts on transient failure (1 = no retries, exposes raw failures)")
 	proxyFlag := flag.Bool("proxy", true, "Route client traffic through Kairo Cluster Proxy with Auth & custom protocol")
+	sdkFlag := flag.String("sdk", "go", "Client SDK to drive workload: 'go' (default) or 'ts' (Node.js TypeScript SDK)")
+	diskFlag := flag.Bool("disk", false, "Use real FileStorage WAL + fsync on disk instead of in-memory storage")
+	realNetFlag := flag.Bool("real-net", false, "Use real TCP transport.Server/Client for Raft inter-node RPCs instead of in-memory mesh")
+	realisticFlag := flag.Bool("realistic", false, "Shorthand for -disk=true -real-net=true (real WAL fsync + real TCP Raft RPCs)")
+	snapThresholdFlag := flag.Uint64("snapshot-threshold", 50000, "Raft log entries between snapshots (0 disables periodic compaction)")
 	verboseFlag := flag.Bool("verbose", false, "Enable verbose Raft and chaos event logging (default: off)")
 	containersFlag := flag.Bool("containers", false, "Run chaos harness against real Docker containers via testcontainers-go")
 	flag.Parse()
+
+	useDisk := *diskFlag || *realisticFlag
+	useRealNet := *realNetFlag || *realisticFlag
+	sdkMode := strings.ToLower(strings.TrimSpace(*sdkFlag))
+	if sdkMode != "go" && sdkMode != "ts" {
+		fmt.Printf("Error: -sdk must be 'go' or 'ts', got %q\n", *sdkFlag)
+		os.Exit(1)
+	}
 
 	verbose := *verboseFlag
 	if !verbose {
@@ -655,8 +669,16 @@ func main() {
 	if *chaosRateFlag <= 0 {
 		chaosStr = "no chaos"
 	}
-	fmt.Printf("\nKairo Chaos Harness | %d nodes · %s workers · %s keys · %v · %s · %s\n",
-		numNodes, formatCommaInt(*workersFlag), formatCommaInt(numBenchKeys), *durationFlag, chaosStr, modeStr)
+	var extras []string
+	extras = append(extras, "SDK:"+strings.ToUpper(sdkMode))
+	if useDisk {
+		extras = append(extras, "Disk")
+	}
+	if useRealNet {
+		extras = append(extras, "TCP-Raft")
+	}
+	fmt.Printf("\nKairo Chaos Harness | %d nodes · %s workers · %s keys · %v · %s · %s (%s)\n",
+		numNodes, formatCommaInt(*workersFlag), formatCommaInt(numBenchKeys), *durationFlag, chaosStr, modeStr, strings.Join(extras, "+"))
 	if !verbose {
 		fmt.Printf("Legend: L=Leader  F=Follower  C=Candidate  P=Partitioned  X=Down\n")
 	}
@@ -666,9 +688,35 @@ func main() {
 	var nodesMu sync.RWMutex
 	nodes := make(map[int]*raft.RaftServer)
 	stores := make(map[int]*latencyTrackingStorage)
+	var fileStores []*storage.FileStorage
+	var diskRoot string
+	if useDisk {
+		var err error
+		diskRoot, err = os.MkdirTemp("", "kairo-chaos-disk-*")
+		if err != nil {
+			fmt.Printf("Error creating temp disk dir: %v\n", err)
+			os.Exit(1)
+		}
+		defer os.RemoveAll(diskRoot)
+	}
+
 	addrs := make(map[int]string)
+	raftRPCServers := make(map[int]*transport.Server)
+	raftRPCHandlers := make(map[int]*dynamicRaftRPC)
+	var tcpClients []*transport.Client
+
 	for i := 1; i <= numNodes; i++ {
-		addrs[i] = fmt.Sprintf("node-%d.cluster.local", i)
+		if useRealNet {
+			ln, err := stdnet.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				fmt.Printf("Error allocating Raft TCP port for node %d: %v\n", i, err)
+				os.Exit(1)
+			}
+			addrs[i] = ln.Addr().String()
+			_ = ln.Close()
+		} else {
+			addrs[i] = fmt.Sprintf("node-%d.cluster.local", i)
+		}
 	}
 
 	for i := 1; i <= numNodes; i++ {
@@ -678,16 +726,37 @@ func main() {
 				peers[j] = addrs[j]
 			}
 		}
-		store := newLatencyTrackingStorage(i, storage.NewMemoryStorage())
+		var baseStore storage.Storage
+		if useDisk {
+			fs, err := storage.OpenFileStorage(filepath.Join(diskRoot, fmt.Sprintf("node-%d", i)))
+			if err != nil {
+				fmt.Printf("Error opening FileStorage for node %d: %v\n", i, err)
+				os.Exit(1)
+			}
+			fileStores = append(fileStores, fs)
+			baseStore = fs
+		} else {
+			baseStore = storage.NewMemoryStorage()
+		}
+		store := newLatencyTrackingStorage(i, baseStore)
 		stores[i] = store
-		tr := &harnessTransport{fromID: i, fromAddr: addrs[i], net: net}
+
+		var tr transport.Transport
+		if useRealNet {
+			tc := transport.NewClient(300 * time.Millisecond)
+			tcpClients = append(tcpClients, tc)
+			tr = &faultInjectTransport{fromID: i, net: net, inner: tc}
+		} else {
+			tr = &harnessTransport{fromID: i, fromAddr: addrs[i], net: net}
+		}
+
 		cfg := raft.ServerConfig{
 			ID:                i,
 			Addr:              addrs[i],
 			Peers:             peers,
 			Storage:           store,
 			Transport:         tr,
-			SnapshotThreshold: 10000,
+			SnapshotThreshold: *snapThresholdFlag,
 		}
 		rs, err := raft.NewRaftServer(cfg)
 		if err != nil {
@@ -696,8 +765,22 @@ func main() {
 		}
 		nodes[i] = rs
 		net.Register(i, addrs[i], rs)
+
+		if useRealNet {
+			dynRPC := &dynamicRaftRPC{handler: rs}
+			raftRPCHandlers[i] = dynRPC
+			rpcSrv, err := transport.NewServer(addrs[i], dynRPC)
+			if err != nil {
+				fmt.Printf("Error starting Raft TCP transport for node %d: %v\n", i, err)
+				os.Exit(1)
+			}
+			raftRPCServers[i] = rpcSrv
+		}
 	}
 	defer func() {
+		for _, srv := range raftRPCServers {
+			_ = srv.Close()
+		}
 		nodesMu.Lock()
 		for _, rs := range nodes {
 			if rs != nil {
@@ -705,6 +788,12 @@ func main() {
 			}
 		}
 		nodesMu.Unlock()
+		for _, tc := range tcpClients {
+			_ = tc.Close()
+		}
+		for _, fs := range fileStores {
+			_ = fs.Close()
+		}
 	}()
 
 	// 2. Start dynamic muxed (KRP1 binary + HTTP) endpoints for each node
@@ -875,14 +964,54 @@ func main() {
 	}
 	defer cli.Close()
 
-	// Seed dataset
+	// Seed dataset concurrently so Raft group-commits WAL fsyncs (fast even with -disk/-realistic)
 	ctx := context.Background()
-	seededKeys := 0
-	for i := 0; i < numBenchKeys; i++ {
-		if _, err := cli.Put(ctx, fmt.Sprintf("bench-key-%d", i), fmt.Sprintf("bench-val-%d", i)); err == nil {
-			seededKeys++
-		}
+	var seededCount atomic.Int64
+	var nextSeedKey atomic.Int64
+	seedWorkers := 64
+	if numBenchKeys < seedWorkers {
+		seedWorkers = numBenchKeys
 	}
+	if seedWorkers < 1 {
+		seedWorkers = 1
+	}
+
+	seedDone := make(chan struct{})
+	if !verbose && numBenchKeys >= 500 && isStdoutTTY() {
+		go func() {
+			t := time.NewTicker(100 * time.Millisecond)
+			defer t.Stop()
+			for {
+				select {
+				case <-seedDone:
+					fmt.Printf("\r\033[2K")
+					return
+				case <-t.C:
+					fmt.Printf("\r\033[2KSeeding %s / %s keys...", formatComma(uint64(seededCount.Load())), formatCommaInt(numBenchKeys))
+				}
+			}
+		}()
+	}
+
+	var seedWg sync.WaitGroup
+	seedWg.Add(seedWorkers)
+	for w := 0; w < seedWorkers; w++ {
+		go func() {
+			defer seedWg.Done()
+			for {
+				idx := int(nextSeedKey.Add(1) - 1)
+				if idx >= numBenchKeys {
+					return
+				}
+				if _, err := cli.Put(ctx, fmt.Sprintf("bench-key-%d", idx), fmt.Sprintf("bench-val-%d", idx)); err == nil {
+					seededCount.Add(1)
+				}
+			}
+		}()
+	}
+	seedWg.Wait()
+	close(seedDone)
+	seededKeys := int(seededCount.Load())
 
 	// 5. Leader Transition Monitor
 	type electionRecord struct {
@@ -1041,6 +1170,9 @@ func main() {
 		// 1. Crash victim
 		nodeHandlers[victim].SetDown(true)
 		nodeWireBackends[victim].SetDown(true)
+		if rpcH := raftRPCHandlers[victim]; rpcH != nil {
+			rpcH.SetDown(true)
+		}
 		net.Disconnect(victim)
 		harvestMetrics(oldRS)
 		oldRS.Stop()
@@ -1065,14 +1197,21 @@ func main() {
 				peers[j] = addrs[j]
 			}
 		}
-		tr := &harnessTransport{fromID: victim, fromAddr: addrs[victim], net: net}
+		var tr transport.Transport
+		if useRealNet {
+			tc := transport.NewClient(300 * time.Millisecond)
+			tcpClients = append(tcpClients, tc)
+			tr = &faultInjectTransport{fromID: victim, net: net, inner: tc}
+		} else {
+			tr = &harnessTransport{fromID: victim, fromAddr: addrs[victim], net: net}
+		}
 		cfg := raft.ServerConfig{
 			ID:                victim,
 			Addr:              addrs[victim],
 			Peers:             peers,
 			Storage:           stores[victim], // Retains persistent log and hard state across crash
 			Transport:         tr,
-			SnapshotThreshold: 10000,
+			SnapshotThreshold: *snapThresholdFlag,
 		}
 		newRS, err := raft.NewRaftServer(cfg)
 		if err != nil {
@@ -1099,6 +1238,10 @@ func main() {
 		nodeHandlers[victim].SetDown(false)
 		nodeWireBackends[victim].SetServer(newRS)
 		nodeWireBackends[victim].SetDown(false)
+		if rpcH := raftRPCHandlers[victim]; rpcH != nil {
+			rpcH.SetHandler(newRS)
+			rpcH.SetDown(false)
+		}
 
 		crashedMu.Lock()
 		delete(crashedNodes, victim)
@@ -1257,10 +1400,15 @@ func main() {
 		errOCCConflict   atomic.Uint64
 		errOther         atomic.Uint64
 
-		putsCompleted    atomic.Uint64
-		linearGetsDone   atomic.Uint64
-		staleGetsDone    atomic.Uint64
-		updatesCompleted atomic.Uint64
+		putsCompleted       atomic.Uint64
+		linearGetsDone      atomic.Uint64
+		staleGetsDone       atomic.Uint64
+		updatesCompleted    atomic.Uint64
+		batchGetsDone       atomic.Uint64
+		batchPutsDone       atomic.Uint64
+		deletesCompleted    atomic.Uint64
+		scansCompleted      atomic.Uint64
+		watchEventsReceived atomic.Uint64
 
 		failureTracesMu sync.Mutex
 		failureTraces   []failureTrace
@@ -1279,6 +1427,14 @@ func main() {
 				staleGetsDone.Add(1)
 			case "UPDATE":
 				updatesCompleted.Add(1)
+			case "BATCH_GET":
+				batchGetsDone.Add(1)
+			case "BATCH_PUT":
+				batchPutsDone.Add(1)
+			case "DELETE":
+				deletesCompleted.Add(1)
+			case "SCAN":
+				scansCompleted.Add(1)
 			}
 			return
 		}
@@ -1314,64 +1470,128 @@ func main() {
 
 	stopLoadCh := make(chan struct{})
 	var wg sync.WaitGroup
-	wg.Add(*workersFlag)
+	var tsRes *tsDriverResult
+	var tsErr error
+	var tsDone chan struct{}
 
 	benchStart := time.Now()
 	var latencies []time.Duration
 	var latMu sync.Mutex
 
-	for w := 0; w < *workersFlag; w++ {
-		go func(workerID int) {
-			defer wg.Done()
-			opIndex := 0
-			var localLats []time.Duration
+	watchCtx, cancelWatch := context.WithCancel(context.Background())
+	defer cancelWatch()
+	var watchWg sync.WaitGroup
 
-			for {
-				select {
-				case <-stopLoadCh:
-					latMu.Lock()
-					latencies = append(latencies, localLats...)
-					latMu.Unlock()
-					return
-				default:
-				}
-
-				opIndex++
-				key := fmt.Sprintf("bench-key-%d", (workerID*10+opIndex)%numBenchKeys)
-				t0 := time.Now()
-
-				switch opIndex % 20 {
-				case 0:
-					// OCC Update
-					_, err := cli.Update(ctx, key, func(c *client.KeyValue) (string, error) {
-						if c == nil {
-							return "1", nil
-						}
-						return c.Value + "+", nil
-					}, client.WithMaxRetries(5), client.WithOCCBackoff(1*time.Millisecond))
-					recordOp(workerID, "UPDATE", key, err)
-
-				case 1:
-					// Put
-					_, err := cli.Put(ctx, key, fmt.Sprintf("v-%d-%d", workerID, opIndex))
-					recordOp(workerID, "PUT", key, err)
-
-				case 2, 3:
-					// Linearizable Get
-					_, err := cli.Get(ctx, key)
-					recordOp(workerID, "GET_LINEAR", key, err)
-
-				default:
-					// Stale Get
-					_, err := cli.Get(ctx, key, client.WithStale(true))
-					recordOp(workerID, "GET_STALE", key, err)
-				}
-
-				if opIndex%20 == 0 {
-					localLats = append(localLats, time.Since(t0))
+	if sdkMode == "ts" {
+		tsDone = make(chan struct{})
+		go func() {
+			defer close(tsDone)
+			tsRes, tsErr = runTSSDKLoad(clientEndpoints, clientUser, clientPass, *workersFlag, numBenchKeys, *durationFlag, *retriesFlag, &successfulOps, &failedOps)
+		}()
+	} else {
+		// Background binary/SSE Watch subscriber exercising real-time SDK event delivery
+		watchWg.Add(1)
+		go func() {
+			defer watchWg.Done()
+			wch := cli.Watch(watchCtx, "bench-key-", client.WithPrefix(true))
+			for resp := range wch {
+				if resp.Err == nil && resp.Event.Key != "" {
+					watchEventsReceived.Add(1)
 				}
 			}
-		}(w)
+		}()
+
+		wg.Add(*workersFlag)
+		for w := 0; w < *workersFlag; w++ {
+			go func(workerID int) {
+				defer wg.Done()
+				opIndex := 0
+				var localLats []time.Duration
+
+				for {
+					select {
+					case <-stopLoadCh:
+						latMu.Lock()
+						latencies = append(latencies, localLats...)
+						latMu.Unlock()
+						return
+					default:
+					}
+
+					opIndex++
+					keyIdx := (workerID*10 + opIndex) % numBenchKeys
+					key := fmt.Sprintf("bench-key-%d", keyIdx)
+					sample := (opIndex + workerID) % 20 == 0
+					var t0 time.Time
+					if sample {
+						t0 = time.Now()
+					}
+
+					switch opIndex % 40 {
+					case 0:
+						// OCC Update
+						_, err := cli.Update(ctx, key, func(c *client.KeyValue) (string, error) {
+							if c == nil {
+								return "1", nil
+							}
+							return c.Value + "+", nil
+						}, client.WithMaxRetries(5), client.WithOCCBackoff(1*time.Millisecond))
+						recordOp(workerID, "UPDATE", key, err)
+
+					case 1, 21:
+						// Put
+						_, err := cli.Put(ctx, key, fmt.Sprintf("v-%d-%d", workerID, opIndex))
+						recordOp(workerID, "PUT", key, err)
+
+					case 2:
+						// BatchPut on ephemeral keys (keeps seeded keys untouched for integrity check)
+						_, err := cli.BatchPut(ctx, []client.BatchPutItem{
+							{Key: fmt.Sprintf("ephem-w%d-a", workerID), Value: fmt.Sprintf("v-%d", opIndex)},
+							{Key: fmt.Sprintf("ephem-w%d-b", workerID), Value: fmt.Sprintf("v-%d", opIndex)},
+						})
+						recordOp(workerID, "BATCH_PUT", fmt.Sprintf("ephem-w%d-a", workerID), err)
+
+					case 3:
+						// Delete ephemeral key
+						ephemKey := fmt.Sprintf("ephem-w%d-a", workerID)
+						_, err := cli.Delete(ctx, ephemKey)
+						if errors.Is(err, client.ErrKeyNotFound) {
+							err = nil
+						}
+						recordOp(workerID, "DELETE", ephemKey, err)
+
+					case 4:
+						// PrefixScan on bounded per-worker ephemeral prefix
+						_, err := cli.PrefixScan(ctx, fmt.Sprintf("ephem-w%d-", workerID))
+						recordOp(workerID, "SCAN", fmt.Sprintf("ephem-w%d-", workerID), err)
+
+					case 5, 25:
+						// BatchGet (4 stale keys in 1 KRP1 OpBatch frame)
+						_, err := cli.BatchGet(ctx, []string{
+							fmt.Sprintf("bench-key-%d", keyIdx),
+							fmt.Sprintf("bench-key-%d", (keyIdx+1)%numBenchKeys),
+							fmt.Sprintf("bench-key-%d", (keyIdx+2)%numBenchKeys),
+							fmt.Sprintf("bench-key-%d", (keyIdx+3)%numBenchKeys),
+						}, client.WithStale(true))
+						recordOp(workerID, "BATCH_GET", key, err)
+
+					case 6, 7, 26, 27:
+						// Linearizable Get
+						_, err := cli.Get(ctx, key)
+						recordOp(workerID, "GET_LINEAR", key, err)
+
+					default:
+						// Stale Get
+						_, err := cli.Get(ctx, key, client.WithStale(true))
+						recordOp(workerID, "GET_STALE", key, err)
+					}
+
+					if sample {
+						localLats = append(localLats, time.Since(t0))
+					}
+				}
+			}(w)
+		}
 	}
 
 	// Live single-line progress bar + live stats + per-node status.
@@ -1470,15 +1690,50 @@ func main() {
 		}()
 	}
 
-	time.Sleep(*durationFlag)
-	// Stop Chaos Monkey first so in-flight crash/reboot cycles finish while workers are still writing
-	close(stopChaosCh)
-	chaosWg.Wait()
-	close(stopLoadCh)
-	wg.Wait()
+	if sdkMode == "ts" {
+		<-tsDone
+		close(stopChaosCh)
+		chaosWg.Wait()
+	} else {
+		time.Sleep(*durationFlag)
+		// Stop Chaos Monkey first so in-flight crash/reboot cycles finish while workers are still writing
+		close(stopChaosCh)
+		chaosWg.Wait()
+		close(stopLoadCh)
+		wg.Wait()
+		cancelWatch()
+		watchWg.Wait()
+	}
 	if !verbose {
 		close(stopProgress)
 		progressWg.Wait()
+	}
+	if sdkMode == "ts" {
+		if tsErr != nil {
+			fmt.Printf("Error running TypeScript SDK driver: %v\n", tsErr)
+			os.Exit(1)
+		}
+		if tsRes != nil {
+			totalAttempts.Store(tsRes.TotalAttempts)
+			successfulOps.Store(tsRes.SuccessfulOps)
+			failedOps.Store(tsRes.FailedOps)
+			putsCompleted.Store(tsRes.Puts)
+			updatesCompleted.Store(tsRes.Updates)
+			linearGetsDone.Store(tsRes.LinearGets)
+			staleGetsDone.Store(tsRes.StaleGets)
+			batchGetsDone.Store(tsRes.BatchGets)
+			batchPutsDone.Store(tsRes.BatchPuts)
+			deletesCompleted.Store(tsRes.Deletes)
+			scansCompleted.Store(tsRes.Scans)
+			watchEventsReceived.Store(tsRes.WatchEvents)
+			errNoLeader.Store(tsRes.ErrNoLeader)
+			errNetworkDrop.Store(tsRes.ErrNetwork)
+			errOCCConflict.Store(tsRes.ErrOCC)
+			errOther.Store(tsRes.ErrOther)
+			for _, ns := range tsRes.LatenciesNs {
+				latencies = append(latencies, time.Duration(ns))
+			}
+		}
 	}
 
 	// Heal network mesh completely
@@ -1493,13 +1748,21 @@ func main() {
 				peers[j] = addrs[j]
 			}
 		}
-		tr := &harnessTransport{fromID: victim, fromAddr: addrs[victim], net: net}
+		var tr transport.Transport
+		if useRealNet {
+			tc := transport.NewClient(300 * time.Millisecond)
+			tcpClients = append(tcpClients, tc)
+			tr = &faultInjectTransport{fromID: victim, net: net, inner: tc}
+		} else {
+			tr = &harnessTransport{fromID: victim, fromAddr: addrs[victim], net: net}
+		}
 		cfg := raft.ServerConfig{
-			ID:        victim,
-			Addr:      addrs[victim],
-			Peers:     peers,
-			Storage:   stores[victim],
-			Transport: tr,
+			ID:                victim,
+			Addr:              addrs[victim],
+			Peers:             peers,
+			Storage:           stores[victim],
+			Transport:         tr,
+			SnapshotThreshold: *snapThresholdFlag,
 		}
 		if newRS, err := raft.NewRaftServer(cfg); err == nil {
 			nodesMu.Lock()
@@ -1515,6 +1778,10 @@ func main() {
 			nodeHandlers[victim].SetDown(false)
 			nodeWireBackends[victim].SetServer(newRS)
 			nodeWireBackends[victim].SetDown(false)
+			if rpcH := raftRPCHandlers[victim]; rpcH != nil {
+				rpcH.SetHandler(newRS)
+				rpcH.SetDown(false)
+			}
 		}
 	}
 	crashedNodes = make(map[int]bool)
@@ -1561,8 +1828,8 @@ func main() {
 	}
 
 	// Extended metrics aggregation
-	writesCompleted := putsCompleted.Load() + updatesCompleted.Load()
-	readsCompleted := linearGetsDone.Load() + staleGetsDone.Load()
+	writesCompleted := putsCompleted.Load() + updatesCompleted.Load() + batchPutsDone.Load() + deletesCompleted.Load()
+	readsCompleted := linearGetsDone.Load() + staleGetsDone.Load() + batchGetsDone.Load() + scansCompleted.Load()
 	writesPerSec := float64(writesCompleted) / elapsed.Seconds()
 	readsPerSec := float64(readsCompleted) / elapsed.Seconds()
 
@@ -1614,7 +1881,13 @@ func main() {
 	transitionsMu.Unlock()
 
 	retryAmp := 1.0
-	if cStats.TotalOperations > 0 {
+	absorbed := cStats.AbsorbedFailures
+	if sdkMode == "ts" && tsRes != nil {
+		if tsRes.TotalAttempts > 0 && tsRes.RawAttempts > 0 {
+			retryAmp = float64(tsRes.RawAttempts) / float64(tsRes.TotalAttempts)
+		}
+		absorbed = tsRes.AbsorbedFailures
+	} else if cStats.TotalOperations > 0 {
 		retryAmp = float64(cStats.RawHTTPAttempts) / float64(cStats.TotalOperations)
 	}
 
@@ -1639,6 +1912,12 @@ func main() {
 	fmt.Printf("  Ops Breakdown   PUT: %s | UPDATE: %s | GET(L): %s | GET(S): %s\n",
 		formatComma(putsCompleted.Load()), formatComma(updatesCompleted.Load()),
 		formatComma(linearGetsDone.Load()), formatComma(staleGetsDone.Load()))
+	if batchGetsDone.Load() > 0 || batchPutsDone.Load() > 0 || deletesCompleted.Load() > 0 || scansCompleted.Load() > 0 || watchEventsReceived.Load() > 0 {
+		fmt.Printf("  Extended SDK    BGET: %s | BPUT: %s | DEL: %s | SCAN: %s | WATCH: %s ev\n",
+			formatComma(batchGetsDone.Load()), formatComma(batchPutsDone.Load()),
+			formatComma(deletesCompleted.Load()), formatComma(scansCompleted.Load()),
+			formatComma(watchEventsReceived.Load()))
+	}
 	fmt.Printf("  Data Integrity  %s / %s keys intact (seeded: %s)  [%s]\n",
 		formatCommaInt(intactKeys), formatCommaInt(numBenchKeys), formatCommaInt(seededKeys), integrityTag)
 	fmt.Printf("  Latency         p50: %s | p95: %s | p99: %s | commit: %s | apply: %s\n",
@@ -1653,7 +1932,7 @@ func main() {
 	}
 	fmt.Printf("  Chaos & HA      strikes: %s | elections: %d (avg %s) | reboots: %d (%s entries) | retries: %.2fx (%s absorbed)\n",
 		formatComma(atomic.LoadUint64(&chaosStrikes)), numTrans, formatDuration(avgElection),
-		numCatchups, formatComma(totalCaughtUp), retryAmp, formatComma(cStats.AbsorbedFailures))
+		numCatchups, formatComma(totalCaughtUp), retryAmp, formatComma(absorbed))
 
 	if numCatchups > 0 {
 		fmt.Printf("\n  Recovery Catch-up:\n")
