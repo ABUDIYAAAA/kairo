@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/ABUDIYAAAA/kairo/internal/wire"
 )
 
 // Watch monitors real-time mutations to a key or key prefix and delivers them over a channel.
@@ -35,6 +37,142 @@ func (c *Client) Watch(ctx context.Context, key string, opts ...WatchOption) <-c
 	return ch
 }
 
+func wireEventTypeToClient(t byte) WatchEventType {
+	switch t {
+	case wire.WatchEventPut:
+		return WatchPut
+	case wire.WatchEventDelete:
+		return WatchDelete
+	case wire.WatchEventProgress:
+		return WatchProgress
+	default:
+		return WatchError
+	}
+}
+
+func (c *Client) runBinaryWatchStream(
+	streamCtx context.Context,
+	key string,
+	opts WatchOptions,
+	lastSeenRev *uint64,
+	ch chan<- WatchResponse,
+) (fallbackHTTP bool) {
+	for {
+		if streamCtx.Err() != nil {
+			return false
+		}
+
+		wid, bc, wch, st, err := c.binPool.openWatch(streamCtx, key, opts.Prefix, opts.ProgressNotify, *lastSeenRev)
+		if errors.Is(err, errNotBinaryServer) {
+			return true
+		}
+		if st == wire.StatusUnauthorized {
+			select {
+			case ch <- WatchResponse{Err: fmt.Errorf("kairo: authentication failed: %v", err)}:
+			case <-streamCtx.Done():
+			}
+			return false
+		}
+		if st == wire.StatusCompacted {
+			if opts.AutoResync {
+				if resyncErr := c.resyncWatch(streamCtx, key, opts, ch, lastSeenRev); resyncErr != nil {
+					select {
+					case ch <- WatchResponse{Err: fmt.Errorf("kairo: auto-resync failed: %w", resyncErr)}:
+					case <-streamCtx.Done():
+					}
+					return false
+				}
+				continue
+			}
+			select {
+			case ch <- WatchResponse{Err: ErrCompacted}:
+			case <-streamCtx.Done():
+			}
+			return false
+		}
+		if err != nil || st != wire.StatusOK {
+			backoff := 200 * time.Millisecond
+			if st == wire.StatusMaxWatchers {
+				backoff = 200 * time.Millisecond
+			}
+			if c.sleep(streamCtx, backoff) != nil {
+				return false
+			}
+			continue
+		}
+
+		// Consume binary watch events until disconnect, cancellation, or error
+		streamBroken := false
+		slowConsumer := false
+		for !streamBroken {
+			select {
+			case <-streamCtx.Done():
+				bc.unregisterWatch(wid)
+				_, _, _ = bc.call(context.Background(), wire.OpUnwatch, wire.EncodeWatchID(wid), 500*time.Millisecond)
+				return false
+			case wev, ok := <-wch:
+				if !ok {
+					streamBroken = true
+					break
+				}
+				ev := WatchEvent{
+					Type:        wireEventTypeToClient(wev.EventType),
+					Key:         wev.Key,
+					Value:       wev.Value,
+					PrevValue:   wev.PrevValue,
+					Version:     wev.Version,
+					ModRevision: wev.ModRevision,
+				}
+				if ev.Type == WatchProgress {
+					if ev.ModRevision > *lastSeenRev {
+						*lastSeenRev = ev.ModRevision
+					}
+					if !opts.ProgressNotify {
+						continue
+					}
+				} else if ev.Type == WatchError {
+					slowConsumer = true
+					streamBroken = true
+					break
+				} else if ev.ModRevision > *lastSeenRev {
+					*lastSeenRev = ev.ModRevision
+				}
+
+				select {
+				case ch <- WatchResponse{Event: ev}:
+				case <-streamCtx.Done():
+					bc.unregisterWatch(wid)
+					_, _, _ = bc.call(context.Background(), wire.OpUnwatch, wire.EncodeWatchID(wid), 500*time.Millisecond)
+					return false
+				}
+			}
+		}
+
+		bc.unregisterWatch(wid)
+		if slowConsumer {
+			if opts.AutoResync {
+				if resyncErr := c.resyncWatch(streamCtx, key, opts, ch, lastSeenRev); resyncErr != nil {
+					select {
+					case ch <- WatchResponse{Err: fmt.Errorf("kairo: auto-resync failed: %w", resyncErr)}:
+					case <-streamCtx.Done():
+					}
+					return false
+				}
+				continue
+			}
+			select {
+			case ch <- WatchResponse{Err: ErrSlowConsumer}:
+			case <-streamCtx.Done():
+			}
+			return false
+		}
+
+		if c.sleep(streamCtx, 100*time.Millisecond) != nil {
+			return false
+		}
+	}
+}
+
 func (c *Client) runWatchStream(
 	ctx context.Context,
 	key string,
@@ -43,15 +181,7 @@ func (c *Client) runWatchStream(
 ) {
 	defer close(ch)
 
-	if c.pool == nil {
-		select {
-		case ch <- WatchResponse{Err: ErrHTTPNotConfigured}:
-		case <-ctx.Done():
-		}
-		return
-	}
-
-	// Combine caller's ctx with client closeCh so closing client terminates active HTTP connections immediately
+	// Combine caller's ctx with client closeCh so closing client terminates active connections immediately
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
 
@@ -64,6 +194,20 @@ func (c *Client) runWatchStream(
 	}()
 
 	lastSeenRev := opts.SinceRevision
+
+	if c.useBinary() {
+		if !c.runBinaryWatchStream(streamCtx, key, opts, &lastSeenRev, ch) {
+			return
+		}
+	}
+
+	if c.pool == nil {
+		select {
+		case ch <- WatchResponse{Err: ErrHTTPNotConfigured}:
+		case <-ctx.Done():
+		}
+		return
+	}
 
 	for {
 		if streamCtx.Err() != nil {

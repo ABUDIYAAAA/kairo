@@ -352,6 +352,130 @@ func (c *Client) Update(
 	return nil, ErrMaxRetriesExceeded
 }
 
+// BatchPutItem describes one key-value write inside a BatchPut request.
+type BatchPutItem struct {
+	Key             string
+	Value           string
+	ExpectedVersion *uint64
+}
+
+// BatchGet retrieves multiple keys in a single multiplexed KRP1 OpBatch frame (falling back to HTTP if needed).
+// Missing keys are returned as nil entries at their corresponding index.
+func (c *Client) BatchGet(ctx context.Context, keys []string, opts ...GetOption) ([]*KeyValue, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	var options GetOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+
+	if c.useBinary() {
+		reqs := make([]wire.BatchSubReq, len(keys))
+		for i, k := range keys {
+			if k == "" {
+				return nil, errors.New("kairo: key cannot be empty")
+			}
+			reqs[i] = wire.BatchSubReq{
+				OpCode:  wire.OpGet,
+				Payload: wire.EncodeGetReq(k, options.Stale),
+			}
+		}
+		st, resp, err := c.binPool.do(ctx, wire.OpBatch, wire.EncodeBatchReq(reqs))
+		if err == nil {
+			if st != wire.StatusOK {
+				return nil, fmt.Errorf("kairo: BatchGet failed (status=%d): %s", st, string(resp))
+			}
+			subResps, decErr := wire.DecodeBatchResp(resp)
+			if decErr != nil {
+				return nil, decErr
+			}
+			out := make([]*KeyValue, len(subResps))
+			for i, sr := range subResps {
+				if sr.Status == wire.StatusNotFound {
+					out[i] = nil
+					continue
+				}
+				kv, kvErr := decodeBinaryKV(keys[i], sr.Status, sr.Payload)
+				if kvErr != nil {
+					return nil, kvErr
+				}
+				out[i] = kv
+			}
+			return out, nil
+		}
+		if !errors.Is(err, errNotBinaryServer) {
+			return nil, err
+		}
+	}
+
+	out := make([]*KeyValue, len(keys))
+	for i, k := range keys {
+		kv, err := c.Get(ctx, k, opts...)
+		if err != nil {
+			if errors.Is(err, ErrKeyNotFound) {
+				out[i] = nil
+				continue
+			}
+			return nil, err
+		}
+		out[i] = kv
+	}
+	return out, nil
+}
+
+// BatchPut writes multiple key-value pairs in a single multiplexed KRP1 OpBatch frame (falling back to HTTP if needed).
+func (c *Client) BatchPut(ctx context.Context, items []BatchPutItem) ([]*KeyValue, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+
+	if c.useBinary() {
+		reqs := make([]wire.BatchSubReq, len(items))
+		for i, it := range items {
+			if it.Key == "" {
+				return nil, errors.New("kairo: key cannot be empty")
+			}
+			reqs[i] = wire.BatchSubReq{
+				OpCode:  wire.OpPut,
+				Payload: wire.EncodePutReq(it.Key, it.Value, it.ExpectedVersion),
+			}
+		}
+		st, resp, err := c.binPool.do(ctx, wire.OpBatch, wire.EncodeBatchReq(reqs))
+		if err == nil {
+			if st != wire.StatusOK {
+				return nil, fmt.Errorf("kairo: BatchPut failed (status=%d): %s", st, string(resp))
+			}
+			subResps, decErr := wire.DecodeBatchResp(resp)
+			if decErr != nil {
+				return nil, decErr
+			}
+			out := make([]*KeyValue, len(subResps))
+			for i, sr := range subResps {
+				kv, kvErr := decodeBinaryKV(items[i].Key, sr.Status, sr.Payload)
+				if kvErr != nil {
+					return nil, kvErr
+				}
+				out[i] = kv
+			}
+			return out, nil
+		}
+		if !errors.Is(err, errNotBinaryServer) {
+			return nil, err
+		}
+	}
+
+	out := make([]*KeyValue, len(items))
+	for i, it := range items {
+		kv, err := c.putInternal(ctx, it.Key, it.Value, it.ExpectedVersion)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = kv
+	}
+	return out, nil
+}
+
 func extractError(body []byte) (code, msg string) {
 	var errResp struct {
 		Code  string `json:"code"`

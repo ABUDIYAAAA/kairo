@@ -163,3 +163,64 @@ func TestWireServer_SlowGetDoesNotBlockMultiplexedPing(t *testing.T) {
 		t.Fatalf("expected GET #10 after unblock; got reqID=%d st=%d err=%v", reqID, respSt, err)
 	}
 }
+
+func TestWireServer_BatchAndRedirect(t *testing.T) {
+	backend := &fakeKVBackend{data: make(map[string]state.Item)}
+	authMgr := auth.NewStaticManager("u", "p")
+
+	srv, err := NewServer("127.0.0.1:0", backend, authMgr)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", srv.Addr())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+
+	bw := bufio.NewWriter(conn)
+	br := bufio.NewReader(conn)
+
+	_ = WriteHandshake(bw, "u", "p")
+	_ = bw.Flush()
+	if st, _, err := ReadHandshakeReply(br); err != nil || st != StatusOK {
+		t.Fatalf("handshake failed: st=%d err=%v", st, err)
+	}
+
+	// OpBatch: 2 PUTs + 2 GETs in a single frame
+	batchReq := EncodeBatchReq([]BatchSubReq{
+		{OpCode: OpPut, Payload: EncodePutReq("b1", "v1", nil)},
+		{OpCode: OpPut, Payload: EncodePutReq("b2", "v2", nil)},
+		{OpCode: OpGet, Payload: EncodeGetReq("b1", false)},
+		{OpCode: OpGet, Payload: EncodeGetReq("missing", false)},
+	})
+	if err := WriteFrame(bw, 42, OpBatch, batchReq); err != nil {
+		t.Fatalf("WriteFrame BATCH: %v", err)
+	}
+	_ = bw.Flush()
+
+	reqID, respSt, payload, err := ReadFrame(br)
+	if err != nil || reqID != 42 || respSt != StatusOK {
+		t.Fatalf("BATCH reply failed: reqID=%d st=%d err=%v", reqID, respSt, err)
+	}
+	subResps, err := DecodeBatchResp(payload)
+	if err != nil || len(subResps) != 4 {
+		t.Fatalf("DecodeBatchResp: len=%d err=%v", len(subResps), err)
+	}
+	if subResps[0].Status != StatusOK || subResps[1].Status != StatusOK || subResps[2].Status != StatusOK || subResps[3].Status != StatusNotFound {
+		t.Fatalf("unexpected sub-statuses: %+v", subResps)
+	}
+	val, _, _, err := DecodeItemResp(subResps[2].Payload)
+	if err != nil || val != "v1" {
+		t.Fatalf("unexpected batch GET value: %q err=%v", val, err)
+	}
+
+	// Verify Redirect codec round-trip
+	redir := EncodeRedirect(2, "127.0.0.1:9002")
+	lid, laddr, ok := DecodeRedirect(redir)
+	if !ok || lid != 2 || laddr != "127.0.0.1:9002" {
+		t.Fatalf("DecodeRedirect mismatch: ok=%v id=%d addr=%q", ok, lid, laddr)
+	}
+}

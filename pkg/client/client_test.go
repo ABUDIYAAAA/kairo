@@ -945,11 +945,12 @@ func TestClientBinaryOnly_NoNilPoolPanicAndCtxCancel(t *testing.T) {
 		t.Fatalf("expected context.Canceled from binary PrefixScan, got %v", err)
 	}
 
-	// Watch must emit ErrHTTPNotConfigured instead of panicking
-	ch := cli.Watch(context.Background(), "k")
-	resp, ok := <-ch
-	if !ok || !errors.Is(resp.Err, ErrHTTPNotConfigured) {
-		t.Fatalf("expected ErrHTTPNotConfigured from Watch, got ok=%v err=%v", ok, resp.Err)
+	// Watch now runs over binary KRP1; with a cancelled context it must close cleanly without panicking
+	wctx, wcancel := context.WithCancel(context.Background())
+	wcancel()
+	ch := cli.Watch(wctx, "k")
+	if _, ok := <-ch; ok {
+		t.Fatalf("expected Watch channel to close cleanly on cancelled context")
 	}
 
 	// Cancelled context on binary Get must return context.Canceled immediately and track stats

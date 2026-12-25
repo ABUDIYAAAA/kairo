@@ -30,18 +30,22 @@ import {
 import { WatchStream } from './watch.js';
 import {
   BinaryTransport,
+  decodeBatchResp,
   decodeBinaryStatusError,
   decodeItemResp,
   decodeScanResp,
+  encodeBatchReq,
   encodeDeleteReq,
   encodeGetReq,
   encodePutReq,
   encodeScanReq,
   NotBinaryServerError,
+  OP_BATCH,
   OP_DELETE,
   OP_GET,
   OP_PUT,
   OP_SCAN_PREFIX,
+  STATUS_NOT_FOUND,
   STATUS_OK,
 } from './wire.js';
 
@@ -207,6 +211,102 @@ export class KairoClient implements Disposable {
       throw new BadRequestError('kairo: expectedVersion must be a non-negative integer');
     }
     return this.putInternal(key, newValue, expectedVersion, options);
+  }
+
+  /**
+   * Retrieves multiple keys in a single multiplexed KRP1 `OpBatch` frame (falling back to HTTP if needed).
+   * Missing keys are returned as `null` at their corresponding index.
+   */
+  async batchGet(keys: string[], options?: GetOptions): Promise<Array<KeyValue | null>> {
+    if (keys.length === 0) {
+      return [];
+    }
+    for (const k of keys) {
+      if (!k) {
+        throw new BadRequestError('kairo: key cannot be empty');
+      }
+    }
+
+    if (this.binaryTransport?.isAvailable()) {
+      try {
+        const subReqs = keys.map((k) => ({
+          opCode: OP_GET,
+          payload: encodeGetReq(k, Boolean(options?.stale)),
+        }));
+        const res = await this.binaryTransport.do(OP_BATCH, encodeBatchReq(subReqs), options);
+        if (res.status !== STATUS_OK) {
+          throw decodeBinaryStatusError(keys[0]!, res.status, res.payload);
+        }
+        const subResps = decodeBatchResp(res.payload);
+        return subResps.map((sr, i) => {
+          if (sr.status === STATUS_NOT_FOUND) {
+            return null;
+          }
+          if (sr.status === STATUS_OK) {
+            return decodeItemResp(keys[i]!, sr.payload);
+          }
+          throw decodeBinaryStatusError(keys[i]!, sr.status, sr.payload);
+        });
+      } catch (err) {
+        if (!(err instanceof NotBinaryServerError)) {
+          throw err;
+        }
+      }
+    }
+
+    return Promise.all(keys.map((k) => this.getOrNull(k, options)));
+  }
+
+  /**
+   * Writes multiple key-value items in a single multiplexed KRP1 `OpBatch` frame (falling back to HTTP if needed).
+   */
+  async batchPut(
+    items: Array<{ key: string; value: string; expectedVersion?: number }>,
+    options?: RequestOptions,
+  ): Promise<KeyValue[]> {
+    if (items.length === 0) {
+      return [];
+    }
+    for (const it of items) {
+      if (!it.key) {
+        throw new BadRequestError('kairo: key cannot be empty');
+      }
+    }
+
+    if (this.binaryTransport?.isAvailable()) {
+      try {
+        const subReqs = items.map((it) => ({
+          opCode: OP_PUT,
+          payload: encodePutReq(it.key, it.value, it.expectedVersion),
+        }));
+        const res = await this.binaryTransport.do(OP_BATCH, encodeBatchReq(subReqs), options);
+        if (res.status !== STATUS_OK) {
+          throw decodeBinaryStatusError(items[0]!.key, res.status, res.payload);
+        }
+        const subResps = decodeBatchResp(res.payload);
+        return subResps.map((sr, i) => {
+          if (sr.status === STATUS_OK) {
+            return decodeItemResp(items[i]!.key, sr.payload);
+          }
+          throw decodeBinaryStatusError(
+            items[i]!.key,
+            sr.status,
+            sr.payload,
+            items[i]!.expectedVersion,
+          );
+        });
+      } catch (err) {
+        if (!(err instanceof NotBinaryServerError)) {
+          throw err;
+        }
+      }
+    }
+
+    const out: KeyValue[] = [];
+    for (const it of items) {
+      out.push(await this.putInternal(it.key, it.value, it.expectedVersion, options));
+    }
+    return out;
   }
 
   /**

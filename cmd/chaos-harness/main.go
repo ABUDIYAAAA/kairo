@@ -12,10 +12,13 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/ABUDIYAAAA/kairo/internal/api"
 	"github.com/ABUDIYAAAA/kairo/internal/auth"
@@ -54,7 +57,7 @@ func classifyError(err error) string {
 	if errors.Is(err, client.ErrVersionMismatch) || errors.Is(err, client.ErrMaxRetriesExceeded) || strings.Contains(errStr, "version mismatch") || strings.Contains(errStr, "conflict") {
 		return "OCC Version Conflict"
 	}
-	if errors.Is(err, client.ErrNoHealthyEndpoints) || errors.Is(err, context.DeadlineExceeded) || strings.Contains(errStr, "deadline exceeded") || strings.Contains(errStr, "timeout") || strings.Contains(errStr, "connection refused") || strings.Contains(errStr, "reset") || strings.Contains(errStr, "unreachable") || strings.Contains(errStr, "partitioned") {
+	if errors.Is(err, client.ErrNoHealthyEndpoints) || errors.Is(err, context.DeadlineExceeded) || strings.Contains(errStr, "deadline exceeded") || strings.Contains(errStr, "timeout") || strings.Contains(errStr, "timed out") || strings.Contains(errStr, "connection refused") || strings.Contains(errStr, "reset") || strings.Contains(errStr, "unreachable") || strings.Contains(errStr, "partitioned") {
 		return "Network Partition / Timeout"
 	}
 	return "Other Transient Error"
@@ -566,6 +569,37 @@ type catchupEvent struct {
 	CatchupDuration time.Duration
 	AppliedBefore   uint64
 	AppliedAfter    uint64
+}
+
+type winsize struct {
+	Row    uint16
+	Col    uint16
+	Xpixel uint16
+	Ypixel uint16
+}
+
+func isStdoutTTY() bool {
+	fi, err := os.Stdout.Stat()
+	return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
+}
+
+func terminalWidth() int {
+	var ws winsize
+	_, _, errno := syscall.Syscall(
+		syscall.SYS_IOCTL,
+		os.Stdout.Fd(),
+		uintptr(syscall.TIOCGWINSZ),
+		uintptr(unsafe.Pointer(&ws)),
+	)
+	if errno == 0 && ws.Col > 0 {
+		return int(ws.Col)
+	}
+	if cols := os.Getenv("COLUMNS"); cols != "" {
+		if n, err := strconv.Atoi(cols); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 80
 }
 
 func main() {
@@ -1340,12 +1374,19 @@ func main() {
 		}(w)
 	}
 
-	// Live single-line progress bar + live stats + per-node status (plain \r overwrite, <=78 cols so it never wraps)
-	var lastProgressLen int
-	renderProgress := func(now time.Time) {
+	// Live single-line progress bar + live stats + per-node status.
+	// Uses ANSI \r\033[2K and live terminal width truncation so it never wraps onto multiple lines.
+	stdoutTTY := isStdoutTTY()
+	var lastNonTTYPrint time.Time
+	renderProgress := func(now time.Time, final bool) {
 		if verbose {
 			return
 		}
+		if !stdoutTTY && !final && !lastNonTTYPrint.IsZero() && now.Sub(lastNonTTYPrint) < time.Second {
+			return
+		}
+		lastNonTTYPrint = now
+
 		el := now.Sub(benchStart)
 		pct := float64(el) / float64(*durationFlag)
 		if pct > 1.0 {
@@ -1394,12 +1435,16 @@ func main() {
 		line := fmt.Sprintf("[%s] %3.0f%% %.0fs/%.0fs | %s/s | %s ok | %s err | %s",
 			bar, pct*100, el.Seconds(), durationFlag.Seconds(),
 			formatCommaFloat(opsSec, 0), formatComma(okOps), formatComma(errOps), ns.String())
-		pad := ""
-		if len(line) < lastProgressLen {
-			pad = strings.Repeat(" ", lastProgressLen-len(line))
+
+		if stdoutTTY {
+			maxCols := terminalWidth() - 1
+			if maxCols > 3 && len(line) > maxCols {
+				line = line[:maxCols-3] + "..."
+			}
+			fmt.Printf("\r\033[2K%s", line)
+		} else {
+			fmt.Printf("%s\n", line)
 		}
-		lastProgressLen = len(line)
-		fmt.Printf("\r%s%s", line, pad)
 	}
 
 	stopProgress := make(chan struct{})
@@ -1413,11 +1458,13 @@ func main() {
 			for {
 				select {
 				case <-stopProgress:
-					renderProgress(time.Now())
-					fmt.Println()
+					renderProgress(time.Now(), true)
+					if stdoutTTY {
+						fmt.Println()
+					}
 					return
 				case now := <-t.C:
-					renderProgress(now)
+					renderProgress(now, false)
 				}
 			}
 		}()

@@ -2,10 +2,13 @@ package wire
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/ABUDIYAAAA/kairo/internal/auth"
 	"github.com/ABUDIYAAAA/kairo/internal/raft"
@@ -14,13 +17,27 @@ import (
 
 const (
 	tcpBufSize   = 256 * 1024
-	writeChanCap = 2048
+	writeChanCap = 4096
 )
 
 type outFrame struct {
 	reqID   uint64
 	status  byte
 	payload []byte
+	// Zero-alloc fast path for StatusOK item responses (avoids EncodeItemResp allocation)
+	hasItem     bool
+	itemVal     string
+	itemVer     uint64
+	itemModRev  uint64
+}
+
+type watchBackend interface {
+	Watch(ctx context.Context, key string, prefix bool, sinceRev uint64) (<-chan state.WatchEvent, []state.WatchEvent, func(), error)
+	Revision() uint64
+}
+
+type peerAddrBackend interface {
+	ClientPeers() map[int]string
 }
 
 // KVBackend defines the narrow seam required by the binary TCP wire server.
@@ -169,6 +186,13 @@ func (s *Server) serveConn(c net.Conn) {
 	writeCh := make(chan outFrame, writeChanCap)
 	connDone := make(chan struct{})
 
+	writeOne := func(f outFrame) error {
+		if f.hasItem {
+			return WriteItemFrame(bw, f.reqID, f.itemVal, f.itemVer, f.itemModRev)
+		}
+		return WriteFrame(bw, f.reqID, f.status, f.payload)
+	}
+
 	var writerWG sync.WaitGroup
 	writerWG.Add(1)
 	go func() {
@@ -178,7 +202,7 @@ func (s *Server) serveConn(c net.Conn) {
 			case <-connDone:
 				return
 			case f := <-writeCh:
-				if err := WriteFrame(bw, f.reqID, f.status, f.payload); err != nil {
+				if err := writeOne(f); err != nil {
 					_ = c.Close()
 					return
 				}
@@ -186,7 +210,7 @@ func (s *Server) serveConn(c net.Conn) {
 				for i := 0; i < 128; i++ {
 					select {
 					case nf := <-writeCh:
-						if err := WriteFrame(bw, nf.reqID, nf.status, nf.payload); err != nil {
+						if err := writeOne(nf); err != nil {
 							_ = c.Close()
 							return
 						}
@@ -202,14 +226,31 @@ func (s *Server) serveConn(c net.Conn) {
 		}
 	}()
 
-	var handlerWG sync.WaitGroup
+	var (
+		watchSeq   atomic.Uint64
+		watchesMu  sync.Mutex
+		watches    = make(map[uint64]context.CancelFunc)
+		handlerWG  sync.WaitGroup
+		scratch    = make([]byte, 0, 512)
+	)
+
+	stopAllWatches := func() {
+		watchesMu.Lock()
+		for id, cancel := range watches {
+			cancel()
+			delete(watches, id)
+		}
+		watchesMu.Unlock()
+	}
+
 	for {
-		reqID, opCode, payload, err := ReadFrame(br)
+		reqID, opCode, payload, nextScratch, err := ReadFrameInto(br, scratch)
+		scratch = nextScratch
 		if err != nil {
 			break
 		}
 
-		// Ultra-fast inline path for Ping and zero-RTT Leader Lease GET / stale GET (zero goroutine spawn!)
+		// Ultra-fast inline path for Ping and zero-RTT Leader Lease GET / stale GET (zero goroutine spawn, zero resp alloc!)
 		if opCode == OpPing {
 			select {
 			case writeCh <- outFrame{reqID: reqID, status: StatusOK}:
@@ -228,21 +269,72 @@ func (s *Server) serveConn(c net.Conn) {
 			}
 			if stale {
 				item, getErr := s.rs.Get(key)
-				st, respPayload := encodeItemOrErr(item, getErr)
-				select {
-				case writeCh <- outFrame{reqID: reqID, status: st, payload: respPayload}:
-				case <-connDone:
+				if getErr == nil {
+					select {
+					case writeCh <- outFrame{reqID: reqID, status: StatusOK, hasItem: true, itemVal: item.Value, itemVer: item.Version, itemModRev: item.ModRevision}:
+					case <-connDone:
+					}
+				} else {
+					st, respPayload := s.encodeItemOrErr(item, getErr)
+					select {
+					case writeCh <- outFrame{reqID: reqID, status: st, payload: respPayload}:
+					case <-connDone:
+					}
 				}
 				continue
 			}
 			if item, ok, getErr := s.rs.TryFastLinearizableGet(key); ok {
-				st, respPayload := encodeItemOrErr(item, getErr)
+				if getErr == nil {
+					select {
+					case writeCh <- outFrame{reqID: reqID, status: StatusOK, hasItem: true, itemVal: item.Value, itemVer: item.Version, itemModRev: item.ModRevision}:
+					case <-connDone:
+					}
+				} else {
+					st, respPayload := s.encodeItemOrErr(item, getErr)
+					select {
+					case writeCh <- outFrame{reqID: reqID, status: st, payload: respPayload}:
+					case <-connDone:
+					}
+				}
+				continue
+			}
+		}
+
+		// Copy payload off reusable scratch buffer before handing to a goroutine
+		var dataCopy []byte
+		if len(payload) > 0 {
+			dataCopy = make([]byte, len(payload))
+			copy(dataCopy, payload)
+		}
+
+		if opCode == OpWatch {
+			handlerWG.Add(1)
+			go func(id uint64, data []byte) {
+				defer handlerWG.Done()
+				s.handleWatch(id, data, writeCh, connDone, &watchSeq, &watchesMu, watches)
+			}(reqID, dataCopy)
+			continue
+		}
+		if opCode == OpUnwatch {
+			wid, decErr := DecodeWatchID(dataCopy)
+			if decErr != nil {
 				select {
-				case writeCh <- outFrame{reqID: reqID, status: st, payload: respPayload}:
+				case writeCh <- outFrame{reqID: reqID, status: StatusError, payload: []byte(decErr.Error())}:
 				case <-connDone:
 				}
 				continue
 			}
+			watchesMu.Lock()
+			if cancel, ok := watches[wid]; ok {
+				cancel()
+				delete(watches, wid)
+			}
+			watchesMu.Unlock()
+			select {
+			case writeCh <- outFrame{reqID: reqID, status: StatusOK}:
+			case <-connDone:
+			}
+			continue
 		}
 
 		handlerWG.Add(1)
@@ -253,15 +345,180 @@ func (s *Server) serveConn(c net.Conn) {
 			case writeCh <- outFrame{reqID: id, status: st, payload: respPayload}:
 			case <-connDone:
 			}
-		}(reqID, opCode, payload)
+		}(reqID, opCode, dataCopy)
 	}
 
+	stopAllWatches()
 	close(connDone)
 	handlerWG.Wait()
 	writerWG.Wait()
 }
 
-func encodeItemOrErr(item state.Item, err error) (byte, []byte) {
+func watchEventTypeToWire(t state.WatchEventType) byte {
+	switch t {
+	case state.EventPut:
+		return WatchEventPut
+	case state.EventDelete:
+		return WatchEventDelete
+	case state.EventProgress:
+		return WatchEventProgress
+	default:
+		return WatchEventError
+	}
+}
+
+func (s *Server) handleWatch(
+	reqID uint64,
+	data []byte,
+	writeCh chan outFrame,
+	connDone chan struct{},
+	watchSeq *atomic.Uint64,
+	watchesMu *sync.Mutex,
+	watches map[uint64]context.CancelFunc,
+) {
+	wb, ok := s.rs.(watchBackend)
+	if !ok || s.rs == nil {
+		select {
+		case writeCh <- outFrame{reqID: reqID, status: StatusError, payload: []byte("watch unsupported")}:
+		case <-connDone:
+		}
+		return
+	}
+	key, prefix, progress, sinceRev, err := DecodeWatchReq(data)
+	if err != nil {
+		select {
+		case writeCh <- outFrame{reqID: reqID, status: StatusError, payload: []byte(err.Error())}:
+		case <-connDone:
+		}
+		return
+	}
+
+	wctx, cancel := context.WithCancel(context.Background())
+	eventsCh, replayed, unsub, err := wb.Watch(wctx, key, prefix, sinceRev)
+	if err != nil {
+		cancel()
+		st := StatusError
+		var msg []byte
+		switch {
+		case errors.Is(err, state.ErrCompacted):
+			st = StatusCompacted
+		case errors.Is(err, state.ErrMaxWatchersLimit):
+			st = StatusMaxWatchers
+		default:
+			msg = []byte(err.Error())
+		}
+		select {
+		case writeCh <- outFrame{reqID: reqID, status: st, payload: msg}:
+		case <-connDone:
+		}
+		return
+	}
+	defer unsub()
+
+	wid := watchSeq.Add(1)
+	watchesMu.Lock()
+	select {
+	case <-connDone:
+		watchesMu.Unlock()
+		cancel()
+		return
+	default:
+		watches[wid] = cancel
+	}
+	watchesMu.Unlock()
+	defer func() {
+		watchesMu.Lock()
+		delete(watches, wid)
+		watchesMu.Unlock()
+		cancel()
+	}()
+
+	// Acknowledge watch creation with assigned watchID
+	select {
+	case writeCh <- outFrame{reqID: reqID, status: StatusOK, payload: EncodeWatchID(wid)}:
+	case <-connDone:
+		return
+	}
+
+	sendEv := func(ev state.WatchEvent) bool {
+		payload := EncodeWatchEvent(WireWatchEvent{
+			WatchID:     wid,
+			EventType:   watchEventTypeToWire(ev.Type),
+			Key:         ev.Key,
+			Value:       ev.Value,
+			PrevValue:   ev.PrevValue,
+			Version:     ev.Version,
+			ModRevision: ev.ModRevision,
+		})
+		select {
+		case writeCh <- outFrame{reqID: 0, status: StatusWatchEvent, payload: payload}:
+			return true
+		case <-connDone:
+			return false
+		case <-wctx.Done():
+			return false
+		}
+	}
+
+	for _, ev := range replayed {
+		if !sendEv(ev) {
+			return
+		}
+	}
+
+	var progTicker *time.Ticker
+	var progCh <-chan time.Time
+	if progress {
+		progTicker = time.NewTicker(15 * time.Second)
+		defer progTicker.Stop()
+		progCh = progTicker.C
+	}
+
+	for {
+		select {
+		case <-connDone:
+			return
+		case <-wctx.Done():
+			return
+		case <-progCh:
+			if !sendEv(state.WatchEvent{Type: state.EventProgress, ModRevision: wb.Revision()}) {
+				return
+			}
+		case ev, ok := <-eventsCh:
+			if !ok {
+				return
+			}
+			if !sendEv(ev) {
+				return
+			}
+			if ev.Type == state.EventError {
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) encodeNotLeader() (byte, []byte) {
+	if s.rs == nil {
+		return StatusNotLeader, nil
+	}
+	leaderID := s.rs.Leader()
+	if leaderID <= 0 {
+		return StatusNotLeader, nil
+	}
+	var addr string
+	if pb, ok := s.rs.(peerAddrBackend); ok {
+		if peers := pb.ClientPeers(); peers != nil {
+			addr = peers[leaderID]
+		}
+	}
+	if addr == "" {
+		return StatusNotLeader, nil
+	}
+	return StatusNotLeader, EncodeRedirect(leaderID, addr)
+}
+
+func (s *Server) encodeItemOrErr(item state.Item, err error) (byte, []byte) {
 	if err == nil {
 		return StatusOK, EncodeItemResp(item.Value, item.Version, item.ModRevision)
 	}
@@ -269,7 +526,7 @@ func encodeItemOrErr(item state.Item, err error) (byte, []byte) {
 	case errors.Is(err, state.ErrKeyNotFound):
 		return StatusNotFound, nil
 	case errors.Is(err, raft.ErrNotLeader):
-		return StatusNotLeader, nil
+		return s.encodeNotLeader()
 	case errors.Is(err, state.ErrVersionMismatch):
 		return StatusVersionMismatch, nil
 	case errors.Is(err, state.ErrMemoryLimitExceeded):
@@ -295,7 +552,7 @@ func (s *Server) dispatch(opCode byte, data []byte) (byte, []byte) {
 		} else {
 			item, err = s.rs.ExecuteOrForwardLinearizableGet(key)
 		}
-		return encodeItemOrErr(item, err)
+		return s.encodeItemOrErr(item, err)
 
 	case OpPut:
 		key, val, expVer, err := DecodePutReq(data)
@@ -303,7 +560,7 @@ func (s *Server) dispatch(opCode byte, data []byte) (byte, []byte) {
 			return StatusError, []byte(err.Error())
 		}
 		item, err := s.rs.ExecuteOrForwardPut(key, val, expVer)
-		return encodeItemOrErr(item, err)
+		return s.encodeItemOrErr(item, err)
 
 	case OpDelete:
 		key, err := DecodeDeleteReq(data)
@@ -311,7 +568,7 @@ func (s *Server) dispatch(opCode byte, data []byte) (byte, []byte) {
 			return StatusError, []byte(err.Error())
 		}
 		item, err := s.rs.ExecuteOrForwardDelete(key)
-		return encodeItemOrErr(item, err)
+		return s.encodeItemOrErr(item, err)
 
 	case OpScanPrefix:
 		prefix, err := DecodeScanReq(data)
@@ -335,6 +592,22 @@ func (s *Server) dispatch(opCode byte, data []byte) (byte, []byte) {
 			})
 		}
 		return StatusOK, EncodeScanResp(entries)
+
+	case OpBatch:
+		reqs, err := DecodeBatchReq(data)
+		if err != nil {
+			return StatusError, []byte(err.Error())
+		}
+		resps := make([]BatchSubResp, len(reqs))
+		for i, r := range reqs {
+			if r.OpCode == OpBatch || r.OpCode == OpWatch || r.OpCode == OpUnwatch {
+				resps[i] = BatchSubResp{Status: StatusError, Payload: []byte("nested batch/watch unsupported")}
+				continue
+			}
+			st, respPayload := s.dispatch(r.OpCode, r.Payload)
+			resps[i] = BatchSubResp{Status: st, Payload: respPayload}
+		}
+		return StatusOK, EncodeBatchResp(resps)
 
 	default:
 		return StatusError, []byte(fmt.Sprintf("unknown opcode %d", opCode))

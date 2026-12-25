@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"sync"
 )
 
 var HandshakeMagic = [4]byte{'K', 'R', 'P', '1'}
@@ -14,6 +15,9 @@ const (
 	OpDelete     byte = 3
 	OpPing       byte = 4
 	OpScanPrefix byte = 5
+	OpBatch      byte = 6
+	OpWatch      byte = 7
+	OpUnwatch    byte = 8
 )
 
 const (
@@ -24,17 +28,64 @@ const (
 	StatusMemoryLimit     byte = 4
 	StatusUnauthorized    byte = 5
 	StatusError           byte = 6
+	StatusCompacted       byte = 7
+	StatusMaxWatchers     byte = 8
+	StatusWatchEvent      byte = 9
 )
 
 const (
 	GetFlagStale byte = 1 << 0
 
 	PutFlagExpectedVersion byte = 1 << 0
+
+	WatchFlagPrefix   byte = 1 << 0
+	WatchFlagProgress byte = 1 << 1
+)
+
+// WatchEventType wire codes matching internal/state.WatchEventType.
+const (
+	WatchEventPut      byte = 1
+	WatchEventDelete   byte = 2
+	WatchEventProgress byte = 3
+	WatchEventError    byte = 4
 )
 
 // Request frame header: [4B payloadLen][8B reqID][1B opCode] = 13 bytes
 // Response frame header: [4B payloadLen][8B reqID][1B statusCode] = 13 bytes
 const FrameHeaderSize = 13
+
+const maxPooledBufSize = 64 * 1024
+
+var smallBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 512)
+		return &b
+	},
+}
+
+// GetBuf retrieves a reusable byte slice with capacity >= size from the pool.
+func GetBuf(size int) *[]byte {
+	if size > maxPooledBufSize {
+		b := make([]byte, size)
+		return &b
+	}
+	bp := smallBufPool.Get().(*[]byte)
+	if cap(*bp) < size {
+		*bp = make([]byte, size)
+	} else {
+		*bp = (*bp)[:size]
+	}
+	return bp
+}
+
+// PutBuf returns a byte slice retrieved from GetBuf back to the pool.
+func PutBuf(bp *[]byte) {
+	if bp == nil || cap(*bp) > maxPooledBufSize {
+		return
+	}
+	*bp = (*bp)[:0]
+	smallBufPool.Put(bp)
+}
 
 func WriteFrame(w io.Writer, reqID uint64, code byte, payload []byte) error {
 	var hdr [FrameHeaderSize]byte
@@ -50,6 +101,55 @@ func WriteFrame(w io.Writer, reqID uint64, code byte, payload []byte) error {
 		}
 	}
 	return nil
+}
+
+// WriteItemFrame writes a StatusOK item response frame directly to w with zero intermediate heap allocation.
+func WriteItemFrame(w io.Writer, reqID uint64, val string, version, modRevision uint64) error {
+	var hdr [FrameHeaderSize + 20]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], uint32(20+len(val)))
+	binary.LittleEndian.PutUint64(hdr[4:12], reqID)
+	hdr[12] = StatusOK
+	binary.LittleEndian.PutUint64(hdr[13:21], version)
+	binary.LittleEndian.PutUint64(hdr[21:29], modRevision)
+	binary.LittleEndian.PutUint32(hdr[29:33], uint32(len(val)))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	if len(val) > 0 {
+		if sw, ok := w.(io.StringWriter); ok {
+			if _, err := sw.WriteString(val); err != nil {
+				return err
+			}
+		} else if _, err := w.Write([]byte(val)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ReadFrameInto reads a frame into a caller-provided scratch buffer (grown if needed)
+// to avoid per-frame allocations on hot read loops.
+func ReadFrameInto(r io.Reader, scratch []byte) (uint64, byte, []byte, []byte, error) {
+	var hdr [FrameHeaderSize]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, 0, nil, scratch, err
+	}
+	pLen := int(binary.LittleEndian.Uint32(hdr[0:4]))
+	reqID := binary.LittleEndian.Uint64(hdr[4:12])
+	code := hdr[12]
+
+	if pLen == 0 {
+		return reqID, code, nil, scratch, nil
+	}
+	if cap(scratch) < pLen {
+		scratch = make([]byte, pLen)
+	} else {
+		scratch = scratch[:pLen]
+	}
+	if _, err := io.ReadFull(r, scratch); err != nil {
+		return 0, 0, nil, scratch, err
+	}
+	return reqID, code, scratch, scratch, nil
 }
 
 func ReadFrame(r io.Reader) (uint64, byte, []byte, error) {
@@ -330,4 +430,237 @@ func DecodeScanResp(b []byte) ([]ScanEntry, error) {
 		})
 	}
 	return entries, nil
+}
+
+// --- Leader Redirect (StatusNotLeader payload) ---
+
+// EncodeRedirect encodes [4B leaderID][2B addrLen][addr] for MOVED-style leader redirection.
+func EncodeRedirect(leaderID int, addr string) []byte {
+	buf := make([]byte, 6+len(addr))
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(int32(leaderID)))
+	binary.LittleEndian.PutUint16(buf[4:6], uint16(len(addr)))
+	copy(buf[6:], addr)
+	return buf
+}
+
+// DecodeRedirect decodes a StatusNotLeader redirect payload if present.
+func DecodeRedirect(b []byte) (leaderID int, addr string, ok bool) {
+	if len(b) < 6 {
+		return 0, "", false
+	}
+	leaderID = int(int32(binary.LittleEndian.Uint32(b[0:4])))
+	aLen := int(binary.LittleEndian.Uint16(b[4:6]))
+	if 6+aLen > len(b) {
+		return 0, "", false
+	}
+	return leaderID, string(b[6 : 6+aLen]), true
+}
+
+// --- Batching (OpBatch) ---
+
+// BatchSubReq represents one sub-operation inside an OpBatch request.
+type BatchSubReq struct {
+	OpCode  byte
+	Payload []byte
+}
+
+// BatchSubResp represents one sub-response inside an OpBatch response.
+type BatchSubResp struct {
+	Status  byte
+	Payload []byte
+}
+
+func EncodeBatchReq(reqs []BatchSubReq) []byte {
+	size := 4
+	for _, r := range reqs {
+		size += 5 + len(r.Payload)
+	}
+	buf := make([]byte, size)
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(reqs)))
+	pos := 4
+	for _, r := range reqs {
+		buf[pos] = r.OpCode
+		binary.LittleEndian.PutUint32(buf[pos+1:pos+5], uint32(len(r.Payload)))
+		pos += 5
+		copy(buf[pos:pos+len(r.Payload)], r.Payload)
+		pos += len(r.Payload)
+	}
+	return buf
+}
+
+func DecodeBatchReq(b []byte) ([]BatchSubReq, error) {
+	if len(b) < 4 {
+		return nil, errors.New("wire: truncated BATCH request")
+	}
+	count := int(binary.LittleEndian.Uint32(b[0:4]))
+	pos := 4
+	reqs := make([]BatchSubReq, 0, count)
+	for i := 0; i < count; i++ {
+		if pos+5 > len(b) {
+			return nil, errors.New("wire: truncated BATCH sub-request header")
+		}
+		op := b[pos]
+		pLen := int(binary.LittleEndian.Uint32(b[pos+1 : pos+5]))
+		pos += 5
+		if pos+pLen > len(b) {
+			return nil, errors.New("wire: truncated BATCH sub-request payload")
+		}
+		reqs = append(reqs, BatchSubReq{OpCode: op, Payload: b[pos : pos+pLen]})
+		pos += pLen
+	}
+	return reqs, nil
+}
+
+func EncodeBatchResp(resps []BatchSubResp) []byte {
+	size := 4
+	for _, r := range resps {
+		size += 5 + len(r.Payload)
+	}
+	buf := make([]byte, size)
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(resps)))
+	pos := 4
+	for _, r := range resps {
+		buf[pos] = r.Status
+		binary.LittleEndian.PutUint32(buf[pos+1:pos+5], uint32(len(r.Payload)))
+		pos += 5
+		copy(buf[pos:pos+len(r.Payload)], r.Payload)
+		pos += len(r.Payload)
+	}
+	return buf
+}
+
+func DecodeBatchResp(b []byte) ([]BatchSubResp, error) {
+	if len(b) < 4 {
+		return nil, errors.New("wire: truncated BATCH response")
+	}
+	count := int(binary.LittleEndian.Uint32(b[0:4]))
+	pos := 4
+	resps := make([]BatchSubResp, 0, count)
+	for i := 0; i < count; i++ {
+		if pos+5 > len(b) {
+			return nil, errors.New("wire: truncated BATCH sub-response header")
+		}
+		st := b[pos]
+		pLen := int(binary.LittleEndian.Uint32(b[pos+1 : pos+5]))
+		pos += 5
+		if pos+pLen > len(b) {
+			return nil, errors.New("wire: truncated BATCH sub-response payload")
+		}
+		resps = append(resps, BatchSubResp{Status: st, Payload: b[pos : pos+pLen]})
+		pos += pLen
+	}
+	return resps, nil
+}
+
+// --- Binary Watch (OpWatch / OpUnwatch / StatusWatchEvent) ---
+
+func EncodeWatchReq(key string, prefix, progress bool, sinceRev uint64) []byte {
+	buf := make([]byte, 1+8+2+len(key))
+	var flags byte
+	if prefix {
+		flags |= WatchFlagPrefix
+	}
+	if progress {
+		flags |= WatchFlagProgress
+	}
+	buf[0] = flags
+	binary.LittleEndian.PutUint64(buf[1:9], sinceRev)
+	binary.LittleEndian.PutUint16(buf[9:11], uint16(len(key)))
+	copy(buf[11:], key)
+	return buf
+}
+
+func DecodeWatchReq(b []byte) (key string, prefix, progress bool, sinceRev uint64, err error) {
+	if len(b) < 11 {
+		return "", false, false, 0, errors.New("wire: truncated WATCH request")
+	}
+	flags := b[0]
+	prefix = flags&WatchFlagPrefix != 0
+	progress = flags&WatchFlagProgress != 0
+	sinceRev = binary.LittleEndian.Uint64(b[1:9])
+	kLen := int(binary.LittleEndian.Uint16(b[9:11]))
+	if 11+kLen > len(b) {
+		return "", false, false, 0, errors.New("wire: truncated WATCH key")
+	}
+	return string(b[11 : 11+kLen]), prefix, progress, sinceRev, nil
+}
+
+func EncodeWatchID(watchID uint64) []byte {
+	buf := make([]byte, 8)
+	binary.LittleEndian.PutUint64(buf, watchID)
+	return buf
+}
+
+func DecodeWatchID(b []byte) (uint64, error) {
+	if len(b) < 8 {
+		return 0, errors.New("wire: truncated watchID")
+	}
+	return binary.LittleEndian.Uint64(b[:8]), nil
+}
+
+// WireWatchEvent is a binary-encoded watch notification pushed from server to client.
+type WireWatchEvent struct {
+	WatchID     uint64
+	EventType   byte
+	Key         string
+	Value       string
+	PrevValue   string
+	Version     uint64
+	ModRevision uint64
+}
+
+func EncodeWatchEvent(ev WireWatchEvent) []byte {
+	size := 8 + 1 + 8 + 8 + 2 + len(ev.Key) + 4 + len(ev.Value) + 4 + len(ev.PrevValue)
+	buf := make([]byte, size)
+	binary.LittleEndian.PutUint64(buf[0:8], ev.WatchID)
+	buf[8] = ev.EventType
+	binary.LittleEndian.PutUint64(buf[9:17], ev.Version)
+	binary.LittleEndian.PutUint64(buf[17:25], ev.ModRevision)
+	pos := 25
+	binary.LittleEndian.PutUint16(buf[pos:pos+2], uint16(len(ev.Key)))
+	pos += 2
+	copy(buf[pos:pos+len(ev.Key)], ev.Key)
+	pos += len(ev.Key)
+	binary.LittleEndian.PutUint32(buf[pos:pos+4], uint32(len(ev.Value)))
+	pos += 4
+	copy(buf[pos:pos+len(ev.Value)], ev.Value)
+	pos += len(ev.Value)
+	binary.LittleEndian.PutUint32(buf[pos:pos+4], uint32(len(ev.PrevValue)))
+	pos += 4
+	copy(buf[pos:pos+len(ev.PrevValue)], ev.PrevValue)
+	return buf
+}
+
+func DecodeWatchEvent(b []byte) (WireWatchEvent, error) {
+	if len(b) < 35 {
+		return WireWatchEvent{}, errors.New("wire: truncated WATCH event")
+	}
+	ev := WireWatchEvent{
+		WatchID:     binary.LittleEndian.Uint64(b[0:8]),
+		EventType:   b[8],
+		Version:     binary.LittleEndian.Uint64(b[9:17]),
+		ModRevision: binary.LittleEndian.Uint64(b[17:25]),
+	}
+	pos := 25
+	kLen := int(binary.LittleEndian.Uint16(b[pos : pos+2]))
+	pos += 2
+	if pos+kLen+4 > len(b) {
+		return WireWatchEvent{}, errors.New("wire: truncated WATCH event key")
+	}
+	ev.Key = string(b[pos : pos+kLen])
+	pos += kLen
+	vLen := int(binary.LittleEndian.Uint32(b[pos : pos+4]))
+	pos += 4
+	if pos+vLen+4 > len(b) {
+		return WireWatchEvent{}, errors.New("wire: truncated WATCH event value")
+	}
+	ev.Value = string(b[pos : pos+vLen])
+	pos += vLen
+	prevLen := int(binary.LittleEndian.Uint32(b[pos : pos+4]))
+	pos += 4
+	if pos+prevLen > len(b) {
+		return WireWatchEvent{}, errors.New("wire: truncated WATCH event prevValue")
+	}
+	ev.PrevValue = string(b[pos : pos+prevLen])
+	return ev, nil
 }

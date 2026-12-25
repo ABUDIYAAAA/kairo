@@ -17,6 +17,9 @@ export const OP_PUT = 2;
 export const OP_DELETE = 3;
 export const OP_PING = 4;
 export const OP_SCAN_PREFIX = 5;
+export const OP_BATCH = 6;
+export const OP_WATCH = 7;
+export const OP_UNWATCH = 8;
 
 export const STATUS_OK = 0;
 export const STATUS_NOT_FOUND = 1;
@@ -25,6 +28,9 @@ export const STATUS_VERSION_MISMATCH = 3;
 export const STATUS_MEMORY_LIMIT = 4;
 export const STATUS_UNAUTHORIZED = 5;
 export const STATUS_ERROR = 6;
+export const STATUS_COMPACTED = 7;
+export const STATUS_MAX_WATCHERS = 8;
+export const STATUS_WATCH_EVENT = 9;
 
 const GET_FLAG_STALE = 1 << 0;
 const PUT_FLAG_EXPECTED_VERSION = 1 << 0;
@@ -170,6 +176,72 @@ export function decodeScanResp(payload: Uint8Array): KeyValue[] {
   return out;
 }
 
+export interface BatchSubReq {
+  opCode: number;
+  payload: Uint8Array;
+}
+
+export interface BatchSubResp {
+  status: number;
+  payload: Uint8Array;
+}
+
+export function encodeBatchReq(reqs: BatchSubReq[]): Uint8Array {
+  let size = 4;
+  for (const r of reqs) {
+    size += 5 + r.payload.length;
+  }
+  const buf = new Uint8Array(size);
+  const view = new DataView(buf.buffer);
+  view.setUint32(0, reqs.length, true);
+  let pos = 4;
+  for (const r of reqs) {
+    buf[pos] = r.opCode;
+    view.setUint32(pos + 1, r.payload.length, true);
+    pos += 5;
+    buf.set(r.payload, pos);
+    pos += r.payload.length;
+  }
+  return buf;
+}
+
+export function decodeBatchResp(payload: Uint8Array): BatchSubResp[] {
+  if (payload.length < 4) {
+    throw new KairoError('kairo: truncated binary batch response');
+  }
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const count = view.getUint32(0, true);
+  let pos = 4;
+  const out: BatchSubResp[] = [];
+  for (let i = 0; i < count; i++) {
+    if (pos + 5 > payload.length) {
+      throw new KairoError('kairo: truncated binary batch sub-response header');
+    }
+    const status = payload[pos]!;
+    const pLen = view.getUint32(pos + 1, true);
+    pos += 5;
+    if (pos + pLen > payload.length) {
+      throw new KairoError('kairo: truncated binary batch sub-response payload');
+    }
+    out.push({ status, payload: payload.subarray(pos, pos + pLen) });
+    pos += pLen;
+  }
+  return out;
+}
+
+export function decodeRedirect(payload: Uint8Array): { leaderId: number; addr: string } | null {
+  if (payload.length < 6) {
+    return null;
+  }
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const leaderId = view.getInt32(0, true);
+  const aLen = view.getUint16(4, true);
+  if (6 + aLen > payload.length) {
+    return null;
+  }
+  return { leaderId, addr: textDecoder.decode(payload.subarray(6, 6 + aLen)) };
+}
+
 export function decodeBinaryStatusError(
   key: string,
   status: number,
@@ -202,6 +274,8 @@ interface PendingCall {
 
 interface NetSocket {
   setNoDelay(noDelay?: boolean): void;
+  cork?(): void;
+  uncork?(): void;
   write(data: Uint8Array): boolean;
   destroy(): void;
   on(event: 'data', listener: (chunk: Uint8Array) => void): void;
@@ -245,6 +319,7 @@ class BinaryConn {
   private seq = 0n;
   private buf: Uint8Array = new Uint8Array(0);
   private closed = false;
+  private corked = false;
 
   constructor(socket: NetSocket, initialRemainder: Uint8Array) {
     this.socket = socket;
@@ -339,6 +414,16 @@ class BinaryConn {
       }
 
       this.pending.set(reqID, entry);
+      if (!this.corked && typeof this.socket.cork === 'function') {
+        this.corked = true;
+        this.socket.cork();
+        queueMicrotask(() => {
+          this.corked = false;
+          if (!this.closed) {
+            this.socket.uncork?.();
+          }
+        });
+      }
       this.socket.write(frame);
     });
   }
@@ -586,11 +671,29 @@ export class BinaryTransport {
       try {
         const res = await conn.call(opCode, payload, timeoutMs, options?.signal);
         if (res.status === STATUS_NOT_LEADER && attempt + 1 < attempts) {
-          this.rrIdx = (this.rrIdx + 1) % n;
+          const redir = decodeRedirect(res.payload);
+          if (redir && redir.addr) {
+            const existingIdx = this.targets.findIndex((t) => t.key === redir.addr);
+            if (existingIdx >= 0) {
+              this.rrIdx = existingIdx;
+            } else {
+              const parts = redir.addr.split(':');
+              const port = Number(parts[parts.length - 1]);
+              const host = parts.slice(0, -1).join(':');
+              if (host && Number.isInteger(port) && port > 0) {
+                this.targets.push({ host, port, key: redir.addr });
+                this.rrIdx = this.targets.length - 1;
+              } else {
+                this.rrIdx = (this.rrIdx + 1) % n;
+              }
+            }
+          } else {
+            this.rrIdx = (this.rrIdx + 1) % n;
+          }
           this.httpTransport.stats.absorbedFailures += 1;
           this.httpTransport.stats.leaderElectionErrors += 1;
           lastErr = new NoLeaderError();
-          if (attempt + 1 >= n) {
+          if (!redir && attempt + 1 >= n) {
             await sleepWithSignal(this.config.retryBackoffMs * (1 << (attempt + 1 - n)), options?.signal);
           }
           continue;
