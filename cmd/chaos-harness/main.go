@@ -1201,7 +1201,8 @@ func main() {
 		}(w)
 	}
 
-	// Live single-line progress bar + live stats + per-node status (when !verbose)
+	// Live single-line progress bar + live stats + per-node status (plain \r overwrite, <=78 cols so it never wraps)
+	var lastProgressLen int
 	renderProgress := func(now time.Time) {
 		if verbose {
 			return
@@ -1211,9 +1212,9 @@ func main() {
 		if pct > 1.0 {
 			pct = 1.0
 		}
-		const barWidth = 20
+		const barWidth = 10
 		filled := int(pct * barWidth)
-		bar := strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
+		bar := strings.Repeat("#", filled) + strings.Repeat("-", barWidth-filled)
 
 		okOps := successfulOps.Load()
 		errOps := failedOps.Load()
@@ -1222,14 +1223,7 @@ func main() {
 			opsSec = float64(okOps) / el.Seconds()
 		}
 
-		curL, _ := getCurrentLeader()
-		leaderStr := "--"
-		if curL > 0 {
-			leaderStr = fmt.Sprintf("N%d", curL)
-		}
-
 		var ns strings.Builder
-		ns.WriteByte('[')
 		crashedMu.Lock()
 		nodesMu.RLock()
 		for id := 1; id <= numNodes; id++ {
@@ -1253,15 +1247,20 @@ func main() {
 					st = "F"
 				}
 			}
-			fmt.Fprintf(&ns, "%d:%s", id, st)
+			fmt.Fprintf(&ns, "%d%s", id, st)
 		}
 		nodesMu.RUnlock()
 		crashedMu.Unlock()
-		ns.WriteByte(']')
 
-		fmt.Printf("\r\033[K[%s] %3.0f%% %4.1fs/%4.1fs | %10s ops/s | ops: %s | err: %s | L:%s | %s",
+		line := fmt.Sprintf("[%s] %3.0f%% %.0fs/%.0fs | %s/s | %s ok | %s err | %s",
 			bar, pct*100, el.Seconds(), durationFlag.Seconds(),
-			formatCommaFloat(opsSec, 0), formatComma(okOps), formatComma(errOps), leaderStr, ns.String())
+			formatCommaFloat(opsSec, 0), formatComma(okOps), formatComma(errOps), ns.String())
+		pad := ""
+		if len(line) < lastProgressLen {
+			pad = strings.Repeat(" ", lastProgressLen-len(line))
+		}
+		lastProgressLen = len(line)
+		fmt.Printf("\r%s%s", line, pad)
 	}
 
 	stopProgress := make(chan struct{})

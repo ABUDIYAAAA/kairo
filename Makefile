@@ -15,6 +15,8 @@ HARNESS_BINARY := $(BUILD_DIR)/chaos-harness
 NODES ?= 3
 DURATION ?= 5s
 WORKERS ?= 50
+KEYS ?= 500
+CHAOS ?= true
 CHAOS_RATE ?= 200ms
 TARGET_OPS ?= 100000
 RETRIES ?= 5
@@ -27,6 +29,14 @@ CONTAINER_NODES ?= 3
 CONTAINER_WORKERS ?= 25
 CONTAINER_CHAOS_RATE ?= 400ms
 CONTAINER_TARGET_OPS ?= 500
+
+ifeq ($(CHAOS),0)
+CHAOS_RATE := 0
+CONTAINER_CHAOS_RATE := 0
+else ifeq ($(CHAOS),false)
+CHAOS_RATE := 0
+CONTAINER_CHAOS_RATE := 0
+endif
 
 PEERS_NODE1 := "2=127.0.0.1:8002,3=127.0.0.1:8003"
 PEERS_NODE2 := "1=127.0.0.1:8001,3=127.0.0.1:8003"
@@ -180,14 +190,13 @@ build-harness:
 	go build -o $(HARNESS_BINARY) ./cmd/chaos-harness
 	@echo "Build complete: $(HARNESS_BINARY)"
 
-# Run chaos benchmark harness against the running Docker cluster
+# Run chaos benchmark harness
 chaos-harness: build-harness
-	@echo "Running chaos benchmark against running cluster..."
-	@$(HARNESS_BINARY) -nodes=$(NODES) -duration=$(DURATION) -workers=$(WORKERS) -chaos-rate=$(CHAOS_RATE) -target-ops=$(TARGET_OPS) -retries=$(RETRIES) -proxy=$(PROXY) -verbose=$(VERBOSE)
+	@$(HARNESS_BINARY) -nodes=$(NODES) -duration=$(DURATION) -workers=$(WORKERS) -keys=$(KEYS) -chaos-rate=$(CHAOS_RATE) -target-ops=$(TARGET_OPS) -retries=$(RETRIES) -proxy=$(PROXY) -verbose=$(VERBOSE)
 
 # Run container chaos harness via Testcontainers
 chaos-harness-containers: build-harness build
-	@$(HARNESS_BINARY) -containers -nodes=$(CONTAINER_NODES) -duration=$(DURATION) -workers=$(CONTAINER_WORKERS) -chaos-rate=$(CONTAINER_CHAOS_RATE) -target-ops=$(CONTAINER_TARGET_OPS) -retries=$(RETRIES) -proxy=$(PROXY) -verbose=$(VERBOSE)
+	@$(HARNESS_BINARY) -containers -nodes=$(CONTAINER_NODES) -duration=$(DURATION) -workers=$(CONTAINER_WORKERS) -keys=$(KEYS) -chaos-rate=$(CONTAINER_CHAOS_RATE) -target-ops=$(CONTAINER_TARGET_OPS) -retries=$(RETRIES) -proxy=$(PROXY) -verbose=$(VERBOSE)
 
 # ---------------------------------------------------------------------------
 # Local Process Fallbacks (Run directly on host without Docker)
