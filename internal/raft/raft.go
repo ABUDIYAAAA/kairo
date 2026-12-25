@@ -52,7 +52,8 @@ type Raft struct {
 	// Volatile state on leaders
 	nextIndex  map[int]uint64
 	matchIndex map[int]uint64
-	inflight   map[int]int // Pipelined in-flight AppendEntries count per peer
+	inflight   map[int]int  // Pipelined in-flight AppendEntries count per peer
+	probing    map[int]bool // True while probing a peer's matchIndex (disables optimistic pipelining)
 	votes      map[int]bool
 
 	// Batching & pipelining state
@@ -169,6 +170,7 @@ func NewRaft(c Config) *Raft {
 		nextIndex:          make(map[int]uint64),
 		matchIndex:         make(map[int]uint64),
 		inflight:           make(map[int]int),
+		probing:            make(map[int]bool),
 		leaseAckAt:         make(map[int]int64),
 		votes:              make(map[int]bool),
 		minElectionTimeout: c.ElectionTimeout,
@@ -599,7 +601,18 @@ func (r *Raft) Step(m Message) error {
 		}
 
 		if m.Index >= r.snapshotIndex && r.termAt(m.Index) != m.LogTerm {
-			r.send(Message{To: m.From, From: r.id, Type: MsgAppResp, Term: r.currentTerm, Reject: true, Index: r.lastIndex(), ReqID: m.ReqID})
+			// Fast conflict backtracking (Raft §5.3): skip the entire conflicting term in one RTT
+			// rather than decrementing nextIndex one entry at a time.
+			conflictTerm := r.termAt(m.Index)
+			conflictIdx := m.Index
+			for conflictIdx > r.snapshotIndex+1 && r.termAt(conflictIdx-1) == conflictTerm {
+				conflictIdx--
+			}
+			hint := uint64(0)
+			if conflictIdx > 0 {
+				hint = conflictIdx - 1
+			}
+			r.send(Message{To: m.From, From: r.id, Type: MsgAppResp, Term: r.currentTerm, Reject: true, Index: hint, ReqID: m.ReqID})
 			return nil
 		}
 
@@ -685,7 +698,8 @@ func (r *Raft) Step(m Message) error {
 			}
 
 			if m.Reject {
-				// Follower rejected: reset pipelining window and backtrack nextIndex
+				// Follower rejected: enter probe mode, reset pipelining window, and backtrack nextIndex
+				r.probing[m.From] = true
 				r.inflight[m.From] = 0
 				if r.nextIndex[m.From] > 1 {
 					r.nextIndex[m.From] = min(m.Index+1, r.nextIndex[m.From]-1)
@@ -695,6 +709,7 @@ func (r *Raft) Step(m Message) error {
 				}
 				r.sendAppendTo(m.From)
 			} else {
+				r.probing[m.From] = false
 				if r.inflight[m.From] > 0 {
 					r.inflight[m.From]--
 				}
@@ -983,8 +998,12 @@ func (r *Raft) sendAppendTo(peer int) {
 		entriesToSend = make([]storage.LogEntry, sliceEnd-sliceStart)
 		copy(entriesToSend, r.entries[sliceStart:sliceEnd])
 
-		// Optimistic pipelining: advance nextIndex immediately so subsequent batches pipeline
-		r.nextIndex[peer] = next + uint64(len(entriesToSend))
+		// Only optimistically advance nextIndex when peer is matched (replicate mode).
+		// While probing a diverging/recovering follower, keep nextIndex anchored so
+		// rejections backtrack monotonically instead of oscillating forever.
+		if !r.probing[peer] {
+			r.nextIndex[peer] = next + uint64(len(entriesToSend))
+		}
 		r.inflight[peer]++
 	}
 
@@ -1066,6 +1085,7 @@ func (r *Raft) becomeLeader() {
 		r.nextIndex[peer] = lastIdx + 1
 		r.matchIndex[peer] = 0
 		r.inflight[peer] = 0
+		r.probing[peer] = true
 	}
 	clear(r.leaseAckAt)
 	r.leaseStartNano = 0

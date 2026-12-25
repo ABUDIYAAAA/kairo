@@ -127,6 +127,21 @@ func (n *harnessNetwork) IsDisconnected(id int) bool {
 	return n.disconnected[id]
 }
 
+func (n *harnessNetwork) IsPartitioned(id int) bool {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	p, ok := n.partitionMap[id]
+	if !ok {
+		return false
+	}
+	for otherID, otherP := range n.partitionMap {
+		if otherID != id && otherP != p {
+			return true
+		}
+	}
+	return false
+}
+
 func (n *harnessNetwork) SetLossRate(rate float64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -253,6 +268,51 @@ func (t *harnessTransport) ClientForward(addr string, args *transport.ClientForw
 }
 
 func (t *harnessTransport) Close() error { return nil }
+
+func formatComma(n uint64) string {
+	s := fmt.Sprintf("%d", n)
+	if len(s) <= 3 {
+		return s
+	}
+	var b strings.Builder
+	rem := len(s) % 3
+	if rem > 0 {
+		b.WriteString(s[:rem])
+	}
+	for i := rem; i < len(s); i += 3 {
+		if b.Len() > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
+}
+
+func formatCommaInt(n int) string {
+	if n < 0 {
+		return "-" + formatComma(uint64(-n))
+	}
+	return formatComma(uint64(n))
+}
+
+func formatCommaFloat(f float64, decimals int) string {
+	if f < 0 {
+		return "-" + formatCommaFloat(-f, decimals)
+	}
+	intPart := uint64(f)
+	if decimals <= 0 {
+		return formatComma(uint64(f + 0.5))
+	}
+	formatted := fmt.Sprintf("%.*f", decimals, f)
+	dot := strings.IndexByte(formatted, '.')
+	if dot < 0 {
+		return formatComma(intPart)
+	}
+	whole := formatted[:dot]
+	var w uint64
+	_, _ = fmt.Sscanf(whole, "%d", &w)
+	return formatComma(w) + formatted[dot:]
+}
 
 func formatDuration(d time.Duration) string {
 	if d == 0 {
@@ -416,16 +476,24 @@ func main() {
 	nodesFlag := flag.Int("nodes", 5, "Number of nodes in the Raft cluster (minimum: 1, recommended: >= 3)")
 	durationFlag := flag.Duration("duration", 5*time.Second, "Benchmark duration (e.g. 5s, 10s, 30s)")
 	workersFlag := flag.Int("workers", 100, "Number of concurrent client workers")
-	chaosRateFlag := flag.Duration("chaos-rate", 100*time.Millisecond, "Interval between Chaos Monkey strikes")
+	keysFlag := flag.Int("keys", 500, "Number of keys in the benchmark keyspace")
+	chaosRateFlag := flag.Duration("chaos-rate", 100*time.Millisecond, "Interval between Chaos Monkey strikes (0 disables chaos)")
 	targetOpsFlag := flag.Float64("target-ops", 100000.0, "Target minimum throughput (ops/sec)")
 	retriesFlag := flag.Int("retries", 5, "Number of client-side retry attempts on transient failure (1 = no retries, exposes raw failures)")
 	proxyFlag := flag.Bool("proxy", true, "Route client traffic through Kairo Cluster Proxy with Auth & custom protocol")
-	verboseFlag := flag.Bool("verbose", false, "Enable verbose Raft server logging")
+	verboseFlag := flag.Bool("verbose", false, "Enable verbose Raft and chaos event logging (default: off)")
 	containersFlag := flag.Bool("containers", false, "Run chaos harness against real Docker containers via testcontainers-go")
 	flag.Parse()
 
-	if !*verboseFlag {
+	verbose := *verboseFlag
+	if !verbose {
 		slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}
+
+	logEvent := func(format string, args ...any) {
+		if verbose {
+			fmt.Printf(format+"\n", args...)
+		}
 	}
 
 	numNodes := *nodesFlag
@@ -434,25 +502,29 @@ func main() {
 		os.Exit(1)
 	}
 
+	numBenchKeys := *keysFlag
+	if numBenchKeys < 1 {
+		fmt.Printf("Error: number of keys must be at least 1, got %d\n", numBenchKeys)
+		os.Exit(1)
+	}
+
 	if *containersFlag {
 		targetOps := *targetOpsFlag
 		if targetOps == 100000.0 {
 			targetOps = 500.0 // Adjusted target throughput for real Docker containers
 		}
-		runContainerChaosHarness(numNodes, *durationFlag, *workersFlag, *chaosRateFlag, targetOps, *retriesFlag, *proxyFlag, *verboseFlag)
+		runContainerChaosHarness(numNodes, *durationFlag, *workersFlag, numBenchKeys, *chaosRateFlag, targetOps, *retriesFlag, *proxyFlag, verbose)
 		return
 	}
 
-	fmt.Printf("\n[+] Launching Kairo Chaos Harness Benchmark (%d Nodes)\n", numNodes)
-	fmt.Printf("   Workers:        %d (Persistent Keep-Alive Connections)\n", *workersFlag)
-	fmt.Printf("   Duration:       %v\n", *durationFlag)
-	fmt.Printf("   Chaos Interval: %v\n", *chaosRateFlag)
-	fmt.Printf("   Client Retries: %d attempts\n", *retriesFlag)
-	fmt.Printf("   Target Rate:    %.0f ops/sec\n", *targetOpsFlag)
+	modeStr := "Direct"
 	if *proxyFlag {
-		fmt.Printf("   Cluster Proxy:  Enabled (Auth: %s, Protocol: kairo/1.0)\n\n", auth.DefaultUsername)
-	} else {
-		fmt.Printf("   Cluster Proxy:  Disabled (Direct Node Connections)\n\n")
+		modeStr = "Proxy"
+	}
+	fmt.Printf("\nKairo Chaos Harness | %d nodes · %s workers · %s keys · %v · chaos %v · %s\n",
+		numNodes, formatCommaInt(*workersFlag), formatCommaInt(numBenchKeys), *durationFlag, *chaosRateFlag, modeStr)
+	if !verbose {
+		fmt.Printf("Legend: L=Leader  F=Follower  C=Candidate  P=Partitioned  X=Down\n")
 	}
 
 	// 1. Build cluster
@@ -540,7 +612,7 @@ func main() {
 		var bestLeader int
 		var highestTerm uint64
 		for id, node := range nodes {
-			if node != nil && node.Role() == state.Leader {
+			if node != nil && !net.IsDisconnected(id) && node.Role() == state.Leader {
 				t := node.Term()
 				if t > highestTerm {
 					highestTerm = t
@@ -567,7 +639,6 @@ func main() {
 	}
 
 	// 3. Wait for initial leader election
-	fmt.Print("[*] Waiting for initial leader election... ")
 	var initialLeaderID int
 	var initialTerm uint64
 	for start := time.Now(); time.Since(start) < 4*time.Second; time.Sleep(20 * time.Millisecond) {
@@ -579,10 +650,10 @@ func main() {
 		}
 	}
 	if initialLeaderID == 0 {
-		fmt.Println("FAILED (no leader elected)")
+		fmt.Println("Error: no leader elected within 4s")
 		os.Exit(1)
 	}
-	fmt.Printf("Node %d is Leader (Term %d).\n", initialLeaderID, initialTerm)
+	logEvent("[*] Initial leader: Node %d (Term %d)", initialLeaderID, initialTerm)
 
 	// 4. Create Kairo Client (connected via Proxy with Auth or directly to cluster)
 	const authUser = auth.DefaultUsername
@@ -635,13 +706,12 @@ func main() {
 	defer cli.Close()
 
 	// Seed dataset
-	numBenchKeys := *workersFlag * 5
-	if numBenchKeys < 500 {
-		numBenchKeys = 500
-	}
 	ctx := context.Background()
+	seededKeys := 0
 	for i := 0; i < numBenchKeys; i++ {
-		_, _ = cli.Put(ctx, fmt.Sprintf("bench-key-%d", i), fmt.Sprintf("bench-val-%d", i))
+		if _, err := cli.Put(ctx, fmt.Sprintf("bench-key-%d", i), fmt.Sprintf("bench-val-%d", i)); err == nil {
+			seededKeys++
+		}
 	}
 
 	// 5. Leader Transition Monitor
@@ -713,7 +783,7 @@ func main() {
 							Duration:  electionDur,
 							Timestamp: time.Now(),
 						})
-						fmt.Printf("[LEADER ELECTED] Leadership transferred: Node %d (Term %d) -> Node %d (Term %d) [Election duration: %v]\n",
+						logEvent("[LEADER ELECTED] Node %d (Term %d) -> Node %d (Term %d) [%v]",
 							lastObservedLeader, lastObservedTerm, curL, curT, electionDur.Round(time.Millisecond))
 						lastObservedLeader = curL
 						lastObservedTerm = curT
@@ -795,8 +865,8 @@ func main() {
 		}
 		appliedBefore := oldRS.LastApplied()
 
-		fmt.Printf("[CRASH MONKEY] Crashing %s Node %d (Applied Index: %d)... keeping OFFLINE for %v\n",
-			roleName, victim, appliedBefore, offlineDuration.Round(time.Millisecond))
+		logEvent("[CRASH MONKEY] Crashing %s Node %d (Applied: %s) for %v",
+			roleName, victim, formatComma(appliedBefore), offlineDuration.Round(time.Millisecond))
 
 		// 1. Crash victim
 		nodeHandlers[victim].SetDown(true)
@@ -814,8 +884,8 @@ func main() {
 			missed = clusterApplied - appliedBefore
 		}
 
-		fmt.Printf("[NODE REBOOT] Rebooting Node %d after %v downtime (Missed ~%d entries, cluster index: %d)...\n",
-			victim, offlineDuration.Round(time.Millisecond), missed, clusterApplied)
+		logEvent("[NODE REBOOT] Rebooting Node %d after %v (Missed ~%s entries, cluster index: %s)",
+			victim, offlineDuration.Round(time.Millisecond), formatComma(missed), formatComma(clusterApplied))
 
 		// 4. Instantiate replacement RaftServer reusing persistent storage!
 		peers := make(map[int]string)
@@ -883,8 +953,8 @@ func main() {
 			}
 			dur := time.Since(rebootTime)
 			if caughtUp {
-				fmt.Printf("[CATCH-UP] Node %d caught up %d missed entries in %v (Log Index %d -> %d)\n",
-					vid, missedCount, dur.Round(time.Millisecond), before, finalApplied)
+				logEvent("[CATCH-UP] Node %d caught up %s entries in %v (%s -> %s)",
+					vid, formatComma(missedCount), dur.Round(time.Millisecond), formatComma(before), formatComma(finalApplied))
 				catchupMu.Lock()
 				catchupEvents = append(catchupEvents, catchupEvent{
 					NodeID:          vid,
@@ -964,7 +1034,7 @@ func main() {
 								}
 							}
 							partDur := time.Duration(1200+rand.Intn(300)) * time.Millisecond
-							fmt.Printf("[CHAOS MONKEY] Isolating leader Node %d into minority %v vs majority %v for %v\n",
+							logEvent("[CHAOS MONKEY] Isolating leader Node %d: minority %v vs majority %v for %v",
 								curL, minority, majority, partDur.Round(time.Millisecond))
 							transitionsMu.Lock()
 							if !inElection {
@@ -975,12 +1045,12 @@ func main() {
 							net.Partition(minority, majority)
 							time.Sleep(partDur)
 							net.Heal()
-							fmt.Printf("[CHAOS MONKEY] Healed partition for Node %d\n", curL)
+							logEvent("[CHAOS MONKEY] Healed partition for Node %d", curL)
 						}
 
 					case 3:
 						// 25% packet loss across mesh for 300ms
-						fmt.Printf("[CHAOS MONKEY] Injecting 25%% packet loss across Raft mesh for 300ms\n")
+						logEvent("[CHAOS MONKEY] Injecting 25%% packet loss for 300ms")
 						net.SetLossRate(0.25)
 						time.Sleep(300 * time.Millisecond)
 						net.SetLossRate(0)
@@ -992,7 +1062,7 @@ func main() {
 						n := nodes[target]
 						nodesMu.RUnlock()
 						if n != nil {
-							fmt.Printf("[CHAOS MONKEY] Triggering log compaction & snapshot on Node %d\n", target)
+							logEvent("[CHAOS MONKEY] Triggering snapshot on Node %d", target)
 							_ = n.Snapshot()
 						}
 					}
@@ -1002,7 +1072,7 @@ func main() {
 	}
 
 	// 8. Run high-throughput client load
-	fmt.Printf("[*] Generating high-concurrency client load for %v...\n", *durationFlag)
+	logEvent("[*] Generating high-concurrency client load for %v...", *durationFlag)
 
 	var (
 		totalAttempts    atomic.Uint64
@@ -1131,12 +1201,100 @@ func main() {
 		}(w)
 	}
 
+	// Live single-line progress bar + live stats + per-node status (when !verbose)
+	renderProgress := func(now time.Time) {
+		if verbose {
+			return
+		}
+		el := now.Sub(benchStart)
+		pct := float64(el) / float64(*durationFlag)
+		if pct > 1.0 {
+			pct = 1.0
+		}
+		const barWidth = 20
+		filled := int(pct * barWidth)
+		bar := strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
+
+		okOps := successfulOps.Load()
+		errOps := failedOps.Load()
+		opsSec := 0.0
+		if el.Seconds() > 0 {
+			opsSec = float64(okOps) / el.Seconds()
+		}
+
+		curL, _ := getCurrentLeader()
+		leaderStr := "--"
+		if curL > 0 {
+			leaderStr = fmt.Sprintf("N%d", curL)
+		}
+
+		var ns strings.Builder
+		ns.WriteByte('[')
+		crashedMu.Lock()
+		nodesMu.RLock()
+		for id := 1; id <= numNodes; id++ {
+			if id > 1 {
+				ns.WriteByte(' ')
+			}
+			var st string
+			if crashedNodes[id] || net.IsDisconnected(id) {
+				st = "X"
+			} else if net.IsPartitioned(id) {
+				st = "P"
+			} else if n := nodes[id]; n == nil {
+				st = "X"
+			} else {
+				switch n.Role() {
+				case state.Leader:
+					st = "L"
+				case state.Candidate, state.PreCandidate:
+					st = "C"
+				default:
+					st = "F"
+				}
+			}
+			fmt.Fprintf(&ns, "%d:%s", id, st)
+		}
+		nodesMu.RUnlock()
+		crashedMu.Unlock()
+		ns.WriteByte(']')
+
+		fmt.Printf("\r\033[K[%s] %3.0f%% %4.1fs/%4.1fs | %10s ops/s | ops: %s | err: %s | L:%s | %s",
+			bar, pct*100, el.Seconds(), durationFlag.Seconds(),
+			formatCommaFloat(opsSec, 0), formatComma(okOps), formatComma(errOps), leaderStr, ns.String())
+	}
+
+	stopProgress := make(chan struct{})
+	var progressWg sync.WaitGroup
+	if !verbose {
+		progressWg.Add(1)
+		go func() {
+			defer progressWg.Done()
+			t := time.NewTicker(100 * time.Millisecond)
+			defer t.Stop()
+			for {
+				select {
+				case <-stopProgress:
+					renderProgress(time.Now())
+					fmt.Println()
+					return
+				case now := <-t.C:
+					renderProgress(now)
+				}
+			}
+		}()
+	}
+
 	time.Sleep(*durationFlag)
 	// Stop Chaos Monkey first so in-flight crash/reboot cycles finish while workers are still writing
 	close(stopChaosCh)
 	chaosWg.Wait()
 	close(stopLoadCh)
 	wg.Wait()
+	if !verbose {
+		close(stopProgress)
+		progressWg.Wait()
+	}
 
 	// Heal network mesh completely
 	net.Heal()
@@ -1205,120 +1363,22 @@ func main() {
 		p99 = latencies[len(latencies)*99/100]
 	}
 
-	fmt.Printf("\n================================================================\n")
-	fmt.Printf("KAIRO CHAOS HARNESS BENCHMARK RESULTS\n")
-	fmt.Printf("================================================================\n")
-	fmt.Printf("  Cluster Configuration:\n")
-	fmt.Printf("    - Cluster Nodes:       %d Nodes (In-Memory Raft + HTTP)\n", numNodes)
-	fmt.Printf("    - Active Workers:      %d Goroutines\n", *workersFlag)
-	fmt.Printf("    - Elapsed Duration:    %v\n", elapsed)
-	fmt.Printf("    - Chaos Strikes:       %d mayhem events executed\n", atomic.LoadUint64(&chaosStrikes))
-
-	fmt.Printf("\n  Leadership Elections & High Availability:\n")
-	transitionsMu.Lock()
-	numTrans := len(transitions)
-	fmt.Printf("    - Initial Cluster Leader:      Node %d (Term %d)\n", initialLeaderID, initialTerm)
-	fmt.Printf("    - Total Leadership Changes:    %d election transfers observed\n", numTrans)
-	if numTrans > 0 {
-		fmt.Printf("    - Leadership Transition Log:\n")
-		for idx, tr := range transitions {
-			fmt.Printf("      [%d] Node %d (Term %d) -> Node %d (Term %d) [+%.2fs into bench]\n",
-				idx+1, tr.FromNode, tr.FromTerm, tr.ToNode, tr.ToTerm, tr.Timestamp.Sub(benchStart).Seconds())
-		}
-	}
-	transitionsMu.Unlock()
-
-	fmt.Printf("\n  Node Crash, Recovery & Catch-up Summary:\n")
-	catchupMu.Lock()
-	numCatchups := len(catchupEvents)
-	fmt.Printf("    - Completed Crash/Reboot Cycles: %d\n", numCatchups)
-	if numCatchups > 0 {
-		fmt.Printf("    - State Machine Catch-up Events:\n")
-		for idx, ev := range catchupEvents {
-			fmt.Printf("      [%d] Node %d: offline %v -> caught up %d missed entries in %v (Log %d -> %d)\n",
-				idx+1, ev.NodeID, ev.OfflineDuration.Round(time.Millisecond), ev.MissedEntries,
-				ev.CatchupDuration.Round(time.Millisecond), ev.AppliedBefore, ev.AppliedAfter)
-		}
-	}
-	catchupMu.Unlock()
-
-	fmt.Printf("\n  Traffic & User-Level Delivery:\n")
-	fmt.Printf("    - Total Client Ops:    %d requested\n", totalAtt)
-	fmt.Printf("    - Succeeded:           %d (%.2f%%)\n", success, successRate)
-	fmt.Printf("    - Terminal Failures:   %d (%.2f%%)\n", failed, failureRate)
-	fmt.Printf("    - Actual Throughput:   %.2f ops/sec (Target: >= %.0f ops/sec)\n", throughput, *targetOpsFlag)
-
-	fmt.Printf("\n  Under-The-Hood Chaos Resilience (Absorbed Disruptions):\n")
-	fmt.Printf("    - Raw HTTP Requests:          %d attempts\n", cStats.RawHTTPAttempts)
-	firstPassSuccess := uint64(0)
-	if cStats.TotalOperations > cStats.RetriedOperations {
-		firstPassSuccess = cStats.TotalOperations - cStats.RetriedOperations
-	}
-	firstPassPct := 0.0
-	retriedPct := 0.0
-	if cStats.TotalOperations > 0 {
-		firstPassPct = float64(firstPassSuccess) / float64(cStats.TotalOperations) * 100.0
-		retriedPct = float64(cStats.RetriedOperations) / float64(cStats.TotalOperations) * 100.0
-	}
-	fmt.Printf("    - Succeeded On 1st Attempt:   %d (%.2f%%)\n", firstPassSuccess, firstPassPct)
-	fmt.Printf("    - Retried & Recovered:        %d (%.2f%% needed transparent failover)\n", cStats.RetriedOperations, retriedPct)
-	fmt.Printf("    - Total Node Failures Caught: %d failures absorbed across cluster\n", cStats.AbsorbedFailures)
-	fmt.Printf("      |-- Leader Re-elections (503): %d failures absorbed during elections\n", cStats.LeaderElectionErrors)
-	fmt.Printf("      |-- Network Drops / Timeouts:  %d failures absorbed during partitions\n", cStats.NetworkDropErrors)
-	fmt.Printf("      |-- OCC Version Conflicts:     %d CAS collisions resolved via backoff\n", cStats.OCCRetries)
-	fmt.Printf("      +-- Circuit Breaker Cooldowns: %d endpoint failure cool-downs\n", cStats.EndpointsCooledDown)
-
-	fmt.Printf("\n  Operation Breakdown:\n")
-	fmt.Printf("    - Puts Completed:      %d\n", putsCompleted.Load())
-	fmt.Printf("    - Gets (Linearizable): %d\n", linearGetsDone.Load())
-	fmt.Printf("    - Gets (Stale):        %d\n", staleGetsDone.Load())
-	fmt.Printf("    - Updates (OCC CAS):   %d\n", updatesCompleted.Load())
-
-	if failed > 0 {
-		fmt.Printf("\n  Terminal Failure Breakdown (Unrecovered Operations):\n")
-		noLeaderCnt := errNoLeader.Load()
-		nodeCrashCnt := errNodeCrashed.Load()
-		netDropCnt := errNetworkDrop.Load()
-		occCnt := errOCCConflict.Load()
-		otherCnt := errOther.Load()
-
-		if nodeCrashCnt > 0 {
-			fmt.Printf("    - Node Crash Downtime:   %d (%.1f%% of terminal failures)\n",
-				nodeCrashCnt, float64(nodeCrashCnt)/float64(failed)*100.0)
-		}
-		if noLeaderCnt > 0 {
-			fmt.Printf("    - Leadership Blackout:   %d (%.1f%% of terminal failures)\n",
-				noLeaderCnt, float64(noLeaderCnt)/float64(failed)*100.0)
-		}
-		if netDropCnt > 0 {
-			fmt.Printf("    - Network Partition/Drop: %d (%.1f%% of terminal failures)\n",
-				netDropCnt, float64(netDropCnt)/float64(failed)*100.0)
-		}
-		if occCnt > 0 {
-			fmt.Printf("    - Max OCC Retries:       %d (%.1f%% of terminal failures)\n",
-				occCnt, float64(occCnt)/float64(failed)*100.0)
-		}
-		if otherCnt > 0 {
-			fmt.Printf("    - Other / Unknown:       %d (%.1f%% of terminal failures)\n",
-				otherCnt, float64(otherCnt)/float64(failed)*100.0)
+	// Post-chaos cluster data integrity check
+	var intactKeys int
+	for i := 0; i < numBenchKeys; i++ {
+		k := fmt.Sprintf("bench-key-%d", i)
+		item, err := cli.Get(context.Background(), k)
+		if err == nil && item != nil && item.Value != "" {
+			intactKeys++
 		}
 	}
 
-	fmt.Printf("\n  Latency Distribution (Successful Operations):\n")
-	fmt.Printf("    - Latency (p50):       %v\n", p50)
-	fmt.Printf("    - Latency (p95):       %v\n", p95)
-	fmt.Printf("    - Latency (p99):       %v\n", p99)
-
-	// ---------------------------------------------------------
-	// 8 Extended Operational & Failure-Mode Metrics
-	// ---------------------------------------------------------
-	// 1 & 2: Successful writes/sec & reads/sec
+	// Extended metrics aggregation
 	writesCompleted := putsCompleted.Load() + updatesCompleted.Load()
 	readsCompleted := linearGetsDone.Load() + staleGetsDone.Load()
 	writesPerSec := float64(writesCompleted) / elapsed.Seconds()
 	readsPerSec := float64(readsCompleted) / elapsed.Seconds()
 
-	// 3 & 4: Commit latency & Apply latency
 	accumMu.Lock()
 	clusterTotalCommits := accumTotalCommits
 	clusterCommitNs := accumCommitNs
@@ -1346,119 +1406,127 @@ func main() {
 	}
 	nodesMu.RUnlock()
 
-	var clusterAvgCommit time.Duration
+	var clusterAvgCommit, clusterAvgApply time.Duration
 	if clusterTotalCommits > 0 {
 		clusterAvgCommit = time.Duration(clusterCommitNs / clusterTotalCommits)
 	}
-	var clusterAvgApply time.Duration
 	if clusterTotalApplies > 0 {
 		clusterAvgApply = time.Duration(clusterApplyNs / clusterTotalApplies)
 	}
 
-	// 5: Election duration
-	var minElection, maxElection, totalElection time.Duration
-	avgElection := time.Duration(0)
+	var avgElection time.Duration
 	transitionsMu.Lock()
+	numTrans := len(transitions)
 	if len(elections) > 0 {
-		minElection = elections[0].Duration
+		var totalElection time.Duration
 		for _, el := range elections {
 			totalElection += el.Duration
-			if el.Duration < minElection {
-				minElection = el.Duration
-			}
-			if el.Duration > maxElection {
-				maxElection = el.Duration
-			}
 		}
 		avgElection = totalElection / time.Duration(len(elections))
 	}
 	transitionsMu.Unlock()
 
-	// 6: Retry amplification
 	retryAmp := 1.0
 	if cStats.TotalOperations > 0 {
 		retryAmp = float64(cStats.RawHTTPAttempts) / float64(cStats.TotalOperations)
 	}
-	retryOverheadPct := (retryAmp - 1.0) * 100.0
-	if retryOverheadPct < 0 {
-		retryOverheadPct = 0
-	}
 
-	// 7: Per-node CPU / load
 	var totalHTTPReqs uint64
 	for i := 1; i <= numNodes; i++ {
 		totalHTTPReqs += nodeStats[i].requests.Load()
 	}
 
-	fmt.Printf("\n  Operational & Consensus Resilience Metrics:\n")
-	fmt.Printf("    -----------------------------------------------------------------------------------------\n")
-	fmt.Printf("    METRIC                   VALUE                     WHY / SIGNIFICANCE\n")
-	fmt.Printf("    -----------------------------------------------------------------------------------------\n")
-	fmt.Printf("    Successful writes/sec    %-25s Actual write throughput (puts + OCC updates)\n", fmt.Sprintf("%.2f ops/sec", writesPerSec))
-	fmt.Printf("    Successful reads/sec     %-25s Actual read throughput (linearizable + stale gets)\n", fmt.Sprintf("%.2f ops/sec", readsPerSec))
-	fmt.Printf("    Commit latency           %-25s Raft replication cost (leader proposal to quorum commit)\n", fmt.Sprintf("avg: %s (max: %s)", formatDuration(clusterAvgCommit), formatDuration(clusterMaxCommit)))
-	fmt.Printf("    Apply latency            %-25s State machine processing cost (KV state apply)\n", fmt.Sprintf("avg: %s (max: %s)", formatDuration(clusterAvgApply), formatDuration(clusterMaxApply)))
-	if len(elections) > 0 {
-		fmt.Printf("    Election duration        %-25s Availability during failures (min: %s, max: %s)\n",
-			fmt.Sprintf("avg: %s", formatDuration(avgElection)), formatDuration(minElection), formatDuration(maxElection))
-	} else {
-		fmt.Printf("    Election duration        %-25s Availability during failures (0s steady state)\n", "0s (steady state)")
+	integrityTag := "PASS"
+	if intactKeys < numBenchKeys {
+		integrityTag = "FAIL"
 	}
-	fmt.Printf("    Retry amplification      %-25s Extra requests due to retries (+%.1f%% retry traffic)\n",
-		fmt.Sprintf("%.2fx", retryAmp), retryOverheadPct)
-	fmt.Printf("    Per-node CPU:                                      Identify overloaded nodes (active load share)\n")
+
+	fmt.Printf("\n========================================================================\n")
+	fmt.Printf("KAIRO CHAOS RESULTS  (%d nodes · %s workers · %s keys · %s)\n",
+		numNodes, formatCommaInt(*workersFlag), formatCommaInt(numBenchKeys), elapsed.Round(10*time.Millisecond))
+	fmt.Printf("========================================================================\n")
+	fmt.Printf("  Throughput      %s ops/sec  (writes: %s/s | reads: %s/s)\n",
+		formatCommaFloat(throughput, 0), formatCommaFloat(writesPerSec, 0), formatCommaFloat(readsPerSec, 0))
+	fmt.Printf("  Total Ops       %s  (ok: %s [%.2f%%] | failed: %s [%.2f%%])\n",
+		formatComma(totalAtt), formatComma(success), successRate, formatComma(failed), failureRate)
+	fmt.Printf("  Ops Breakdown   PUT: %s | UPDATE: %s | GET(L): %s | GET(S): %s\n",
+		formatComma(putsCompleted.Load()), formatComma(updatesCompleted.Load()),
+		formatComma(linearGetsDone.Load()), formatComma(staleGetsDone.Load()))
+	fmt.Printf("  Data Integrity  %s / %s keys intact (seeded: %s)  [%s]\n",
+		formatCommaInt(intactKeys), formatCommaInt(numBenchKeys), formatCommaInt(seededKeys), integrityTag)
+	fmt.Printf("  Latency         p50: %s | p95: %s | p99: %s | commit: %s | apply: %s\n",
+		formatDuration(p50), formatDuration(p95), formatDuration(p99),
+		formatDuration(clusterAvgCommit), formatDuration(clusterAvgApply))
+
+	catchupMu.Lock()
+	numCatchups := len(catchupEvents)
+	var totalCaughtUp uint64
+	for _, ev := range catchupEvents {
+		totalCaughtUp += ev.MissedEntries
+	}
+	fmt.Printf("  Chaos & HA      strikes: %s | elections: %d (avg %s) | reboots: %d (%s entries) | retries: %.2fx (%s absorbed)\n",
+		formatComma(atomic.LoadUint64(&chaosStrikes)), numTrans, formatDuration(avgElection),
+		numCatchups, formatComma(totalCaughtUp), retryAmp, formatComma(cStats.AbsorbedFailures))
+
+	if numCatchups > 0 {
+		fmt.Printf("\n  Recovery Catch-up:\n")
+		for _, ev := range catchupEvents {
+			fmt.Printf("    Node %d  down %-7s  caught up %-9s entries in %-7s  (%s -> %s)\n",
+				ev.NodeID, ev.OfflineDuration.Round(time.Millisecond), formatComma(ev.MissedEntries),
+				ev.CatchupDuration.Round(time.Millisecond), formatComma(ev.AppliedBefore), formatComma(ev.AppliedAfter))
+		}
+	}
+	catchupMu.Unlock()
+
+	if failed > 0 {
+		var parts []string
+		if n := errNodeCrashed.Load(); n > 0 {
+			parts = append(parts, fmt.Sprintf("crash: %s", formatComma(n)))
+		}
+		if n := errNoLeader.Load(); n > 0 {
+			parts = append(parts, fmt.Sprintf("no-leader: %s", formatComma(n)))
+		}
+		if n := errNetworkDrop.Load(); n > 0 {
+			parts = append(parts, fmt.Sprintf("partition/timeout: %s", formatComma(n)))
+		}
+		if n := errOCCConflict.Load(); n > 0 {
+			parts = append(parts, fmt.Sprintf("occ: %s", formatComma(n)))
+		}
+		if n := errOther.Load(); n > 0 {
+			parts = append(parts, fmt.Sprintf("other: %s", formatComma(n)))
+		}
+		fmt.Printf("  Failures        %s\n", strings.Join(parts, " | "))
+	}
+
+	fmt.Printf("\n  Nodes           LOAD     REQUESTS     WAL LOGS     AVG APPEND\n")
 	for i := 1; i <= numNodes; i++ {
 		reqs := nodeStats[i].requests.Load()
-		ns := nodeStats[i].cpuDurNs.Load()
 		pct := 0.0
 		if totalHTTPReqs > 0 {
 			pct = float64(reqs) / float64(totalHTTPReqs) * 100.0
 		}
-		avgHandlerDur := time.Duration(0)
-		if reqs > 0 {
-			avgHandlerDur = time.Duration(ns / reqs)
-		}
-		fmt.Printf("      |-- Node %d: %5.1f%% cluster load (%d HTTP requests, avg handler CPU: %s)\n",
-			i, pct, reqs, formatDuration(avgHandlerDur))
+		avgApp, _, appCount, _, _, _ := stores[i].Stats()
+		fmt.Printf("  Node %-10d %5.1f%%   %-12s %-12s %s\n",
+			i, pct, formatComma(reqs), formatComma(appCount), formatDuration(avgApp))
 	}
-	fmt.Printf("    Per-node disk latency:                             Identify persistence bottlenecks (storage layer)\n")
-	for i := 1; i <= numNodes; i++ {
-		avgApp, maxApp, appCount, avgSync, maxSync, syncCount := stores[i].Stats()
-		fmt.Printf("      |-- Node %d: append avg: %s (max: %s, %d logs) | sync avg: %s (max: %s, %d syncs)\n",
-			i, formatDuration(avgApp), formatDuration(maxApp), appCount,
-			formatDuration(avgSync), formatDuration(maxSync), syncCount)
-	}
-	fmt.Printf("    -----------------------------------------------------------------------------------------\n")
 
-	if len(failureTraces) > 0 {
-		fmt.Printf("\n  Sample Failure Traces (Logged During Chaos Window):\n")
+	if verbose && len(failureTraces) > 0 {
+		fmt.Printf("\n  Sample Failure Traces:\n")
 		for idx, tr := range failureTraces {
-			fmt.Printf("    [%d] %s (Worker %d) %s key=%s\n        Error: %s [Category: %s]\n",
-				idx+1, tr.Timestamp.Format("15:04:05.000"), tr.Worker, tr.Op, tr.Key, tr.Err, tr.Category)
+			fmt.Printf("    [%d] %s W%d %s %s -> %s\n",
+				idx+1, tr.Timestamp.Format("15:04:05.000"), tr.Worker, tr.Op, tr.Key, tr.Err)
 		}
 	}
 
-	// Post-chaos cluster data integrity check
-	fmt.Printf("\n  Post-Chaos Cluster Data Integrity:\n")
-	var intactKeys int
-	for i := 0; i < numBenchKeys; i++ {
-		k := fmt.Sprintf("bench-key-%d", i)
-		item, err := cli.Get(context.Background(), k)
-		if err == nil && item != nil && item.Value != "" {
-			intactKeys++
-		}
-	}
-	fmt.Printf("    - Keys Verified Intact: %d / %d keys (0 data loss, 0 state corruption)\n", intactKeys, numBenchKeys)
-	fmt.Printf("================================================================\n")
+	fmt.Printf("========================================================================\n")
 
 	if intactKeys < numBenchKeys {
-		fmt.Printf("[ERROR] DATA LOSS DETECTED: Only %d/%d keys intact!\n\n", intactKeys, numBenchKeys)
+		fmt.Printf("[FAIL] DATA LOSS: %s / %s keys intact\n\n", formatCommaInt(intactKeys), formatCommaInt(numBenchKeys))
 		os.Exit(1)
 	}
-
 	if throughput >= *targetOpsFlag {
-		fmt.Printf("[PASS] TARGET ACHIEVED: %.2f ops/sec >= %.0f ops/sec under chaos mayhem\n\n", throughput, *targetOpsFlag)
+		fmt.Printf("[PASS] %s ops/sec >= %s ops/sec target\n\n", formatCommaFloat(throughput, 0), formatCommaFloat(*targetOpsFlag, 0))
 	} else {
-		fmt.Printf("[INFO] BENCHMARK COMPLETE: %.2f ops/sec under intense chaos fault-injection (Target: >= %.0f ops/sec)\n\n", throughput, *targetOpsFlag)
+		fmt.Printf("[DONE] %s ops/sec (target: %s ops/sec)\n\n", formatCommaFloat(throughput, 0), formatCommaFloat(*targetOpsFlag, 0))
 	}
 }

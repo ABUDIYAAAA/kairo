@@ -449,3 +449,67 @@ func TestForwardErrorCode_RoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// TestRaftFSM_ConflictBacktrackingDoesNotLivelock verifies that a leader can reconcile
+// a follower holding longer, uncommitted conflicting entries from an older term without
+// optimistic pipelining resetting nextIndex into an infinite reject loop.
+func TestRaftFSM_ConflictBacktrackingDoesNotLivelock(t *testing.T) {
+	// Shared prefix: index 1..2 in term 1
+	shared := []storage.LogEntry{
+		{Index: 1, Term: 1, Data: []byte("a")},
+		{Index: 2, Term: 1, Data: []byte("b")},
+	}
+	// Leader (node 1) has term 2 entries at index 3..4
+	leaderEntries := append(append([]storage.LogEntry(nil), shared...),
+		storage.LogEntry{Index: 3, Term: 2, Data: []byte("new-1")},
+		storage.LogEntry{Index: 4, Term: 2, Data: []byte("new-2")},
+	)
+	// Partitioned follower (node 2) has LONGER conflicting term 1 entries at index 3..7
+	followerEntries := append(append([]storage.LogEntry(nil), shared...),
+		storage.LogEntry{Index: 3, Term: 1, Data: []byte("stale-1")},
+		storage.LogEntry{Index: 4, Term: 1, Data: []byte("stale-2")},
+		storage.LogEntry{Index: 5, Term: 1, Data: []byte("stale-3")},
+		storage.LogEntry{Index: 6, Term: 1, Data: []byte("stale-4")},
+		storage.LogEntry{Index: 7, Term: 1, Data: []byte("stale-5")},
+	)
+
+	leader := NewRaft(Config{ID: 1, Peers: []int{2, 3}, CurrentTerm: 2, Entries: leaderEntries})
+	follower := NewRaft(Config{ID: 2, Peers: []int{1, 3}, CurrentTerm: 1, Entries: followerEntries})
+
+	// Force node 1 to Leader in term 2 (appends no-op at index 5)
+	leader.becomeLeader()
+
+	// Exchange messages between leader and follower; must converge within a few rounds
+	converged := false
+	for round := 0; round < 10; round++ {
+		rdL := leader.Ready()
+		msgsL := rdL.Messages
+		leader.Advance()
+
+		for _, m := range msgsL {
+			if m.To == 2 {
+				_ = follower.Step(m)
+			}
+		}
+
+		rdF := follower.Ready()
+		msgsF := rdF.Messages
+		follower.Advance()
+
+		for _, m := range msgsF {
+			if m.To == 1 {
+				_ = leader.Step(m)
+			}
+		}
+
+		if leader.matchIndex[2] == leader.LastIndex() {
+			converged = true
+			break
+		}
+	}
+
+	if !converged {
+		t.Fatalf("leader/follower failed to reconcile conflicting log within 10 rounds (matchIndex=%d, nextIndex=%d, leaderLast=%d, followerLast=%d)",
+			leader.matchIndex[2], leader.nextIndex[2], leader.LastIndex(), follower.LastIndex())
+	}
+}

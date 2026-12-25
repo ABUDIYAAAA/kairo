@@ -22,6 +22,7 @@ func runContainerChaosHarness(
 	numNodes int,
 	duration time.Duration,
 	workers int,
+	numKeys int,
 	chaosRate time.Duration,
 	targetOps float64,
 	retries int,
@@ -126,9 +127,12 @@ func runContainerChaosHarness(
 	defer cli.Close()
 
 	// Pre-seed keys across cluster
-	numBenchKeys := workers * 3
-	if numBenchKeys < 100 {
-		numBenchKeys = 100
+	numBenchKeys := numKeys
+	if numBenchKeys <= 0 {
+		numBenchKeys = workers * 3
+		if numBenchKeys < 100 {
+			numBenchKeys = 100
+		}
 	}
 	fmt.Printf("[*] Pre-seeding %d keys across container cluster... ", numBenchKeys)
 	seedStart := time.Now()
