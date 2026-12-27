@@ -118,6 +118,7 @@ jobs:
   release-go-sdk:
     name: Release Go SDK & pkg.go.dev
     runs-on: ubuntu-latest
+    environment: production
     needs: [test, detect]
     if: needs.detect.outputs.go_sdk == 'true'
     outputs:
@@ -170,6 +171,7 @@ jobs:
   release-ts-sdk:
     name: Release TypeScript SDK
     runs-on: ubuntu-latest
+    environment: production
     needs: [test, detect]
     if: needs.detect.outputs.ts_sdk == 'true'
     steps:
@@ -213,6 +215,7 @@ jobs:
   release-docker:
     name: Build & Push Docker Image
     runs-on: ubuntu-latest
+    environment: production
     needs: [test, detect, release-go-sdk]
     if: always() && needs.test.result == 'success' && needs.detect.outputs.docker == 'true'
     steps:

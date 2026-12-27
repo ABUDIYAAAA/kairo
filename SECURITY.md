@@ -4,7 +4,7 @@ Security and data integrity are foundational to **Kairo**. We appreciate the com
 
 ---
 
-## 📦 Supported Versions
+##  Supported Versions
 
 Security patches are applied to the latest active development branch and release series:
 
@@ -16,13 +16,13 @@ Security patches are applied to the latest active development branch and release
 
 ---
 
-## 🚨 Reporting a Vulnerability
+## Reporting a Vulnerability
 
 **Please do NOT report security vulnerabilities through public GitHub Issues, Pull Requests, or Discussions.**
 
 Instead, report vulnerabilities privately using **GitHub Private Vulnerability Reporting**:
 
-👉 **[Report a vulnerability via GitHub Security Advisories](https://github.com/ABUDIYAAAA/kairo/security/advisories/new)**
+ **[Report a vulnerability via GitHub Security Advisories](https://github.com/ABUDIYAAAA/kairo/security/advisories/new)**
 
 ### What to Include in Your Report
 
@@ -43,7 +43,7 @@ To help us investigate and resolve the issue quickly, please include:
 
 ---
 
-## 🛡️ Security Architecture & Production Hardening Guide
+## Security Architecture & Production Hardening Guide
 
 Understanding Kairo's security boundaries helps you deploy it safely in staging or production environments:
 
@@ -78,7 +78,7 @@ If you do not want `/docs` or `/openapi.yaml` reachable externally, block those 
 
 ---
 
-## 📋 Known Scope Boundaries
+## Known Scope Boundaries
 
 - **Plaintext local dev defaults:** Using `kairo:kairo-secret` over `http://127.0.0.1` in local Docker Compose is intentional for frictionless onboarding and is documented above as unsuitable for production.
 - **Internal Raft transport encryption:** Native TLS on port `8000` is currently delegated to network-layer isolation (VPC/VPN/mesh) rather than built into `internal/transport`.
