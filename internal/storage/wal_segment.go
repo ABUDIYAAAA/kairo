@@ -27,7 +27,8 @@ type walSegment struct {
 	id         uint64
 	path       string
 	file       *os.File
-	size       int64
+	size       int64 // logical valid WAL offset
+	allocated  int64 // physical pre-allocated file size on disk
 	firstIndex uint64
 	lastIndex  uint64
 }
@@ -100,7 +101,10 @@ func appendEncodedEntry(dst []byte, e LogEntry) []byte {
 }
 
 // openWALSegment opens or creates a WAL segment file for read/write.
-func openWALSegment(dir string, id uint64) (*walSegment, error) {
+// If preallocBytes > 0 and the file is smaller than preallocBytes, the file is
+// pre-allocated to preallocBytes once so subsequent WriteAt+Sync calls avoid
+// inode file-size metadata updates on every fsync.
+func openWALSegment(dir string, id uint64, preallocBytes int64) (*walSegment, error) {
 	p := filepath.Join(dir, segmentFileName(id))
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
@@ -111,21 +115,63 @@ func openWALSegment(dir string, id uint64) (*walSegment, error) {
 		_ = f.Close()
 		return nil, err
 	}
+	allocated := fi.Size()
+	if preallocBytes > 0 && allocated == 0 {
+		if err := f.Truncate(preallocBytes); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		allocated = preallocBytes
+	}
 	return &walSegment{
-		id:   id,
-		path: p,
-		file: f,
-		size: fi.Size(),
+		id:        id,
+		path:      p,
+		file:      f,
+		size:      fi.Size(),
+		allocated: allocated,
 	}, nil
 }
 
-func (s *walSegment) truncateTo(offset int64) error {
+func (s *walSegment) truncateTo(offset int64, preallocBytes int64) error {
 	if err := s.file.Truncate(offset); err != nil {
 		return err
+	}
+	allocated := offset
+	if preallocBytes > offset {
+		if err := s.file.Truncate(preallocBytes); err != nil {
+			return err
+		}
+		allocated = preallocBytes
 	}
 	if _, err := s.file.Seek(offset, io.SeekStart); err != nil {
 		return err
 	}
 	s.size = offset
+	s.allocated = allocated
 	return s.file.Sync()
+}
+
+func (s *walSegment) sealAndClose() error {
+	if s.file == nil {
+		return nil
+	}
+	var firstErr error
+	if s.allocated > s.size {
+		if err := s.file.Truncate(s.size); err != nil {
+			firstErr = err
+		}
+		s.allocated = s.size
+	}
+	if err := s.file.Sync(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if err := s.file.Close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	s.file = nil
+	return firstErr
 }

@@ -599,6 +599,21 @@ func (s *Server) dispatch(opCode byte, data []byte) (byte, []byte) {
 			return StatusError, []byte(err.Error())
 		}
 		resps := make([]BatchSubResp, len(reqs))
+		if canParallelizeBatch(reqs) {
+			// Fan out independent write sub-ops concurrently so Raft group-commits them in a single WAL fsync
+			// while preserving exact response ordering by index.
+			var wg sync.WaitGroup
+			wg.Add(len(reqs))
+			for i, r := range reqs {
+				go func(idx int, sub BatchSubReq) {
+					defer wg.Done()
+					st, respPayload := s.dispatch(sub.OpCode, sub.Payload)
+					resps[idx] = BatchSubResp{Status: st, Payload: respPayload}
+				}(i, r)
+			}
+			wg.Wait()
+			return StatusOK, EncodeBatchResp(resps)
+		}
 		for i, r := range reqs {
 			if r.OpCode == OpBatch || r.OpCode == OpWatch || r.OpCode == OpUnwatch {
 				resps[i] = BatchSubResp{Status: StatusError, Payload: []byte("nested batch/watch unsupported")}
@@ -612,6 +627,36 @@ func (s *Server) dispatch(opCode byte, data []byte) (byte, []byte) {
 	default:
 		return StatusError, []byte(fmt.Sprintf("unknown opcode %d", opCode))
 	}
+}
+
+// canParallelizeBatch returns true when a batch consists of 2+ write ops (OpPut/OpDelete)
+// targeting distinct keys so they can be proposed concurrently into a single Raft group-commit
+// without violating intra-batch read-your-writes or same-key ordering.
+func canParallelizeBatch(reqs []BatchSubReq) bool {
+	if len(reqs) < 2 {
+		return false
+	}
+	seen := make(map[string]struct{}, len(reqs))
+	for _, r := range reqs {
+		var key string
+		var err error
+		switch r.OpCode {
+		case OpPut:
+			key, _, _, err = DecodePutReq(r.Payload)
+		case OpDelete:
+			key, err = DecodeDeleteReq(r.Payload)
+		default:
+			return false
+		}
+		if err != nil {
+			return false
+		}
+		if _, dup := seen[key]; dup {
+			return false
+		}
+		seen[key] = struct{}{}
+	}
+	return true
 }
 
 func (s *Server) trackConn(c net.Conn, add bool) {

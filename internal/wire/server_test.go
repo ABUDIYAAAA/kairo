@@ -3,6 +3,7 @@ package wire
 import (
 	"bufio"
 	"net"
+	"sync"
 	"testing"
 
 	"github.com/ABUDIYAAAA/kairo/internal/auth"
@@ -10,11 +11,14 @@ import (
 )
 
 type fakeKVBackend struct {
+	mu   sync.Mutex
 	data map[string]state.Item
 }
 
 func (f *fakeKVBackend) Leader() int { return 1 }
 func (f *fakeKVBackend) Get(key string) (state.Item, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	item, ok := f.data[key]
 	if !ok {
 		return state.Item{}, state.ErrKeyNotFound
@@ -29,11 +33,15 @@ func (f *fakeKVBackend) ExecuteOrForwardLinearizableGet(key string) (state.Item,
 	return f.Get(key)
 }
 func (f *fakeKVBackend) ExecuteOrForwardPut(key, value string, _ *uint64) (state.Item, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	item := state.Item{Value: value, Version: 1, ModRevision: 1}
 	f.data[key] = item
 	return item, nil
 }
 func (f *fakeKVBackend) ExecuteOrForwardDelete(key string) (state.Item, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	item, ok := f.data[key]
 	if !ok {
 		return state.Item{}, state.ErrKeyNotFound
@@ -222,5 +230,31 @@ func TestWireServer_BatchAndRedirect(t *testing.T) {
 	lid, laddr, ok := DecodeRedirect(redir)
 	if !ok || lid != 2 || laddr != "127.0.0.1:9002" {
 		t.Fatalf("DecodeRedirect mismatch: ok=%v id=%d addr=%q", ok, lid, laddr)
+	}
+
+	// Parallel OpBatch: homogeneous distinct-key PUTs execute concurrently and preserve order
+	parReq := EncodeBatchReq([]BatchSubReq{
+		{OpCode: OpPut, Payload: EncodePutReq("p1", "pv1", nil)},
+		{OpCode: OpPut, Payload: EncodePutReq("p2", "pv2", nil)},
+		{OpCode: OpPut, Payload: EncodePutReq("p3", "pv3", nil)},
+	})
+	if err := WriteFrame(bw, 43, OpBatch, parReq); err != nil {
+		t.Fatalf("WriteFrame parallel BATCH: %v", err)
+	}
+	_ = bw.Flush()
+
+	reqID, respSt, payload, err = ReadFrame(br)
+	if err != nil || reqID != 43 || respSt != StatusOK {
+		t.Fatalf("parallel BATCH reply failed: reqID=%d st=%d err=%v", reqID, respSt, err)
+	}
+	parResps, err := DecodeBatchResp(payload)
+	if err != nil || len(parResps) != 3 {
+		t.Fatalf("DecodeBatchResp parallel: len=%d err=%v", len(parResps), err)
+	}
+	for i, exp := range []string{"pv1", "pv2", "pv3"} {
+		v, _, _, decErr := DecodeItemResp(parResps[i].Payload)
+		if decErr != nil || parResps[i].Status != StatusOK || v != exp {
+			t.Fatalf("parallel sub-resp %d mismatch: st=%d val=%q err=%v", i, parResps[i].Status, v, decErr)
+		}
 	}
 }

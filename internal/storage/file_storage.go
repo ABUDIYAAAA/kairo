@@ -152,7 +152,7 @@ func (fs *FileStorage) recoverSegments() error {
 	}
 
 	if len(ids) == 0 {
-		seg, err := openWALSegment(fs.dir, 1)
+		seg, err := openWALSegment(fs.dir, 1, fs.maxSegmentBytes)
 		if err != nil {
 			return err
 		}
@@ -165,7 +165,7 @@ func (fs *FileStorage) recoverSegments() error {
 	lenBuf := make([]byte, 4)
 
 	for segIdx, id := range ids {
-		seg, err := openWALSegment(fs.dir, id)
+		seg, err := openWALSegment(fs.dir, id, 0)
 		if err != nil {
 			return err
 		}
@@ -188,6 +188,10 @@ func (fs *FileStorage) recoverSegments() error {
 			}
 
 			payloadLen := binary.LittleEndian.Uint32(lenBuf)
+			// Zero-filled tail from pre-allocated WAL segment marks clean logical EOF
+			if payloadLen == 0 {
+				break
+			}
 			if payloadLen < walHeaderOverhead {
 				torn = true
 				break
@@ -244,7 +248,7 @@ func (fs *FileStorage) recoverSegments() error {
 		}
 
 		if torn {
-			if err := seg.truncateTo(validOffset); err != nil {
+			if err := seg.truncateTo(validOffset, fs.maxSegmentBytes); err != nil {
 				_ = seg.file.Close()
 				return err
 			}
@@ -258,11 +262,18 @@ func (fs *FileStorage) recoverSegments() error {
 			return nil
 		}
 
-		if _, err := seg.file.Seek(validOffset, io.SeekStart); err != nil {
-			_ = seg.file.Close()
-			return err
+		if segIdx == len(ids)-1 && seg.allocated < fs.maxSegmentBytes {
+			if err := seg.truncateTo(validOffset, fs.maxSegmentBytes); err != nil {
+				_ = seg.file.Close()
+				return err
+			}
+		} else {
+			if _, err := seg.file.Seek(validOffset, io.SeekStart); err != nil {
+				_ = seg.file.Close()
+				return err
+			}
+			seg.size = validOffset
 		}
-		seg.size = validOffset
 		fs.segments = append(fs.segments, seg)
 		fs.activeSeg = seg
 	}
@@ -280,20 +291,16 @@ func (fs *FileStorage) recoverSegments() error {
 
 func (fs *FileStorage) rotateSegmentLocked() error {
 	if fs.activeSeg != nil {
-		if err := fs.activeSeg.file.Sync(); err != nil {
+		if err := fs.activeSeg.sealAndClose(); err != nil {
 			return err
 		}
-		if err := fs.activeSeg.file.Close(); err != nil {
-			return err
-		}
-		fs.activeSeg.file = nil
 	}
 
 	nextID := uint64(1)
 	if len(fs.segments) > 0 {
 		nextID = fs.segments[len(fs.segments)-1].id + 1
 	}
-	seg, err := openWALSegment(fs.dir, nextID)
+	seg, err := openWALSegment(fs.dir, nextID, fs.maxSegmentBytes)
 	if err != nil {
 		return err
 	}
@@ -350,14 +357,17 @@ func (fs *FileStorage) Append(entries ...LogEntry) error {
 		fs.entries = append(fs.entries, entry)
 	}
 
-	if _, err := seg.file.Write(fs.writeBuf); err != nil {
+	if _, err := seg.file.WriteAt(fs.writeBuf, baseOffset); err != nil {
 		return fmt.Errorf("failed to write WAL batch: %w", err)
 	}
 	if err := seg.file.Sync(); err != nil {
 		return fmt.Errorf("failed to fsync WAL batch: %w", err)
 	}
 
-	seg.size += int64(len(fs.writeBuf))
+	seg.size = baseOffset + int64(len(fs.writeBuf))
+	if seg.size > seg.allocated {
+		seg.allocated = seg.size
+	}
 	if seg.firstIndex == 0 {
 		seg.firstIndex = entries[0].Index
 	}
@@ -419,7 +429,7 @@ func (fs *FileStorage) truncateLocked(fromIndex uint64) error {
 		}
 		targetSeg.file = f
 	}
-	if err := targetSeg.truncateTo(loc.offset); err != nil {
+	if err := targetSeg.truncateTo(loc.offset, fs.maxSegmentBytes); err != nil {
 		return fmt.Errorf("failed to truncate segment at offset %d: %w", loc.offset, err)
 	}
 
@@ -688,20 +698,13 @@ func (fs *FileStorage) compactLocked(compactIndex, compactTerm uint64) error {
 	return nil
 }
 
-// Close flushes and closes the active WAL segment handle.
+// Close flushes, trims unused pre-allocated tail, and closes the active WAL segment handle.
 func (fs *FileStorage) Close() error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	var firstErr error
-	if fs.activeSeg != nil && fs.activeSeg.file != nil {
-		if err := fs.activeSeg.file.Sync(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		if err := fs.activeSeg.file.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		fs.activeSeg.file = nil
+	if fs.activeSeg != nil {
+		return fs.activeSeg.sealAndClose()
 	}
-	return firstErr
+	return nil
 }
