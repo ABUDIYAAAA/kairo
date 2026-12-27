@@ -11,6 +11,7 @@ import (
 	stdnet "net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -698,6 +699,17 @@ func main() {
 			os.Exit(1)
 		}
 		defer os.RemoveAll(diskRoot)
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		go func() {
+			sig := <-sigCh
+			fmt.Printf("\n[!] Caught %v, cleaning up temp WAL dir %s...\n", sig, diskRoot)
+			_ = os.RemoveAll(diskRoot)
+			if sig == os.Interrupt {
+				os.Exit(130)
+			}
+			os.Exit(143)
+		}()
 	}
 
 	addrs := make(map[int]string)
