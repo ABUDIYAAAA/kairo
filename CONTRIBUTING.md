@@ -13,6 +13,7 @@ By participating in this project, you agree to abide by our **[Code of Conduct](
 - [Ways Anyone Can Contribute](#-ways-anyone-can-contribute)
 - [Getting Started: Local Development Setup](#-getting-started-local-development-setup)
 - [Step-by-Step Contribution Workflow](#-step-by-step-contribution-workflow)
+- [Branching Strategy & Automated Releases](#-branching-strategy--automated-releases)
 - [Navigating the Codebase & Design Invariants](#-navigating-the-codebase--design-invariants)
 - [Coding Standards & Conventions](#-coding-standards--conventions)
 - [Testing & Verification Checklist](#-testing--verification-checklist)
@@ -90,10 +91,10 @@ make stop
 
 ## 🔀 Step-by-Step Contribution Workflow
 
-1. **Sync with `main` before starting:**
+1. **Sync with `develop` (or `main` for hotfixes) before starting:**
    ```bash
-   git checkout main
-   git pull upstream main
+   git checkout develop
+   git pull upstream develop
    ```
 
 2. **Create a descriptive branch:**
@@ -112,12 +113,47 @@ make stop
    ```bash
    git commit -m "feat(raft): add batching support for append entries"
    ```
+   > Commit prefixes drive automated release versioning when merged to `main`: `fix:` / `perf:` / `chore:` → **patch**, `feat:` → **minor**, `BREAKING CHANGE` or `!:` → **major**.
 
 6. **Push and open a Pull Request:**
    ```bash
    git push origin feat/your-feature-name
    ```
-   Then open a PR against `ABUDIYAAAA/kairo:main` and fill out the [Pull Request template](./.github/PULL_REQUEST_TEMPLATE.md).
+   Open a PR against `ABUDIYAAAA/kairo:develop` (or `main` for urgent fixes) and fill out the [Pull Request template](./.github/PULL_REQUEST_TEMPLATE.md).
+
+---
+
+## 🌳 Branching Strategy & Automated Releases
+
+| Branch | Purpose | CI / Release Behavior |
+| :--- | :--- | :--- |
+| **`main`** | Production & releases (protected) | Merging runs all tests, then selectively releases changed SDKs (semver tags + `pkg.go.dev` + npm) and rebuilds/pushes the Docker image. |
+| **`develop`** | Integration branch for upcoming changes | Runs CI checks (`gofmt`, `go vet`, Go `-race` tests, TS SDK build/tests, Docker build check) on every push and PR. |
+| **`feat/*`, `fix/*`, `docs/*`, `test/*`, `chore/*`** | Short-lived feature/fix branches | Branch off `develop`, open a PR back to `develop` (or `main` for urgent hotfixes). |
+
+### What Happens Automatically on Merge to `main`
+
+The [`Test & Release`](./.github/workflows/release.yml) workflow runs:
+
+1. **Tests:** `go vet ./...`, `go test -race -count=1 ./internal/... ./pkg/... ./cmd/...`, and TypeScript SDK `typecheck`, `build`, and unit tests.
+2. **Go SDK Release** (when `pkg/client/`, `internal/wire/`, or `internal/state/` changed):
+   - Computes the next semver tag (`vX.Y.Z`) from Conventional Commits.
+   - Creates & pushes the tag and a GitHub Release with auto-generated notes.
+   - Triggers `pkg.go.dev` indexing via `GOPROXY=proxy.golang.org go list -m`.
+3. **TypeScript SDK Release** (when `sdk/typescript/` changed):
+   - Bumps `sdk/typescript/package.json` version and pushes a `ts-vX.Y.Z` tag (`[skip ci]`).
+   - Publishes `@abudiyaaaa/kairo-js` to npm when the `NPM_TOKEN` repository secret is configured.
+4. **Docker Image Rebuild & Push** (when `cmd/`, `internal/`, `pkg/`, `api/`, `go.mod`, `go.sum`, or `Dockerfile` changed):
+   - Publishes `ghcr.io/abudiyaaaa/kairo:latest`, `:sha-<short>`, and `:vX.Y.Z` automatically via `GITHUB_TOKEN`.
+   - Also publishes to Docker Hub (`<user>/kairo`) when `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` secrets are configured.
+
+### Optional Repository Secrets (Settings → Secrets and variables → Actions)
+
+| Secret | Required For |
+| :--- | :--- |
+| `NPM_TOKEN` | Publishing `@abudiyaaaa/kairo-js` to npmjs.org |
+| `DOCKERHUB_USERNAME` | Pushing Docker images to Docker Hub (in addition to GHCR) |
+| `DOCKERHUB_TOKEN` | Docker Hub access token |
 
 ---
 
@@ -132,9 +168,10 @@ Understanding Kairo's core architectural rules will help your PR sail through re
 | `internal/state/` | Versioned KV store, CAS, memory limits, watchers | Thread-safe, deterministic application of committed commands. Deduplicates retried writes via Raft §8 client sessions (`ClientID` + `SequenceNum`). |
 | `internal/auth/` | HTTP Basic Auth & `auth.json` persistence | **Constant-time credential comparison** (`crypto/subtle`). Never log plaintext passwords. `auth.json` must be written with `0600` permissions. |
 | `internal/api/` | HTTP & SSE handlers | Standard JSON responses/errors via `writeJSON` / `writeError`. Every HTTP endpoint change must also update `api/openapi.yaml`. |
-| `pkg/client/` | Go Client SDK | **Zero third-party dependencies**—pure Go standard library only. Thread-safe singleton design. |
-| `pkg/proxy/` | Smart L7 Cluster Proxy | Routes writes to leader, spreads reads across healthy nodes, isolates long-lived SSE `/watch` streams to followers/learners. |
-| `sdk/typescript/` | TypeScript SDK (`@abudiyaaaa/kairo-js`) | **Zero runtime dependencies**—standard Web APIs (`fetch`, `ReadableStream`, `AbortController`) so it works across Node 18+, Bun, Deno, Edge, and browsers. |
+| `internal/wire/` | Multiplexed binary `KRP1` TCP protocol | Single-port `MuxListener` serving both `KRP1` binary and HTTP/1.1. Preserve zero-alloc read/write fast paths. |
+| `pkg/client/` | Go Client SDK | Uses `KRP1` binary TCP by default (automatic HTTP fallback). Zero third-party dependencies. |
+| `pkg/proxy/` | Smart Cluster Proxy | Zero-decode `KRP1` binary proxy + HTTP/SSE router. Routes writes to leader, spreads reads/watches across followers. |
+| `sdk/typescript/` | TypeScript SDK (`@abudiyaaaa/kairo-js`) | **Zero runtime dependencies**—uses `KRP1` binary TCP in Node.js by default with automatic `fetch`/SSE fallback for browsers and Edge runtimes. |
 | `tests/` | Simulation, linearizability, Testcontainers & chaos | Deterministic simulations must remain reproducible and free of flaky wall-clock assumptions where possible. |
 
 ---

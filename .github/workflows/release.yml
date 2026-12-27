@@ -1,0 +1,264 @@
+name: Test & Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Run Tests Before Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Go vet & race tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./internal/... ./pkg/... ./cmd/...
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: TypeScript SDK typecheck, build & unit tests
+        working-directory: sdk/typescript
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npx vitest run tests/config-and-pool.test.ts tests/cluster.test.ts
+
+  detect:
+    name: Detect Changed Components
+    runs-on: ubuntu-latest
+    needs: test
+    outputs:
+      go_sdk: ${{ steps.changes.outputs.go_sdk }}
+      ts_sdk: ${{ steps.changes.outputs.ts_sdk }}
+      docker: ${{ steps.changes.outputs.docker }}
+      bump: ${{ steps.bump.outputs.bump }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: changes
+        name: Check changed paths
+        run: |
+          BEFORE="${{ github.event.before }}"
+          AFTER="${{ github.sha }}"
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$BEFORE" 2>/dev/null; then
+            BEFORE=$(git rev-parse HEAD~1 2>/dev/null || echo "")
+          fi
+
+          if [ -z "$BEFORE" ]; then
+            echo "go_sdk=true" >> "$GITHUB_OUTPUT"
+            echo "ts_sdk=true" >> "$GITHUB_OUTPUT"
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          FILES=$(git diff --name-only "$BEFORE" "$AFTER")
+          echo "Changed files:"
+          echo "$FILES"
+
+          GO_SDK=false
+          TS_SDK=false
+          DOCKER=false
+
+          if echo "$FILES" | grep -qE '^(pkg/client/|internal/wire/|internal/state/)'; then
+            GO_SDK=true
+          fi
+          if echo "$FILES" | grep -qE '^sdk/typescript/' && ! echo "$FILES" | grep -qx 'sdk/typescript/package.json'; then
+            TS_SDK=true
+          fi
+          if echo "$FILES" | grep -qE '^(cmd/|internal/|pkg/|api/|go\.mod|go\.sum|Dockerfile)'; then
+            DOCKER=true
+          fi
+
+          echo "go_sdk=$GO_SDK" >> "$GITHUB_OUTPUT"
+          echo "ts_sdk=$TS_SDK" >> "$GITHUB_OUTPUT"
+          echo "docker=$DOCKER" >> "$GITHUB_OUTPUT"
+
+      - id: bump
+        name: Determine semver bump from commit messages
+        run: |
+          BEFORE="${{ github.event.before }}"
+          AFTER="${{ github.sha }}"
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$BEFORE" 2>/dev/null; then
+            MSGS=$(git log -1 --pretty=%B)
+          else
+            MSGS=$(git log --pretty=%B "$BEFORE..$AFTER")
+          fi
+
+          BUMP="patch"
+          if echo "$MSGS" | grep -qE 'BREAKING CHANGE|^[a-z]+(\([^)]+\))?!:'; then
+            BUMP="major"
+          elif echo "$MSGS" | grep -qE '^feat(\([^)]+\))?:'; then
+            BUMP="minor"
+          fi
+          echo "bump=$BUMP" >> "$GITHUB_OUTPUT"
+
+  release-go-sdk:
+    name: Release Go SDK & pkg.go.dev
+    runs-on: ubuntu-latest
+    needs: [test, detect]
+    if: needs.detect.outputs.go_sdk == 'true'
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - id: version
+        name: Compute next Go semver tag
+        run: |
+          git fetch --tags --force
+          LATEST=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)
+          if [ -z "$LATEST" ]; then
+            NEXT="v0.1.0"
+          else
+            VER="${LATEST#v}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$VER"
+            case "${{ needs.detect.outputs.bump }}" in
+              major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+              minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+              *)     PATCH=$((PATCH + 1)) ;;
+            esac
+            NEXT="v${MAJOR}.${MINOR}.${PATCH}"
+          fi
+          echo "Latest: ${LATEST:-none} -> Next: $NEXT"
+          echo "tag=$NEXT" >> "$GITHUB_OUTPUT"
+
+      - name: Create git tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "$TAG"
+          gh release create "$TAG" --generate-notes --title "Kairo $TAG"
+
+      - name: Trigger pkg.go.dev indexing
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          GOPROXY=proxy.golang.org go list -m "github.com/ABUDIYAAAA/kairo@${TAG}" || true
+
+  release-ts-sdk:
+    name: Release TypeScript SDK
+    runs-on: ubuntu-latest
+    needs: [test, detect]
+    if: needs.detect.outputs.ts_sdk == 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Bump version, build & tag
+        working-directory: sdk/typescript
+        run: |
+          npm ci
+          NEW_VER=$(npm version "${{ needs.detect.outputs.bump }}" --no-git-tag-version)
+          npm run build
+          echo "NEW_VER=$NEW_VER" >> "$GITHUB_ENV"
+
+      - name: Commit bumped version and push tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add sdk/typescript/package.json
+          git commit -m "chore(sdk-ts): release ${NEW_VER} [skip ci]"
+          git tag -a "ts-${NEW_VER}" -m "TypeScript SDK ${NEW_VER}"
+          git push origin HEAD:main "ts-${NEW_VER}"
+
+      - name: Publish to npm
+        working-directory: sdk/typescript
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN secret not set; skipping npm publish (version bump and tag pushed)."
+            exit 0
+          fi
+          npm publish --access public
+
+  release-docker:
+    name: Build & Push Docker Image
+    runs-on: ubuntu-latest
+    needs: [test, detect, release-go-sdk]
+    if: always() && needs.test.result == 'success' && needs.detect.outputs.docker == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Compute image tags
+        id: tags
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          OWNER_LC=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          TAGS="ghcr.io/${OWNER_LC}/kairo:latest,ghcr.io/${OWNER_LC}/kairo:sha-${SHORT_SHA}"
+          if [ -n "${{ needs.release-go-sdk.outputs.tag }}" ]; then
+            TAGS="${TAGS},ghcr.io/${OWNER_LC}/kairo:${{ needs.release-go-sdk.outputs.tag }}"
+          fi
+          if [ -n "${{ secrets.DOCKERHUB_USERNAME }}" ] && [ -n "${{ secrets.DOCKERHUB_TOKEN }}" ]; then
+            TAGS="${TAGS},${{ secrets.DOCKERHUB_USERNAME }}/kairo:latest,${{ secrets.DOCKERHUB_USERNAME }}/kairo:sha-${SHORT_SHA}"
+            if [ -n "${{ needs.release-go-sdk.outputs.tag }}" ]; then
+              TAGS="${TAGS},${{ secrets.DOCKERHUB_USERNAME }}/kairo:${{ needs.release-go-sdk.outputs.tag }}"
+            fi
+          fi
+          echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Docker Hub (optional)
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
