@@ -1295,7 +1295,6 @@ func (s *KVStore) Restore(data []byte) error {
 	}
 
 	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
 
 	for i := range s.shards {
 		sh := &s.shards[i]
@@ -1371,10 +1370,10 @@ func (s *KVStore) Restore(data []byte) error {
 		hub.Reset(snap.Revision)
 	}
 
+	s.writeMu.Unlock()
+
 	if authHook != nil && len(authCopy) > 0 {
-		// Invoke outside writeMu via deferred call? Actually defer s.writeMu.Unlock() runs on return;
-		// calling authHook in a non-blocking manner or after unlocking avoids lock-order inversion.
-		defer authHook(authCopy)
+		authHook(authCopy)
 	}
 
 	return nil
