@@ -210,8 +210,12 @@ func (s *KVStore) ApplyTxn(clientID string, seqNum uint64, txn *TxnCommand) (Txn
 	defer s.writeMu.Unlock()
 
 	if clientID != "" && seqNum > 0 {
-		if session, ok := s.clientSessions[clientID]; ok && session.result.SequenceNum >= seqNum && session.result.TxnResult != nil {
-			return *session.result.TxnResult, nil
+		if session, ok := s.clientSessions[clientID]; ok && session.result.SequenceNum >= seqNum {
+			if session.result.TxnResult != nil {
+				return *session.result.TxnResult, nil
+			}
+			// A newer request from this client has already been applied; never re-execute a stale Txn retry.
+			return TxnResult{Revision: s.revision.Load()}, nil
 		}
 	}
 
@@ -279,6 +283,9 @@ func (s *KVStore) ApplyTxn(clientID string, seqNum uint64, txn *TxnCommand) (Txn
 				}
 			}
 			newSz := itemSize(op.Key, op.Value)
+			if maxMem > 0 && newSz > maxMem {
+				return TxnResult{}, ErrMemoryLimitExceeded
+			}
 			netDelta += newSz - st.size
 			nextVer := uint64(1)
 			if st.exists {

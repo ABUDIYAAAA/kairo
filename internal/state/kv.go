@@ -1083,6 +1083,9 @@ func (s *KVStore) ApplyBatch(ops []Command) ([]Item, error) {
 				}
 			}
 			newSz := itemSize(op.Key, op.Value)
+			if maxMem > 0 && newSz > maxMem {
+				return nil, ErrMemoryLimitExceeded
+			}
 			netDelta += newSz - st.size
 			nextVer := uint64(1)
 			if st.exists {

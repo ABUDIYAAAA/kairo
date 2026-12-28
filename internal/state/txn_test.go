@@ -135,3 +135,53 @@ func TestCommandCodecTxnRoundTrip(t *testing.T) {
 		t.Fatalf("decoded Else mismatch: %+v", dec.Txn.Else)
 	}
 }
+
+
+func TestApplyTxnLRUAtomicityAndStaleDedupNoReexecution(t *testing.T) {
+	kv := NewKVStore()
+	defer kv.Close()
+
+	// 1. Under EvictionPolicyLRU, a single oversized value in Then[1] must fail in Phase 1
+	// dry-run BEFORE Then[0] mutates the store (zero partial commit).
+	kv.SetMemoryLimit(128, EvictionPolicyLRU)
+	kv.Put("k/a", "init")
+
+	oversized := string(make([]byte, 200))
+	_, err := kv.ApplyTxn("", 0, &TxnCommand{
+		Then: []TxnOp{
+			{Op: OpPut, Key: "k/a", Value: "mutated"},
+			{Op: OpPut, Key: "k/b", Value: oversized},
+		},
+	})
+	if !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded for oversized Then[1] under LRU, got %v", err)
+	}
+	gotA, err := kv.Get("k/a")
+	if err != nil || gotA.Value != "init" {
+		t.Fatalf("partial commit leaked under LRU eviction: k/a=%q (err=%v)", gotA.Value, err)
+	}
+
+	// 2. Dedup bypass prevention: Txn(seq=1), then Put(seq=2), then delayed retry of Txn(seq=1)
+	// must NOT re-execute Txn(seq=1).
+	kv.SetMemoryLimit(0, EvictionPolicyReject)
+	res1, err := kv.ApplyTxn("cli-dedup", 1, &TxnCommand{
+		Then: []TxnOp{{Op: OpPut, Key: "dedup/k", Value: "from-txn-1"}},
+	})
+	if err != nil || !res1.Succeeded {
+		t.Fatalf("Txn(seq=1) failed: (%+v, %v)", res1, err)
+	}
+	if _, err := kv.PutFull("cli-dedup", 2, "dedup/k", "from-put-2", nil, 0, 0); err != nil {
+		t.Fatalf("Put(seq=2) failed: %v", err)
+	}
+
+	// Delayed retry of Txn(seq=1) after Put(seq=2) must be ignored (no overwrite back to "from-txn-1").
+	if _, err := kv.ApplyTxn("cli-dedup", 1, &TxnCommand{
+		Then: []TxnOp{{Op: OpPut, Key: "dedup/k", Value: "from-txn-1"}},
+	}); err != nil {
+		t.Fatalf("stale retry of Txn(seq=1) returned error: %v", err)
+	}
+	gotDedup, err := kv.Get("dedup/k")
+	if err != nil || gotDedup.Value != "from-put-2" {
+		t.Fatalf("stale Txn(seq=1) retry overwrote Put(seq=2): got %q", gotDedup.Value)
+	}
+}
