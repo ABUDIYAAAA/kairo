@@ -49,6 +49,14 @@ type clientDedupBackend interface {
 	ExecuteOrForwardDeleteWithClient(clientID string, seqNum uint64, key string) (state.Item, error)
 }
 
+type linearizableScanBackend interface {
+	ExecuteOrForwardLinearizableScanPrefix(prefix string) (map[string]state.Item, uint64, error)
+}
+
+type atomicBatchBackend interface {
+	ExecuteOrForwardBatchWrite(ops []state.Command) ([]state.Item, error)
+}
+
 // KVBackend defines the narrow seam required by the binary TCP wire server.
 // Decouples wire framing and connection multiplexing from the full RaftServer surface.
 type KVBackend interface {
@@ -664,20 +672,37 @@ func (s *Server) dispatch(principal *auth.User, opCode byte, data []byte) (byte,
 		return s.encodeItemOrErr(item, err)
 
 	case OpScanPrefix:
-		prefix, err := DecodeScanReq(data)
+		prefix, stale, err := DecodeScanReqWithStale(data)
 		if err != nil {
 			return StatusError, []byte(err.Error())
 		}
 		if !principal.CanRead(prefix) {
 			return StatusUnauthorized, []byte("forbidden: scan not permitted for prefix")
 		}
-		scanner, ok := s.rs.(interface {
-			ScanPrefix(prefix string) map[string]state.Item
-		})
-		if !ok {
-			return StatusError, []byte("prefix scan unsupported")
+		var items map[string]state.Item
+		if !stale {
+			if ls, ok := s.rs.(linearizableScanBackend); ok {
+				var scanErr error
+				items, _, scanErr = ls.ExecuteOrForwardLinearizableScanPrefix(prefix)
+				if scanErr != nil {
+					return s.encodeItemOrErr(state.Item{}, scanErr)
+				}
+			} else if scanner, ok := s.rs.(interface {
+				ScanPrefix(prefix string) map[string]state.Item
+			}); ok {
+				items = scanner.ScanPrefix(prefix)
+			} else {
+				return StatusError, []byte("prefix scan unsupported")
+			}
+		} else {
+			scanner, ok := s.rs.(interface {
+				ScanPrefix(prefix string) map[string]state.Item
+			})
+			if !ok {
+				return StatusError, []byte("prefix scan unsupported")
+			}
+			items = scanner.ScanPrefix(prefix)
 		}
-		items := scanner.ScanPrefix(prefix)
 		entries := make([]ScanEntry, 0, len(items))
 		for k, it := range items {
 			if !principal.CanRead(k) {
@@ -697,28 +722,58 @@ func (s *Server) dispatch(principal *auth.User, opCode byte, data []byte) (byte,
 		if err != nil {
 			return StatusError, []byte(err.Error())
 		}
-		resps := make([]BatchSubResp, len(reqs))
-		if canParallelizeBatch(reqs) {
-			// Fan out independent write sub-ops concurrently (bounded by batchSem) so Raft group-commits
-			// them in a single WAL fsync while preserving exact response ordering by index.
-			const maxBatchParallel = 64
-			batchSem := make(chan struct{}, maxBatchParallel)
-			var wg sync.WaitGroup
-			wg.Add(len(reqs))
+		// All-write batches execute atomically (all-or-nothing) in a single Raft log entry.
+		if ab, ok := s.rs.(atomicBatchBackend); ok && isAllWriteBatch(reqs) {
+			ops := make([]state.Command, len(reqs))
 			for i, r := range reqs {
-				batchSem <- struct{}{}
-				go func(idx int, sub BatchSubReq) {
-					defer func() {
-						<-batchSem
-						wg.Done()
-					}()
-					st, respPayload := s.dispatch(principal, sub.OpCode, sub.Payload)
-					resps[idx] = BatchSubResp{Status: st, Payload: respPayload}
-				}(i, r)
+				switch r.OpCode {
+				case OpPut:
+					key, val, expVer, cid, seq, decErr := DecodePutReqWithClient(r.Payload)
+					if decErr != nil {
+						return StatusError, []byte(decErr.Error())
+					}
+					if !principal.CanWrite(key) {
+						return StatusUnauthorized, []byte("forbidden: write not permitted for key")
+					}
+					ops[i] = state.Command{
+						Op:              state.OpPut,
+						Key:             key,
+						Value:           val,
+						ClientID:        cid,
+						SequenceNum:     seq,
+						ExpectedVersion: expVer,
+					}
+				case OpDelete:
+					key, cid, seq, decErr := DecodeDeleteReqWithClient(r.Payload)
+					if decErr != nil {
+						return StatusError, []byte(decErr.Error())
+					}
+					if !principal.CanWrite(key) {
+						return StatusUnauthorized, []byte("forbidden: delete not permitted for key")
+					}
+					ops[i] = state.Command{
+						Op:          state.OpDelete,
+						Key:         key,
+						ClientID:    cid,
+						SequenceNum: seq,
+					}
+				}
 			}
-			wg.Wait()
+			items, batchErr := ab.ExecuteOrForwardBatchWrite(ops)
+			if batchErr != nil {
+				return s.encodeItemOrErr(state.Item{}, batchErr)
+			}
+			resps := make([]BatchSubResp, len(items))
+			for i, it := range items {
+				resps[i] = BatchSubResp{
+					Status:  StatusOK,
+					Payload: EncodeItemResp(it.Value, it.Version, it.ModRevision),
+				}
+			}
 			return StatusOK, EncodeBatchResp(resps)
 		}
+
+		resps := make([]BatchSubResp, len(reqs))
 		for i, r := range reqs {
 			if r.OpCode == OpBatch || r.OpCode == OpWatch || r.OpCode == OpUnwatch {
 				resps[i] = BatchSubResp{Status: StatusError, Payload: []byte("nested batch/watch unsupported")}
@@ -734,32 +789,16 @@ func (s *Server) dispatch(principal *auth.User, opCode byte, data []byte) (byte,
 	}
 }
 
-// canParallelizeBatch returns true when a batch consists of 2+ write ops (OpPut/OpDelete)
-// targeting distinct keys so they can be proposed concurrently into a single Raft group-commit
-// without violating intra-batch read-your-writes or same-key ordering.
-func canParallelizeBatch(reqs []BatchSubReq) bool {
-	if len(reqs) < 2 {
+// isAllWriteBatch returns true when a non-empty batch contains only write ops (OpPut/OpDelete)
+// so it can execute atomically (all-or-nothing) in a single Raft log entry.
+func isAllWriteBatch(reqs []BatchSubReq) bool {
+	if len(reqs) == 0 {
 		return false
 	}
-	seen := make(map[string]struct{}, len(reqs))
 	for _, r := range reqs {
-		var key string
-		var err error
-		switch r.OpCode {
-		case OpPut:
-			key, _, _, err = DecodePutReq(r.Payload)
-		case OpDelete:
-			key, err = DecodeDeleteReq(r.Payload)
-		default:
+		if r.OpCode != OpPut && r.OpCode != OpDelete {
 			return false
 		}
-		if err != nil {
-			return false
-		}
-		if _, dup := seen[key]; dup {
-			return false
-		}
-		seen[key] = struct{}{}
 	}
 	return true
 }

@@ -407,11 +407,17 @@ func (d *ClusterDirectory) ClientPeersCopy() map[int]string {
 	return res
 }
 
+type orderedAppendTransport interface {
+	EnqueueAppendEntries(addr string, args *transport.AppendEntriesArgs) (<-chan transport.AppendEntriesAsyncResult, error)
+}
+
 func (d *ClusterDirectory) peerSender(_ int, addr string, ch chan Message) {
 	defer d.wg.Done()
 	sem := make(chan struct{}, maxPeerInflightRPCs)
 	var inflightWG sync.WaitGroup
 	defer inflightWG.Wait()
+
+	orderedTr, supportsOrderedPipeline := d.transport.(orderedAppendTransport)
 
 	for {
 		select {
@@ -443,21 +449,52 @@ func (d *ClusterDirectory) peerSender(_ int, addr string, ch chan Message) {
 				}
 			}
 
-			// Pipeline up to maxPeerInflightRPCs concurrent AppendEntries per peer
-			if m.Type == MsgApp {
+			// Ordered pipelining for AppendEntries: enqueue frames strictly in FIFO order on
+			// this single peerSender goroutine, while awaiting up to maxPeerInflightRPCs replies
+			// concurrently. Eliminates out-of-order TCP arrival thrashing.
+			if m.Type == MsgApp && supportsOrderedPipeline {
 				select {
 				case sem <- struct{}{}:
 				case <-d.stopCh:
 					return
 				}
+				args := transport.AppendEntriesArgs{
+					Term:         m.Term,
+					LeaderId:     m.From,
+					PrevLogIndex: m.Index,
+					PrevLogTerm:  m.LogTerm,
+					Entries:      m.Entries,
+					LeaderCommit: m.Commit,
+				}
+				sentAt := monoNow()
+				resCh, enqErr := orderedTr.EnqueueAppendEntries(addr, &args)
+				if enqErr != nil {
+					<-sem
+					d.UpdatePeerLiveness(m.To, false)
+					continue
+				}
 				inflightWG.Add(1)
-				go func(msg Message) {
+				go func(msg Message, started int64, ch <-chan transport.AppendEntriesAsyncResult) {
 					defer func() {
 						<-sem
 						inflightWG.Done()
 					}()
-					d.sendRPC(msg, addr)
-				}(m)
+					res := <-ch
+					if res.Err == nil {
+						d.UpdatePeerLiveness(msg.To, true)
+						_ = d.node.Step(Message{
+							Type:   MsgAppResp,
+							From:   msg.To,
+							To:     msg.From,
+							Term:   res.Reply.Term,
+							Reject: !res.Reply.Success,
+							Index:  res.Reply.MatchIndex,
+							SentAt: started,
+						})
+					} else {
+						d.UpdatePeerLiveness(msg.To, false)
+					}
+				}(m, sentAt, resCh)
 			} else {
 				d.sendRPC(m, addr)
 			}

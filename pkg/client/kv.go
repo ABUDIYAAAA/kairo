@@ -104,13 +104,20 @@ func (c *Client) Get(ctx context.Context, key string, opts ...GetOption) (*KeyVa
 }
 
 // PrefixScan retrieves all keys starting with prefix from the cluster.
-func (c *Client) PrefixScan(ctx context.Context, prefix string) ([]KeyValue, error) {
+// By default, PrefixScan is strictly linearizable and point-in-time atomic.
+// Pass WithStale(true) to read from local node memory without ReadIndex.
+func (c *Client) PrefixScan(ctx context.Context, prefix string, opts ...GetOption) ([]KeyValue, error) {
 	if prefix == "" {
 		return nil, errors.New("kairo: prefix cannot be empty")
 	}
 
+	var options GetOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+
 	if c.useBinary() {
-		st, resp, err := c.binPool.do(ctx, wire.OpScanPrefix, wire.EncodeScanReq(prefix))
+		st, resp, err := c.binPool.do(ctx, wire.OpScanPrefix, wire.EncodeScanReqWithStale(prefix, options.Stale))
 		if err == nil {
 			if st != wire.StatusOK {
 				return nil, fmt.Errorf("kairo: PrefixScan failed: %s", string(resp))
@@ -138,6 +145,9 @@ func (c *Client) PrefixScan(ctx context.Context, prefix string) ([]KeyValue, err
 	params := url.Values{}
 	params.Set("key", prefix)
 	params.Set("prefix", "true")
+	if options.Stale {
+		params.Set("stale", "true")
+	}
 
 	path := "/get?" + params.Encode()
 	body, code, err := c.doRequest(ctx, http.MethodGet, path, nil)

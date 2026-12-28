@@ -33,6 +33,7 @@ export const STATUS_MAX_WATCHERS = 8;
 export const STATUS_WATCH_EVENT = 9;
 
 const GET_FLAG_STALE = 1 << 0;
+const SCAN_FLAG_STALE = 1 << 0;
 const PUT_FLAG_EXPECTED_VERSION = 1 << 0;
 const PUT_FLAG_CLIENT_ID = 1 << 1;
 const DELETE_FLAG_CLIENT_ID = 1 << 0;
@@ -160,12 +161,15 @@ export function encodeDeleteReq(key: string, clientId?: string, seqNum?: bigint)
   return buf;
 }
 
-export function encodeScanReq(prefix: string): Uint8Array {
+export function encodeScanReq(prefix: string, stale = false): Uint8Array {
   const pBytes = textEncoder.encode(prefix);
-  const buf = new Uint8Array(2 + pBytes.length);
+  const buf = new Uint8Array(2 + pBytes.length + (stale ? 1 : 0));
   const view = new DataView(buf.buffer);
   view.setUint16(0, pBytes.length, true);
   buf.set(pBytes, 2);
+  if (stale) {
+    buf[2 + pBytes.length] = SCAN_FLAG_STALE;
+  }
   return buf;
 }
 

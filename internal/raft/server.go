@@ -456,7 +456,7 @@ func (s *RaftServer) applyWorker() {
 					}
 				} else if len(entry.Data) > 0 {
 					tApply := time.Now()
-					item, clientID, seqNum, applyErr := s.kv.ApplyWithMeta(entry.Data)
+					item, batchItems, clientID, seqNum, applyErr := s.kv.ApplyWithMetaAndBatch(entry.Data)
 					applyNs := uint64(time.Since(tApply).Nanoseconds())
 					s.applyLatencyNs.Add(applyNs)
 					s.totalApplies.Add(1)
@@ -470,16 +470,18 @@ func (s *RaftServer) applyWorker() {
 
 					if clientID != "" {
 						toNotify = append(toNotify, appliedNotif{
-							clientKey: clientPropKey{clientID: clientID, seqNum: seqNum},
-							isClient:  true,
-							item:      item,
-							err:       applyErr,
+							clientKey:  clientPropKey{clientID: clientID, seqNum: seqNum},
+							isClient:   true,
+							item:       item,
+							batchItems: batchItems,
+							err:        applyErr,
 						})
 					} else if seqNum != 0 {
 						toNotify = append(toNotify, appliedNotif{
-							anonSeq: seqNum,
-							item:    item,
-							err:     applyErr,
+							anonSeq:    seqNum,
+							item:       item,
+							batchItems: batchItems,
+							err:        applyErr,
 						})
 					}
 				} else {
@@ -969,8 +971,13 @@ func (s *RaftServer) Propose(cmd state.Command) (state.Item, error) {
 
 // ProposeWithTimeout submits a state machine command with a caller-specified timeout.
 func (s *RaftServer) ProposeWithTimeout(cmd state.Command, timeout time.Duration) (state.Item, error) {
+	res, err := s.proposeRawWithTimeout(cmd, timeout)
+	return res.item, err
+}
+
+func (s *RaftServer) proposeRawWithTimeout(cmd state.Command, timeout time.Duration) (proposalResult, error) {
 	if s.Role() != state.Leader {
-		return state.Item{}, ErrNotLeader
+		return proposalResult{}, ErrNotLeader
 	}
 
 	var (
@@ -998,7 +1005,7 @@ func (s *RaftServer) ProposeWithTimeout(cmd state.Command, timeout time.Duration
 		} else {
 			s.proposals.cancelAnon(anonSeq)
 		}
-		return state.Item{}, err
+		return proposalResult{}, err
 	}
 
 	timer := time.NewTimer(timeout)
@@ -1006,22 +1013,34 @@ func (s *RaftServer) ProposeWithTimeout(cmd state.Command, timeout time.Duration
 
 	select {
 	case res := <-ch:
-		return res.item, res.err
+		return res, res.err
 	case <-timer.C:
 		if isClient {
 			s.proposals.cancelClient(cKey, ch)
 		} else {
 			s.proposals.cancelAnon(anonSeq)
 		}
-		return state.Item{}, ErrTimeout
+		return proposalResult{}, ErrTimeout
 	case <-s.stopCh:
 		if isClient {
 			s.proposals.cancelClient(cKey, ch)
 		} else {
 			s.proposals.cancelAnon(anonSeq)
 		}
-		return state.Item{}, s.stoppedErr()
+		return proposalResult{}, s.stoppedErr()
 	}
+}
+
+// BatchWrite proposes an atomic all-or-nothing multi-key write batch as a single Raft log entry.
+func (s *RaftServer) BatchWrite(ops []state.Command) ([]state.Item, error) {
+	res, err := s.proposeRawWithTimeout(state.Command{
+		Op:       state.OpBatch,
+		BatchOps: ops,
+	}, s.proposeTimeout)
+	if err != nil {
+		return nil, err
+	}
+	return res.batchItems, nil
 }
 
 // PutWithClientAndVersion submits a deduplicated (Raft §8) key-value write through consensus.
@@ -1066,9 +1085,62 @@ func (s *RaftServer) Get(key string) (state.Item, error) {
 	return s.kv.Get(key)
 }
 
-// ScanPrefix reads all items whose keys start with prefix directly from local state machine.
+// ScanPrefix reads all items whose keys start with prefix directly from local state machine
+// as an atomic point-in-time snapshot.
 func (s *RaftServer) ScanPrefix(prefix string) map[string]state.Item {
 	return s.kv.ScanPrefix(prefix)
+}
+
+// ScanPrefixWithRevision returns an atomic point-in-time (items, revision) snapshot from local state.
+func (s *RaftServer) ScanPrefixWithRevision(prefix string) (map[string]state.Item, uint64) {
+	return s.kv.ScanPrefixWithRevision(prefix)
+}
+
+func (s *RaftServer) waitAppliedAndScanPrefix(prefix string, readIndex uint64, timeout time.Duration) (map[string]state.Item, uint64, error) {
+	if s.lastApplied.Load() >= readIndex {
+		items, rev := s.kv.ScanPrefixWithRevision(prefix)
+		return items, rev, nil
+	}
+
+	waitCh, ready := s.proposals.enqueueWaitingRead(readIndex, "", &s.lastApplied)
+	if ready {
+		items, rev := s.kv.ScanPrefixWithRevision(prefix)
+		return items, rev, nil
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case res := <-waitCh:
+		if res.err != nil {
+			return nil, 0, res.err
+		}
+		items, rev := s.kv.ScanPrefixWithRevision(prefix)
+		return items, rev, nil
+	case <-timer.C:
+		return nil, 0, ErrTimeout
+	case <-s.stopCh:
+		return nil, 0, s.stoppedErr()
+	}
+}
+
+// LinearizableScanPrefix executes a strictly linearizable, point-in-time atomic prefix scan.
+func (s *RaftServer) LinearizableScanPrefix(prefix string) (map[string]state.Item, uint64, error) {
+	if !s.disableLeaderLease && s.HasValidLease() {
+		commitIdx := s.node.CommitIndex()
+		if s.lastApplied.Load() >= commitIdx {
+			items, rev := s.kv.ScanPrefixWithRevision(prefix)
+			return items, rev, nil
+		}
+		return s.waitAppliedAndScanPrefix(prefix, commitIdx, s.proposeTimeout)
+	}
+
+	readIndex, err := s.LinearizableReadIndex(s.proposeTimeout)
+	if err != nil {
+		return nil, 0, err
+	}
+	return s.waitAppliedAndScanPrefix(prefix, readIndex, s.proposeTimeout)
 }
 
 // LinearizableGet executes a strictly linearizable read.
@@ -1219,6 +1291,16 @@ func (s *RaftServer) ExecuteOrForwardDelete(key string) (state.Item, error) {
 // ExecuteOrForwardLinearizableGet executes a linearizable read.
 func (s *RaftServer) ExecuteOrForwardLinearizableGet(key string) (state.Item, error) {
 	return s.router.ExecuteOrForwardLinearizableGet(key)
+}
+
+// ExecuteOrForwardLinearizableScanPrefix executes a strictly linearizable, atomic prefix scan.
+func (s *RaftServer) ExecuteOrForwardLinearizableScanPrefix(prefix string) (map[string]state.Item, uint64, error) {
+	return s.router.ExecuteOrForwardLinearizableScanPrefix(prefix)
+}
+
+// ExecuteOrForwardBatchWrite executes an atomic multi-key write batch if leader, or forwards to leader.
+func (s *RaftServer) ExecuteOrForwardBatchWrite(ops []state.Command) ([]state.Item, error) {
+	return s.router.ExecuteOrForwardBatchWrite(ops)
 }
 
 // ExecuteOrForwardConfChange executes a membership change if leader, or transparently forwards to leader if follower.

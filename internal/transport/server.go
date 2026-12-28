@@ -447,9 +447,9 @@ var timerPool = sync.Pool{
 	},
 }
 
-func (pc *peerConn) call(msgType byte, payload []byte, timeout time.Duration) ([]byte, bool, error) {
+func (pc *peerConn) enqueue(msgType byte, payload []byte) (uint64, chan respFrame, error) {
 	if pc.closed.Load() {
-		return nil, false, errors.New("connection closed")
+		return 0, nil, errors.New("connection closed")
 	}
 
 	reqID := pc.seq.Add(1)
@@ -458,17 +458,23 @@ func (pc *peerConn) call(msgType byte, payload []byte, timeout time.Duration) ([
 	pc.mu.Lock()
 	if pc.closed.Load() {
 		pc.mu.Unlock()
-		return nil, false, errors.New("connection closed")
+		return 0, nil, errors.New("connection closed")
 	}
 	pc.pending[reqID] = ch
 	pc.mu.Unlock()
 
 	select {
 	case pc.writeCh <- outFrame{msgType: msgType, reqID: reqID, payload: payload}:
+		return reqID, ch, nil
 	case <-pc.done:
-		return nil, false, errors.New("connection closed")
+		pc.mu.Lock()
+		delete(pc.pending, reqID)
+		pc.mu.Unlock()
+		return 0, nil, errors.New("connection closed")
 	}
+}
 
+func (pc *peerConn) waitResp(reqID uint64, ch chan respFrame, timeout time.Duration) ([]byte, bool, error) {
 	t := timerPool.Get().(*time.Timer)
 	t.Reset(timeout)
 	defer func() {
@@ -490,6 +496,14 @@ func (pc *peerConn) call(msgType byte, payload []byte, timeout time.Duration) ([
 		pc.mu.Unlock()
 		return nil, false, fmt.Errorf("rpc timed out after %v", timeout)
 	}
+}
+
+func (pc *peerConn) call(msgType byte, payload []byte, timeout time.Duration) ([]byte, bool, error) {
+	reqID, ch, err := pc.enqueue(msgType, payload)
+	if err != nil {
+		return nil, false, err
+	}
+	return pc.waitResp(reqID, ch, timeout)
 }
 
 // Client provides pooled, multiplexed, pipelined binary TCP connections with automatic reconnection
@@ -527,6 +541,46 @@ func (c *Client) RequestVote(addr string, args *RequestVoteArgs, reply *RequestV
 		return err
 	}
 	return decodeRequestVoteReply(resp, reply)
+}
+
+// AppendEntriesAsyncResult holds the outcome of an ordered pipelined AppendEntries RPC.
+type AppendEntriesAsyncResult struct {
+	Reply AppendEntriesReply
+	Err   error
+}
+
+// EnqueueAppendEntries synchronously writes an AppendEntries frame onto the peer's single TCP
+// write queue in strict FIFO order, then awaits the reply asynchronously on the returned channel.
+// This preserves pipelined throughput while completely eliminating out-of-order TCP frame races.
+func (c *Client) EnqueueAppendEntries(addr string, args *AppendEntriesArgs) (<-chan AppendEntriesAsyncResult, error) {
+	pc, err := c.getOrCreateClient(addr, false)
+	if err != nil {
+		return nil, err
+	}
+	reqID, ch, err := pc.enqueue(msgAppendEntries, encodeAppendEntriesArgs(args))
+	if err != nil {
+		c.removeClient(addr, false, pc)
+		return nil, err
+	}
+
+	resCh := make(chan AppendEntriesAsyncResult, 1)
+	go func() {
+		resp, isAppErr, waitErr := pc.waitResp(reqID, ch, c.timeout)
+		if waitErr != nil {
+			if !isAppErr {
+				c.removeClient(addr, false, pc)
+			}
+			resCh <- AppendEntriesAsyncResult{Err: waitErr}
+			return
+		}
+		var reply AppendEntriesReply
+		if decErr := decodeAppendEntriesReply(resp, &reply); decErr != nil {
+			resCh <- AppendEntriesAsyncResult{Err: decErr}
+			return
+		}
+		resCh <- AppendEntriesAsyncResult{Reply: reply}
+	}()
+	return resCh, nil
 }
 
 // AppendEntries sends an AppendEntries RPC to the peer at addr.

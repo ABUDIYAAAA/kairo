@@ -52,6 +52,10 @@ type clientDedupKVService interface {
 	ExecuteOrForwardDeleteWithClient(clientID string, seqNum uint64, key string) (state.Item, error)
 }
 
+type linearizableScanKVService interface {
+	ExecuteOrForwardLinearizableScanPrefix(prefix string) (map[string]state.Item, uint64, error)
+}
+
 // KVService defines the narrow KV and watch surface required by HTTP endpoints.
 type KVService interface {
 	Get(key string) (state.Item, error)
@@ -292,8 +296,29 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			return
 		}
 
+		stale := r.URL.Query().Get("stale") == "true" || r.URL.Query().Get("consistent") == "false"
+
 		if r.URL.Query().Get("prefix") == "true" {
-			items := rs.ScanPrefix(key)
+			var (
+				items map[string]state.Item
+				rev   uint64
+				err   error
+			)
+			if !stale {
+				if ls, ok := rs.(linearizableScanKVService); ok {
+					items, rev, err = ls.ExecuteOrForwardLinearizableScanPrefix(key)
+				} else {
+					items = rs.ScanPrefix(key)
+					rev = rs.Revision()
+				}
+			} else {
+				items = rs.ScanPrefix(key)
+				rev = rs.Revision()
+			}
+			if err != nil {
+				writeDomainError(w, err)
+				return
+			}
 			var kvs []map[string]any
 			for k, item := range items {
 				if u != nil && !u.CanRead(k) {
@@ -308,12 +333,11 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			}
 			writeJSON(w, http.StatusOK, map[string]any{
 				"kvs":          kvs,
-				"mod_revision": rs.Revision(),
+				"mod_revision": rev,
 			})
 			return
 		}
 
-		stale := r.URL.Query().Get("stale") == "true" || r.URL.Query().Get("consistent") == "false"
 		var item state.Item
 		var err error
 

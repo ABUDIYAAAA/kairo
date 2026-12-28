@@ -57,13 +57,14 @@ type InstallSnapshotReply struct {
 
 // ClientForwardArgs wraps client operations forwarded transparently from followers to the cluster leader.
 type ClientForwardArgs struct {
-	Op              string // "PUT", "GET", "DELETE", "CONF_CHANGE"
+	Op              string // "PUT", "GET", "DELETE", "BATCH", "CONF_CHANGE"
 	Key             string
 	Value           string
 	ClientID        string
 	SeqNum          uint64
 	ExpectedVersion *uint64
 	ConfChange      *storage.ConfChange
+	BatchOps        []state.Command
 }
 
 // ForwardErrorCode identifies a canonical domain error returned across ClientForward RPCs,
@@ -87,12 +88,13 @@ const (
 
 // ClientForwardReply contains the leader's response to a forwarded client operation.
 type ClientForwardReply struct {
-	Item      state.Item
-	Status    string
-	ErrorCode ForwardErrorCode
-	Error     string
-	ConfState storage.ConfState
-	ReadIndex uint64
+	Item       state.Item
+	BatchItems []state.Item
+	Status     string
+	ErrorCode  ForwardErrorCode
+	Error      string
+	ConfState  storage.ConfState
+	ReadIndex  uint64
 }
 
 // RaftHandler defines the methods a Raft node must implement to receive RPCs.

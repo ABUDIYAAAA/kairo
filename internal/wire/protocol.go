@@ -34,7 +34,8 @@ const (
 )
 
 const (
-	GetFlagStale byte = 1 << 0
+	GetFlagStale  byte = 1 << 0
+	ScanFlagStale byte = 1 << 0
 
 	PutFlagExpectedVersion byte = 1 << 0
 	PutFlagClientID        byte = 1 << 1
@@ -457,21 +458,41 @@ type ScanEntry struct {
 }
 
 func EncodeScanReq(prefix string) []byte {
-	buf := make([]byte, 2+len(prefix))
+	return EncodeScanReqWithStale(prefix, false)
+}
+
+func EncodeScanReqWithStale(prefix string, stale bool) []byte {
+	size := 2 + len(prefix)
+	if stale {
+		size++
+	}
+	buf := make([]byte, size)
 	binary.LittleEndian.PutUint16(buf[0:2], uint16(len(prefix)))
-	copy(buf[2:], prefix)
+	copy(buf[2:2+len(prefix)], prefix)
+	if stale {
+		buf[2+len(prefix)] = ScanFlagStale
+	}
 	return buf
 }
 
 func DecodeScanReq(b []byte) (string, error) {
+	prefix, _, err := DecodeScanReqWithStale(b)
+	return prefix, err
+}
+
+func DecodeScanReqWithStale(b []byte) (prefix string, stale bool, err error) {
 	if len(b) < 2 {
-		return "", errors.New("wire: truncated SCAN request")
+		return "", false, errors.New("wire: truncated SCAN request")
 	}
 	pLen := int(binary.LittleEndian.Uint16(b[0:2]))
 	if 2+pLen > len(b) {
-		return "", errors.New("wire: truncated SCAN prefix")
+		return "", false, errors.New("wire: truncated SCAN prefix")
 	}
-	return string(b[2 : 2+pLen]), nil
+	prefix = string(b[2 : 2+pLen])
+	if 2+pLen < len(b) {
+		stale = b[2+pLen]&ScanFlagStale != 0
+	}
+	return prefix, stale, nil
 }
 
 func EncodeScanResp(entries []ScanEntry) []byte {

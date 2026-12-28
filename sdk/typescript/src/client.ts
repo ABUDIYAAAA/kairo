@@ -159,15 +159,21 @@ export class KairoClient implements Disposable {
 
   /**
    * Retrieves all key-value records whose keys start with `prefix`.
+   * Performs a strictly linearizable, point-in-time atomic scan by default;
+   * pass `{ stale: true }` for local stale prefix scans.
    */
-  async prefixScan(prefix: string, options?: RequestOptions): Promise<KeyValue[]> {
+  async prefixScan(prefix: string, options?: GetOptions): Promise<KeyValue[]> {
     if (!prefix) {
       throw new BadRequestError('kairo: prefix cannot be empty');
     }
 
     if (this.binaryTransport?.isAvailable()) {
       try {
-        const res = await this.binaryTransport.do(OP_SCAN_PREFIX, encodeScanReq(prefix), options);
+        const res = await this.binaryTransport.do(
+          OP_SCAN_PREFIX,
+          encodeScanReq(prefix, Boolean(options?.stale)),
+          options,
+        );
         if (res.status === STATUS_OK) {
           return decodeScanResp(res.payload);
         }
@@ -182,6 +188,9 @@ export class KairoClient implements Disposable {
     const params = new URLSearchParams();
     params.set('key', prefix);
     params.set('prefix', 'true');
+    if (options?.stale) {
+      params.set('stale', 'true');
+    }
 
     const res = await this.transport.request('GET', `/get?${params.toString()}`, undefined, options);
 

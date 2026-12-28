@@ -110,16 +110,18 @@ const (
 	OpPut    OpType = "PUT"
 	OpGet    OpType = "GET"
 	OpDelete OpType = "DELETE"
+	OpBatch  OpType = "BATCH"
 )
 
 // Command represents a state machine operation encoded into Raft log entries.
 type Command struct {
-	Op              OpType  `json:"op"`
-	Key             string  `json:"key"`
-	Value           string  `json:"value,omitempty"`
-	ClientID        string  `json:"client_id,omitempty"`
-	SequenceNum     uint64  `json:"sequence_num,omitempty"`
-	ExpectedVersion *uint64 `json:"expected_version,omitempty"`
+	Op              OpType    `json:"op"`
+	Key             string    `json:"key,omitempty"`
+	Value           string    `json:"value,omitempty"`
+	ClientID        string    `json:"client_id,omitempty"`
+	SequenceNum     uint64    `json:"sequence_num,omitempty"`
+	ExpectedVersion *uint64   `json:"expected_version,omitempty"`
+	BatchOps        []Command `json:"batch_ops,omitempty"`
 }
 
 // SnapshotKVEntry stores a single key-value entry in deterministic LRU order.
@@ -166,8 +168,9 @@ type sessionEntry struct {
 type KVStore struct {
 	shards [numShards]kvShard
 
-	// writeMu serializes state mutations without blocking concurrent Get() reads on other shards.
-	writeMu sync.Mutex
+	// writeMu serializes state mutations (Lock) while allowing concurrent point-in-time ScanPrefix (RLock)
+	// without blocking concurrent single-key Get() reads on shards.
+	writeMu sync.RWMutex
 
 	// Global revision: increments monotonically on every write mutation
 	revision atomic.Uint64
@@ -190,10 +193,22 @@ type KVStore struct {
 	hubMu sync.RWMutex
 	hub   *WatcherHub
 
-	// Memory limits and eviction policy
+	// Memory limits and eviction policy (all atomic for lock-free MemoryStats)
 	maxMemoryBytes  atomic.Int64
 	usedMemoryBytes atomic.Int64
-	evictionPolicy  EvictionPolicy
+	evictionPolicy  atomic.Int32 // 0 = EvictionPolicyReject, 1 = EvictionPolicyLRU
+}
+
+const (
+	evictPolicyCodeReject int32 = 0
+	evictPolicyCodeLRU    int32 = 1
+)
+
+func (s *KVStore) getEvictionPolicy() EvictionPolicy {
+	if s.evictionPolicy.Load() == evictPolicyCodeLRU {
+		return EvictionPolicyLRU
+	}
+	return EvictionPolicyReject
 }
 
 func shardIndex(key string) uint32 {
@@ -212,8 +227,8 @@ func NewKVStore() *KVStore {
 		lruMap:         make(map[string]*lruNode),
 		keyIndex:       newRadixTree[struct{}](),
 		hub:            NewWatcherHub(DefaultWatcherHistoryCapacity),
-		evictionPolicy: EvictionPolicyReject,
 	}
+	s.evictionPolicy.Store(evictPolicyCodeReject)
 	for i := range s.shards {
 		s.shards[i].data = make(map[string]Item)
 	}
@@ -230,22 +245,18 @@ func (s *KVStore) Close() {
 // SetMemoryLimit configures the maximum memory allowance in bytes and the eviction policy.
 // If maxBytes is 0, memory capacity is unlimited.
 func (s *KVStore) SetMemoryLimit(maxBytes int64, policy EvictionPolicy) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
-	if policy == "" {
-		policy = EvictionPolicyReject
-	}
 	s.maxMemoryBytes.Store(maxBytes)
-	s.evictionPolicy = policy
+	if policy == EvictionPolicyLRU {
+		s.evictionPolicy.Store(evictPolicyCodeLRU)
+	} else {
+		s.evictionPolicy.Store(evictPolicyCodeReject)
+	}
 }
 
-// MemoryStats returns the current tracked memory footprint, configured maximum, and eviction policy.
+// MemoryStats returns the current tracked memory footprint, configured maximum, and eviction policy
+// completely lock-free (never contends with writeMu).
 func (s *KVStore) MemoryStats() (usedBytes int64, maxBytes int64, policy EvictionPolicy) {
-	s.writeMu.Lock()
-	pol := s.evictionPolicy
-	s.writeMu.Unlock()
-	return s.usedMemoryBytes.Load(), s.maxMemoryBytes.Load(), pol
+	return s.usedMemoryBytes.Load(), s.maxMemoryBytes.Load(), s.getEvictionPolicy()
 }
 
 // SetWatcherHub configures a custom WatcherHub, closing any previously attached hub.
@@ -291,9 +302,19 @@ func (s *KVStore) Get(key string) (Item, error) {
 	return item, nil
 }
 
-// ScanPrefix returns all items whose key starts with the specified prefix
-// in O(len(prefix) + K) time using the compressed radix tree index.
+// ScanPrefix returns an atomic, point-in-time snapshot of all items whose key starts with prefix
+// in O(len(prefix) + K) time using writeMu.RLock() and the compressed radix tree index.
 func (s *KVStore) ScanPrefix(prefix string) map[string]Item {
+	items, _ := s.ScanPrefixWithRevision(prefix)
+	return items
+}
+
+// ScanPrefixWithRevision returns an atomic, point-in-time (items, revision) snapshot for prefix.
+func (s *KVStore) ScanPrefixWithRevision(prefix string) (map[string]Item, uint64) {
+	s.writeMu.RLock()
+	defer s.writeMu.RUnlock()
+
+	rev := s.revision.Load()
 	results := make(map[string]Item)
 	s.indexMu.RLock()
 	s.keyIndex.WalkPrefix(prefix, func(k string, _ struct{}) bool {
@@ -306,7 +327,7 @@ func (s *KVStore) ScanPrefix(prefix string) map[string]Item {
 		return true
 	})
 	s.indexMu.RUnlock()
-	return results
+	return results, rev
 }
 
 func (s *KVStore) lruTouchLocked(key string) {
@@ -429,11 +450,12 @@ func (s *KVStore) putLocked(key, value string) (Item, error) {
 	hub := s.getHub()
 
 	if maxMem > 0 && s.usedMemoryBytes.Load()+delta > maxMem {
-		if s.evictionPolicy == EvictionPolicyReject || s.evictionPolicy == "" {
+		pol := s.getEvictionPolicy()
+		if pol == EvictionPolicyReject || pol == "" {
 			return Item{}, ErrMemoryLimitExceeded
 		}
 
-		if s.evictionPolicy == EvictionPolicyLRU {
+		if pol == EvictionPolicyLRU {
 			// O(1) eviction from intrusive doubly-linked list head (lowest ModRevision)
 			for s.usedMemoryBytes.Load()+delta > maxMem {
 				victim := s.lruHead
@@ -458,13 +480,14 @@ func (s *KVStore) putLocked(key, value string) (Item, error) {
 				s.indexMu.Unlock()
 
 				s.usedMemoryBytes.Add(-itemSize(victimKey, evicted.Value))
+				evictRev := s.revision.Add(1)
 
 				if hub != nil {
 					hub.Publish(WatchEvent{
 						Type:        EventDelete,
 						Key:         victimKey,
 						Version:     evicted.Version + 1,
-						ModRevision: s.revision.Load(),
+						ModRevision: evictRev,
 						PrevValue:   evicted.Value,
 					})
 				}
@@ -643,6 +666,126 @@ func (s *KVStore) DeleteWithClient(clientID string, seqNum uint64, key string) (
 	return item, nil
 }
 
+// ApplyBatch executes a slice of write sub-commands (OpPut / OpDelete) atomically (all-or-nothing)
+// under a single writeMu.Lock(). All CAS ExpectedVersion checks, Delete existence checks, and
+// EvictionPolicyReject memory bounds are pre-validated in a dry-run pass before any key is mutated.
+func (s *KVStore) ApplyBatch(ops []Command) ([]Item, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	if len(ops) == 0 {
+		return nil, nil
+	}
+
+	// Phase 1: Dry-run validation pass (mutates zero state).
+	type simKeyState struct {
+		exists  bool
+		version uint64
+		size    int64
+	}
+	sim := make(map[string]simKeyState, len(ops))
+	getSim := func(k string) simKeyState {
+		if st, ok := sim[k]; ok {
+			return st
+		}
+		sh := &s.shards[shardIndex(k)]
+		sh.mu.RLock()
+		it, exists := sh.data[k]
+		sh.mu.RUnlock()
+		var sz int64
+		if exists {
+			sz = itemSize(k, it.Value)
+		}
+		st := simKeyState{exists: exists, version: it.Version, size: sz}
+		sim[k] = st
+		return st
+	}
+
+	var netDelta int64
+	maxMem := s.maxMemoryBytes.Load()
+	rejectOnMem := maxMem > 0 && s.getEvictionPolicy() == EvictionPolicyReject
+
+	for _, op := range ops {
+		switch op.Op {
+		case OpPut:
+			st := getSim(op.Key)
+			if op.ExpectedVersion != nil {
+				if *op.ExpectedVersion == 0 {
+					if st.exists {
+						return nil, ErrVersionMismatch
+					}
+				} else {
+					if !st.exists || st.version != *op.ExpectedVersion {
+						return nil, ErrVersionMismatch
+					}
+				}
+			}
+			newSz := itemSize(op.Key, op.Value)
+			netDelta += newSz - st.size
+			nextVer := uint64(1)
+			if st.exists {
+				nextVer = st.version + 1
+			}
+			sim[op.Key] = simKeyState{exists: true, version: nextVer, size: newSz}
+
+		case OpDelete:
+			st := getSim(op.Key)
+			if !st.exists {
+				return nil, ErrKeyNotFound
+			}
+			netDelta -= st.size
+			sim[op.Key] = simKeyState{exists: false, version: st.version + 1, size: 0}
+
+		default:
+			return nil, fmt.Errorf("unsupported op %q in atomic batch", op.Op)
+		}
+	}
+
+	if rejectOnMem && s.usedMemoryBytes.Load()+netDelta > maxMem {
+		return nil, ErrMemoryLimitExceeded
+	}
+
+	// Phase 2: All validations passed; apply every sub-op atomically under writeMu.
+	results := make([]Item, len(ops))
+	for i, op := range ops {
+		switch op.Op {
+		case OpPut:
+			if op.ClientID != "" && op.SequenceNum > 0 {
+				if session, ok := s.clientSessions[op.ClientID]; ok && session.result.SequenceNum >= op.SequenceNum {
+					results[i] = session.result.Item
+					continue
+				}
+			}
+			it, err := s.putLocked(op.Key, op.Value)
+			if err != nil {
+				return nil, err
+			}
+			if op.ClientID != "" && op.SequenceNum > 0 {
+				s.recordSessionLocked(op.ClientID, ClientResult{SequenceNum: op.SequenceNum, Item: it})
+			}
+			results[i] = it
+
+		case OpDelete:
+			if op.ClientID != "" && op.SequenceNum > 0 {
+				if session, ok := s.clientSessions[op.ClientID]; ok && session.result.SequenceNum >= op.SequenceNum {
+					results[i] = session.result.Item
+					continue
+				}
+			}
+			it, err := s.deleteLocked(op.Key)
+			if err != nil {
+				return nil, err
+			}
+			if op.ClientID != "" && op.SequenceNum > 0 {
+				s.recordSessionLocked(op.ClientID, ClientResult{SequenceNum: op.SequenceNum, Item: it})
+			}
+			results[i] = it
+		}
+	}
+
+	return results, nil
+}
+
 // Apply executes a serialized command (binary or JSON) against the state machine.
 func (s *KVStore) Apply(cmdBytes []byte) (Item, error) {
 	item, _, _, err := s.ApplyWithMeta(cmdBytes)
@@ -652,26 +795,36 @@ func (s *KVStore) Apply(cmdBytes []byte) (Item, error) {
 // ApplyWithMeta executes a serialized command and returns the decoded ClientID and SequenceNum
 // so callers do not need to decode cmdBytes a second time.
 func (s *KVStore) ApplyWithMeta(cmdBytes []byte) (Item, string, uint64, error) {
+	item, _, cid, seq, err := s.ApplyWithMetaAndBatch(cmdBytes)
+	return item, cid, seq, err
+}
+
+// ApplyWithMetaAndBatch executes a single or atomic OpBatch command, returning batch items when Op == OpBatch.
+func (s *KVStore) ApplyWithMetaAndBatch(cmdBytes []byte) (Item, []Item, string, uint64, error) {
 	var cmd Command
 	if err := DecodeCommand(cmdBytes, &cmd); err != nil {
-		return Item{}, "", 0, err
+		return Item{}, nil, "", 0, err
 	}
 
 	switch cmd.Op {
 	case OpPut:
 		item, err := s.PutWithClientAndVersion(cmd.ClientID, cmd.SequenceNum, cmd.Key, cmd.Value, cmd.ExpectedVersion)
-		return item, cmd.ClientID, cmd.SequenceNum, err
+		return item, nil, cmd.ClientID, cmd.SequenceNum, err
 
 	case OpGet:
 		item, err := s.Get(cmd.Key)
-		return item, cmd.ClientID, cmd.SequenceNum, err
+		return item, nil, cmd.ClientID, cmd.SequenceNum, err
 
 	case OpDelete:
 		item, err := s.DeleteWithClient(cmd.ClientID, cmd.SequenceNum, cmd.Key)
-		return item, cmd.ClientID, cmd.SequenceNum, err
+		return item, nil, cmd.ClientID, cmd.SequenceNum, err
+
+	case OpBatch:
+		items, err := s.ApplyBatch(cmd.BatchOps)
+		return Item{}, items, cmd.ClientID, cmd.SequenceNum, err
 
 	default:
-		return Item{}, cmd.ClientID, cmd.SequenceNum, fmt.Errorf("unknown operation type: %s", cmd.Op)
+		return Item{}, nil, cmd.ClientID, cmd.SequenceNum, fmt.Errorf("unknown operation type: %s", cmd.Op)
 	}
 }
 

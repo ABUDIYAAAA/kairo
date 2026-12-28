@@ -9,8 +9,9 @@ import (
 )
 
 type proposalResult struct {
-	item state.Item
-	err  error
+	item       state.Item
+	batchItems []state.Item
+	err        error
 }
 
 type proposalState struct {
@@ -40,13 +41,14 @@ type readResult struct {
 }
 
 type appliedNotif struct {
-	anonSeq   uint64
-	clientKey clientPropKey
-	confIdx   uint64
-	isClient  bool
-	isConf    bool
-	item      state.Item
-	err       error
+	anonSeq    uint64
+	clientKey  clientPropKey
+	confIdx    uint64
+	isClient   bool
+	isConf     bool
+	item       state.Item
+	batchItems []state.Item
+	err        error
 }
 
 // proposalTracker owns all in-flight proposal, configuration change, and ReadIndex waiters
@@ -180,7 +182,7 @@ func (t *proposalTracker) resolveApplied(notifs []appliedNotif) {
 							}
 						}
 					}
-					prop.ch <- proposalResult{item: notif.item, err: notif.err}
+					prop.ch <- proposalResult{item: notif.item, batchItems: notif.batchItems, err: notif.err}
 				}
 			}
 			continue
@@ -209,7 +211,7 @@ func (t *proposalTracker) resolveApplied(notifs []appliedNotif) {
 					}
 				}
 			}
-			prop.ch <- proposalResult{item: notif.item, err: notif.err}
+			prop.ch <- proposalResult{item: notif.item, batchItems: notif.batchItems, err: notif.err}
 		}
 	}
 	t.mu.Unlock()
@@ -271,8 +273,12 @@ func (t *proposalTracker) unblockReads(curApplied uint64, kv *state.KVStore) {
 		remaining := t.waitingReads[:0]
 		for _, req := range t.waitingReads {
 			if req.readIndex <= curApplied {
-				item, err := kv.Get(req.key)
-				req.ch <- readResult{item: item, err: err}
+				if req.key == "" {
+					req.ch <- readResult{}
+				} else {
+					item, err := kv.Get(req.key)
+					req.ch <- readResult{item: item, err: err}
+				}
 			} else {
 				remaining = append(remaining, req)
 			}

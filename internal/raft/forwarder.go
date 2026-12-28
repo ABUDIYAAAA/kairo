@@ -133,6 +133,16 @@ func (r *ClientRouter) HandleClientForward(args *transport.ClientForwardArgs, re
 		reply.Status = "deleted"
 		return nil
 
+	case "BATCH":
+		items, err := s.BatchWrite(args.BatchOps)
+		if err != nil {
+			setReplyError(reply, err)
+			return nil
+		}
+		reply.BatchItems = items
+		reply.Status = "ok"
+		return nil
+
 	case "READ_INDEX":
 		readIndex, err := s.LinearizableReadIndex(s.proposeTimeout)
 		if err != nil {
@@ -255,6 +265,44 @@ func (r *ClientRouter) ExecuteOrForwardLinearizableGet(key string) (state.Item, 
 	}
 
 	return s.waitAppliedAndGet(key, reply.ReadIndex, s.proposeTimeout)
+}
+
+// ExecuteOrForwardLinearizableScanPrefix executes a strictly linearizable, atomic prefix scan.
+func (r *ClientRouter) ExecuteOrForwardLinearizableScanPrefix(prefix string) (map[string]state.Item, uint64, error) {
+	s := r.server
+	if s.Role() == state.Leader {
+		return s.LinearizableScanPrefix(prefix)
+	}
+
+	reply, err := r.forwardToLeader(transport.ClientForwardArgs{Op: "READ_INDEX"})
+	if err != nil {
+		return nil, 0, err
+	}
+	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
+		return nil, 0, decodeForwardError(reply.ErrorCode, reply.Error)
+	}
+
+	return s.waitAppliedAndScanPrefix(prefix, reply.ReadIndex, s.proposeTimeout)
+}
+
+// ExecuteOrForwardBatchWrite executes an atomic multi-key write batch if leader, or forwards to leader.
+func (r *ClientRouter) ExecuteOrForwardBatchWrite(ops []state.Command) ([]state.Item, error) {
+	s := r.server
+	if s.Role() == state.Leader {
+		return s.BatchWrite(ops)
+	}
+
+	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
+		Op:       "BATCH",
+		BatchOps: ops,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
+		return nil, decodeForwardError(reply.ErrorCode, reply.Error)
+	}
+	return reply.BatchItems, nil
 }
 
 // ExecuteOrForwardConfChange executes a membership change if leader, or transparently forwards to leader if follower.

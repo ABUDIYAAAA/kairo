@@ -13,6 +13,7 @@ const (
 	cmdOpPut    byte = 1
 	cmdOpGet    byte = 2
 	cmdOpDelete byte = 3
+	cmdOpBatch  byte = 4
 
 	cmdFlagClientID        byte = 1 << 4
 	cmdFlagExpectedVersion byte = 1 << 5
@@ -29,6 +30,8 @@ func AppendCommand(buf []byte, cmd *Command) []byte {
 		opByte = cmdOpGet
 	case OpDelete:
 		opByte = cmdOpDelete
+	case OpBatch:
+		opByte = cmdOpBatch
 	}
 	if cmd.ClientID != "" {
 		opByte |= cmdFlagClientID
@@ -41,6 +44,23 @@ func AppendCommand(buf []byte, cmd *Command) []byte {
 	}
 
 	buf = append(buf, binCmdMagic, opByte)
+
+	if cmd.Op == OpBatch {
+		if cmd.ClientID != "" {
+			buf = binary.AppendUvarint(buf, uint64(len(cmd.ClientID)))
+			buf = append(buf, cmd.ClientID...)
+		}
+		if cmd.SequenceNum != 0 {
+			buf = binary.LittleEndian.AppendUint64(buf, cmd.SequenceNum)
+		}
+		buf = binary.AppendUvarint(buf, uint64(len(cmd.BatchOps)))
+		for i := range cmd.BatchOps {
+			sub := EncodeCommand(&cmd.BatchOps[i])
+			buf = binary.AppendUvarint(buf, uint64(len(sub)))
+			buf = append(buf, sub...)
+		}
+		return buf
+	}
 	buf = binary.AppendUvarint(buf, uint64(len(cmd.Key)))
 	buf = append(buf, cmd.Key...)
 
@@ -98,11 +118,58 @@ func DecodeCommand(data []byte, out *Command) error {
 		out.Op = OpGet
 	case cmdOpDelete:
 		out.Op = OpDelete
+	case cmdOpBatch:
+		out.Op = OpBatch
 	default:
 		return fmt.Errorf("%w: unknown op code %d", ErrInvalidCommand, opCode)
 	}
 
 	pos := 2
+
+	if opCode == cmdOpBatch {
+		out.Key = ""
+		out.Value = ""
+		out.ExpectedVersion = nil
+		if opAndFlags&cmdFlagClientID != 0 {
+			cidLen, n := binary.Uvarint(data[pos:])
+			if n <= 0 || pos+n+int(cidLen) > len(data) {
+				return fmt.Errorf("%w: invalid batch client id", ErrInvalidCommand)
+			}
+			pos += n
+			out.ClientID = string(data[pos : pos+int(cidLen)])
+			pos += int(cidLen)
+		} else {
+			out.ClientID = ""
+		}
+		if opAndFlags&cmdFlagSeqNum != 0 {
+			if pos+8 > len(data) {
+				return fmt.Errorf("%w: truncated batch sequence num", ErrInvalidCommand)
+			}
+			out.SequenceNum = binary.LittleEndian.Uint64(data[pos : pos+8])
+			pos += 8
+		} else {
+			out.SequenceNum = 0
+		}
+		count, n := binary.Uvarint(data[pos:])
+		if n <= 0 || count > 10000 {
+			return fmt.Errorf("%w: invalid batch op count", ErrInvalidCommand)
+		}
+		pos += n
+		ops := make([]Command, count)
+		for i := uint64(0); i < count; i++ {
+			subLen, n := binary.Uvarint(data[pos:])
+			if n <= 0 || pos+n+int(subLen) > len(data) {
+				return fmt.Errorf("%w: truncated batch sub-command", ErrInvalidCommand)
+			}
+			pos += n
+			if err := DecodeCommand(data[pos:pos+int(subLen)], &ops[i]); err != nil {
+				return err
+			}
+			pos += int(subLen)
+		}
+		out.BatchOps = ops
+		return nil
+	}
 
 	keyLen, n := binary.Uvarint(data[pos:])
 	if n <= 0 || pos+n+int(keyLen) > len(data) {
