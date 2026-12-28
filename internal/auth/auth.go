@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -94,6 +95,11 @@ func (u *User) CanAdmin() bool {
 	return u != nil && u.Role == RoleAdmin
 }
 
+// CanWriteAny returns true if the user has write-capable role privileges (admin or readwrite).
+func (u *User) CanWriteAny() bool {
+	return u != nil && (u.Role == RoleAdmin || u.Role == RoleReadWrite)
+}
+
 // CanRead returns true if the user may read/watch/scan the given key or prefix.
 func (u *User) CanRead(key string) bool {
 	if u == nil {
@@ -162,8 +168,36 @@ func ContextWithUser(ctx context.Context, u *User) context.Context {
 	return context.WithValue(ctx, userContextKey{}, u)
 }
 
+// ErrAuthSaturated is returned immediately when the global Argon2id concurrency
+// semaphore is full, protecting the node against CPU/memory exhaustion floods.
+var ErrAuthSaturated = errors.New("auth: password hashing capacity saturated")
+
+// maxConcurrentArgon2 caps simultaneous Argon2id derivations globally (8 × 64 MiB max).
+const maxConcurrentArgon2 = 8
+
+var argonSem = make(chan struct{}, maxConcurrentArgon2)
+
+func tryAcquireArgonSlot() bool {
+	select {
+	case argonSem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func releaseArgonSlot() {
+	<-argonSem
+}
+
 // HashPassword hashes a plaintext password with Argon2id and a random 16-byte salt.
+// Returns ErrAuthSaturated immediately if the global Argon2id concurrency limit is reached.
 func HashPassword(password string) (string, error) {
+	if !tryAcquireArgonSlot() {
+		return "", ErrAuthSaturated
+	}
+	defer releaseArgonSlot()
+
 	salt := make([]byte, argonSaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("auth: failed to generate salt: %w", err)
@@ -178,25 +212,37 @@ func HashPassword(password string) (string, error) {
 
 // VerifyPasswordHash checks a plaintext password against a stored Argon2id PHC string.
 func VerifyPasswordHash(password, encoded string) bool {
+	ok, err := VerifyPasswordHashStrict(password, encoded)
+	return err == nil && ok
+}
+
+// VerifyPasswordHashStrict checks a plaintext password against a stored Argon2id PHC string,
+// returning ErrAuthSaturated immediately if the global Argon2id concurrency semaphore is full.
+func VerifyPasswordHashStrict(password, encoded string) (bool, error) {
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
-		return false
+		return false, nil
 	}
 	var mem, iter uint32
 	var par uint8
 	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &mem, &iter, &par); err != nil {
-		return false
+		return false, nil
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
 	if err != nil {
-		return false
+		return false, nil
 	}
 	expected, err := base64.RawStdEncoding.DecodeString(parts[5])
 	if err != nil {
-		return false
+		return false, nil
 	}
+	if !tryAcquireArgonSlot() {
+		return false, ErrAuthSaturated
+	}
+	defer releaseArgonSlot()
+
 	actual := argon2.IDKey([]byte(password), salt, iter, mem, par, uint32(len(expected)))
-	return subtle.ConstantTimeCompare(actual, expected) == 1
+	return subtle.ConstantTimeCompare(actual, expected) == 1, nil
 }
 
 type ipFailBucket struct {
@@ -527,6 +573,158 @@ func (m *Manager) Reload() error {
 	return nil
 }
 
+// ExportUsersJSON serializes the current user database (sorted by username) for Raft replication.
+func (m *Manager) ExportUsersJSON() ([]byte, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.marshalUsersLocked(m.users, m.primaryUser)
+}
+
+func (m *Manager) marshalUsersLocked(users map[string]*UserRecord, primaryUser string) ([]byte, error) {
+	list := make([]UserRecord, 0, len(users))
+	for _, u := range users {
+		list = append(list, UserRecord{
+			Username:     u.Username,
+			PasswordHash: u.PasswordHash,
+			Role:         u.Role,
+			Prefixes:     append([]string(nil), u.Prefixes...),
+			CreatedAt:    u.CreatedAt,
+		})
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Username < list[j].Username })
+	return json.Marshal(authFileV2{
+		Version:     2,
+		PrimaryUser: primaryUser,
+		Users:       list,
+	})
+}
+
+// ApplyReplicatedUsersJSON atomically replaces the local user database from a Raft-replicated
+// authFileV2 JSON payload, invalidating credential caches and persisting auth.json if configured.
+func (m *Manager) ApplyReplicatedUsersJSON(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	var v2 authFileV2
+	if err := json.Unmarshal(data, &v2); err != nil {
+		return fmt.Errorf("auth: invalid replicated auth payload: %w", err)
+	}
+	if len(v2.Users) == 0 {
+		return errors.New("auth: replicated auth payload contains no users")
+	}
+	nextUsers := make(map[string]*UserRecord, len(v2.Users))
+	for i := range v2.Users {
+		u := v2.Users[i]
+		nextUsers[u.Username] = &UserRecord{
+			Username:     u.Username,
+			PasswordHash: u.PasswordHash,
+			Role:         u.Role,
+			Prefixes:     append([]string(nil), u.Prefixes...),
+			CreatedAt:    u.CreatedAt,
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.users = nextUsers
+	if v2.PrimaryUser != "" {
+		m.primaryUser = v2.PrimaryUser
+	}
+	m.clearCaches()
+	if m.path != "" {
+		if err := m.writeAuthFileLocked(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// PrepareUpsertUser validates and Argon2id-hashes a user upsert, returning the serialized
+// authFileV2 JSON payload ready for Raft replication without mutating local state yet.
+func (m *Manager) PrepareUpsertUser(username, password string, role Role, prefixes []string) ([]byte, error) {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return nil, errors.New("auth: username cannot be empty")
+	}
+	if strings.TrimSpace(password) == "" {
+		return nil, errors.New("auth: password cannot be empty")
+	}
+	if !ValidRole(role) {
+		return nil, ErrInvalidRole
+	}
+	hash, err := HashPassword(password)
+	if err != nil {
+		return nil, err
+	}
+	copiedPrefixes := append([]string(nil), prefixes...)
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	clone := make(map[string]*UserRecord, len(m.users)+1)
+	for k, v := range m.users {
+		clone[k] = v
+	}
+	clone[username] = &UserRecord{
+		Username:     username,
+		PasswordHash: hash,
+		Role:         role,
+		Prefixes:     copiedPrefixes,
+		CreatedAt:    time.Now().UTC(),
+	}
+	return m.marshalUsersLocked(clone, m.primaryUser)
+}
+
+// PrepareDeleteUser validates a user deletion and returns the serialized authFileV2 JSON payload
+// ready for Raft replication without mutating local state yet.
+func (m *Manager) PrepareDeleteUser(username string) ([]byte, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if username == m.primaryUser {
+		return nil, ErrCannotDeleteRoot
+	}
+	if _, ok := m.users[username]; !ok {
+		return nil, ErrUserNotFound
+	}
+	clone := make(map[string]*UserRecord, len(m.users))
+	for k, v := range m.users {
+		if k != username {
+			clone[k] = v
+		}
+	}
+	return m.marshalUsersLocked(clone, m.primaryUser)
+}
+
+// PrepareRotatePassword hashes newPassword with Argon2id and returns the serialized authFileV2
+// JSON payload ready for Raft replication without mutating local state yet.
+func (m *Manager) PrepareRotatePassword(username, newPassword string) ([]byte, error) {
+	if strings.TrimSpace(newPassword) == "" {
+		return nil, errors.New("auth: new password cannot be empty")
+	}
+	hash, err := HashPassword(newPassword)
+	if err != nil {
+		return nil, err
+	}
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rec, ok := m.users[username]
+	if !ok {
+		return nil, ErrUserNotFound
+	}
+	clone := make(map[string]*UserRecord, len(m.users))
+	for k, v := range m.users {
+		clone[k] = v
+	}
+	clone[username] = &UserRecord{
+		Username:     rec.Username,
+		PasswordHash: hash,
+		Role:         rec.Role,
+		Prefixes:     append([]string(nil), rec.Prefixes...),
+		CreatedAt:    rec.CreatedAt,
+	}
+	return m.marshalUsersLocked(clone, m.primaryUser)
+}
+
 // RotatePassword updates a user's password with a fresh Argon2id hash, persists auth.json,
 // and immediately invalidates the old password from the in-memory cache.
 func (m *Manager) RotatePassword(username, newPassword string) error {
@@ -636,12 +834,19 @@ func (m *Manager) Verify(user, pass string) bool {
 // VerifyUser authenticates username/password using the lock-free HMAC cache first,
 // falling back to Argon2id verification on cache miss.
 func (m *Manager) VerifyUser(user, pass string) (*User, bool) {
+	principal, err := m.VerifyUserStrict(user, pass)
+	return principal, err == nil && principal != nil
+}
+
+// VerifyUserStrict authenticates username/password, distinguishing invalid credentials
+// (returns nil, nil) from global Argon2id concurrency saturation (returns nil, ErrAuthSaturated).
+func (m *Manager) VerifyUserStrict(user, pass string) (*User, error) {
 	if user == "" || pass == "" {
-		return nil, false
+		return nil, nil
 	}
 	ck := m.cacheKey(user, pass)
 	if cached, ok := m.credCache.Load(ck); ok {
-		return cached.(*User), true
+		return cached.(*User), nil
 	}
 
 	m.mu.RLock()
@@ -656,8 +861,15 @@ func (m *Manager) VerifyUser(user, pass string) (*User, bool) {
 	}
 	m.mu.RUnlock()
 
-	if !exists || !VerifyPasswordHash(pass, hash) {
-		return nil, false
+	if !exists {
+		return nil, nil
+	}
+	matched, err := VerifyPasswordHashStrict(pass, hash)
+	if err != nil {
+		return nil, err
+	}
+	if !matched {
+		return nil, nil
 	}
 
 	principal := &User{
@@ -666,7 +878,7 @@ func (m *Manager) VerifyUser(user, pass string) (*User, bool) {
 		Prefixes: prefixes,
 	}
 	m.credCache.Store(ck, principal)
-	return principal, true
+	return principal, nil
 }
 
 // IsRateLimited returns true if the given remote address has exceeded auth failure limits.
@@ -735,8 +947,15 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		principal, verified := m.VerifyUser(user, pass)
-		if !verified {
+		principal, err := m.VerifyUserStrict(user, pass)
+		if errors.Is(err, ErrAuthSaturated) {
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"code":"AUTH_SATURATED","error":"authentication service temporarily saturated"}`))
+			return
+		}
+		if principal == nil {
 			m.RecordAuthFailure(r.RemoteAddr, "http", user)
 			writeUnauthorized(w)
 			return

@@ -84,7 +84,10 @@ func dialUpstreamWireConn(addr, user, pass string, timeout time.Duration, tlsCfg
 	}
 	if status != wire.StatusOK {
 		_ = conn.Close()
-		return nil, errors.New("proxy: upstream binary handshake unauthorized")
+		if status == wire.StatusUnauthorized {
+			return nil, errUpstreamUnauthorized
+		}
+		return nil, errors.New("proxy: upstream binary handshake failed")
 	}
 	_ = conn.SetDeadline(time.Time{})
 
@@ -307,13 +310,26 @@ type proxiedWatch struct {
 	closed     atomic.Bool
 }
 
+var errUpstreamUnauthorized = errors.New("proxy: upstream binary handshake unauthorized")
+
+type upstreamPoolKey struct {
+	addr string
+	user string
+	pass string
+}
+
 type clientSink struct {
 	writeCh  chan wireOutFrame
 	connDone chan struct{}
 	closeFn  func()
+	user     string
+	pass     string
 }
 
-const slowClientWriteTimeout = 2 * time.Second
+const (
+	slowClientWriteTimeout = 2 * time.Second
+	maxUpstreamCredPools   = 256
+)
 
 // WireProxy is a zero-decode multiplexed KRP1 binary proxy that routes client frames
 // to backend Kairo nodes using ClusterTracker's lock-free topology snapshot.
@@ -328,7 +344,7 @@ type WireProxy struct {
 	upstreamTLS      *tls.Config
 
 	upMu      sync.RWMutex
-	upstreams map[string]*upstreamConnPool
+	upstreams map[upstreamPoolKey]*upstreamConnPool
 
 	connMu sync.Mutex
 	conns  map[net.Conn]struct{}
@@ -354,7 +370,7 @@ func NewWireProxy(tracker *ClusterTracker, creds ...string) *WireProxy {
 		dialTimeout:      1 * time.Second,
 		upstreamPoolSize: wireConnsPerBackend,
 		slowClientTO:     slowClientWriteTimeout,
-		upstreams:        make(map[string]*upstreamConnPool),
+		upstreams:        make(map[upstreamPoolKey]*upstreamConnPool),
 		conns:            make(map[net.Conn]struct{}),
 		quit:             make(chan struct{}),
 	}
@@ -376,20 +392,28 @@ func (wp *WireProxy) SetPoolConfig(poolSize int, dialTimeout, slowClientTimeout 
 	}
 }
 
-func (wp *WireProxy) getPool(addr string) *upstreamConnPool {
+func (wp *WireProxy) getPool(addr, user, pass string) *upstreamConnPool {
+	key := upstreamPoolKey{addr: addr, user: user, pass: pass}
 	wp.upMu.RLock()
-	p, ok := wp.upstreams[addr]
+	p, ok := wp.upstreams[key]
 	wp.upMu.RUnlock()
 	if ok {
 		return p
 	}
 	wp.upMu.Lock()
 	defer wp.upMu.Unlock()
-	if p, ok := wp.upstreams[addr]; ok {
+	if p, ok := wp.upstreams[key]; ok {
 		return p
 	}
+	if len(wp.upstreams) >= maxUpstreamCredPools {
+		for k, old := range wp.upstreams {
+			old.closeAll()
+			delete(wp.upstreams, k)
+			break
+		}
+	}
 	p = newUpstreamConnPool(addr, wp.upstreamPoolSize)
-	wp.upstreams[addr] = p
+	wp.upstreams[key] = p
 	return p
 }
 
@@ -480,7 +504,7 @@ func (wp *WireProxy) pickNode(opCode byte, payload []byte) (*Node, bool) {
 			return wp.tracker.PickForStaleRead(), false
 		}
 		return wp.tracker.PickForLinearRead(), false
-	case wire.OpPut, wire.OpDelete, wire.OpBatch:
+	case wire.OpPut, wire.OpDelete, wire.OpBatch, wire.OpTxn:
 		return wp.tracker.Leader(), true
 	default:
 		return wp.tracker.Leader(), false
@@ -504,11 +528,35 @@ func (wp *WireProxy) serveConn(c net.Conn) {
 	if err != nil {
 		return
 	}
-	if _, ok := wp.authMgr.VerifyUser(user, pass); !ok {
-		wp.authMgr.RecordAuthFailure(remoteAddr, "proxy-krp1", user)
-		_ = wire.WriteHandshakeReply(bw, wire.StatusUnauthorized, 0)
-		_ = bw.Flush()
-		return
+
+	// Validate per-user credentials directly against an upstream backend node so
+	// Raft-replicated users, rotated passwords, and RBAC prefix ACLs are enforced end-to-end.
+	authNode := wp.tracker.Leader()
+	if authNode == nil {
+		authNode = wp.tracker.PickForLinearRead()
+	}
+	if authNode == nil {
+		authNode = wp.tracker.PickForStaleRead()
+	}
+	authed := false
+	if authNode != nil {
+		pool := wp.getPool(authNode.URL.Host, user, pass)
+		if _, dialErr := pool.getOrDial(user, pass, wp.dialTimeout, wp.upstreamTLS); dialErr == nil {
+			authed = true
+		} else if errors.Is(dialErr, errUpstreamUnauthorized) {
+			wp.authMgr.RecordAuthFailure(remoteAddr, "proxy-krp1", user)
+			_ = wire.WriteHandshakeReply(bw, wire.StatusUnauthorized, 0)
+			_ = bw.Flush()
+			return
+		}
+	}
+	if !authed {
+		if _, ok := wp.authMgr.VerifyUser(user, pass); !ok {
+			wp.authMgr.RecordAuthFailure(remoteAddr, "proxy-krp1", user)
+			_ = wire.WriteHandshakeReply(bw, wire.StatusUnauthorized, 0)
+			_ = bw.Flush()
+			return
+		}
 	}
 	leaderID := 0
 	if leader := wp.tracker.Leader(); leader != nil {
@@ -561,6 +609,8 @@ func (wp *WireProxy) serveConn(c net.Conn) {
 	sink := &clientSink{
 		writeCh:  writeCh,
 		connDone: connDone,
+		user:     user,
+		pass:     pass,
 		closeFn: func() {
 			closeOnce.Do(func() {
 				_ = c.Close()
@@ -634,7 +684,7 @@ func (wp *WireProxy) serveConn(c net.Conn) {
 		}
 
 		node.TotalRequests.Add(1)
-		pool := wp.getPool(node.URL.Host)
+		pool := wp.getPool(node.URL.Host, sink.user, sink.pass)
 		uc := pool.getFast()
 		if uc == nil {
 			go wp.forwardWithDialOrFailover(sink, reqID, opCode, payload, node, isMutation)
@@ -744,8 +794,8 @@ func (wp *WireProxy) failoverWatch(
 			continue
 		}
 
-		pool := wp.getPool(node.URL.Host)
-		uc, err := pool.getOrDial(wp.user, wp.pass, wp.dialTimeout, wp.upstreamTLS)
+		pool := wp.getPool(node.URL.Host, sink.user, sink.pass)
+		uc, err := pool.getOrDial(sink.user, sink.pass, wp.dialTimeout, wp.upstreamTLS)
 		if err != nil {
 			time.Sleep(100 * time.Millisecond)
 			continue
@@ -848,8 +898,8 @@ func (wp *WireProxy) proxyWatch(
 		return
 	}
 	node.TotalRequests.Add(1)
-	pool := wp.getPool(node.URL.Host)
-	uc, err := pool.getOrDial(wp.user, wp.pass, wp.dialTimeout, wp.upstreamTLS)
+	pool := wp.getPool(node.URL.Host, sink.user, sink.pass)
+	uc, err := pool.getOrDial(sink.user, sink.pass, wp.dialTimeout, wp.upstreamTLS)
 	if err != nil {
 		wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: wire.StatusError, payload: []byte(err.Error())})
 		return
@@ -939,8 +989,8 @@ func (wp *WireProxy) forwardWithDialOrFailover(
 		node.TotalRequests.Add(1)
 	}
 
-	pool := wp.getPool(node.URL.Host)
-	uc, err := pool.getOrDial(wp.user, wp.pass, wp.dialTimeout, wp.upstreamTLS)
+	pool := wp.getPool(node.URL.Host, sink.user, sink.pass)
+	uc, err := pool.getOrDial(sink.user, sink.pass, wp.dialTimeout, wp.upstreamTLS)
 	if err != nil {
 		wp.retryFailover(sink, reqID, opCode, payload, node.GetID(), nil, isMutation)
 		return
@@ -1007,8 +1057,8 @@ func (wp *WireProxy) retryFailover(
 	}
 
 	target.TotalRequests.Add(1)
-	pool := wp.getPool(target.URL.Host)
-	uc, err := pool.getOrDial(wp.user, wp.pass, wp.dialTimeout, wp.upstreamTLS)
+	pool := wp.getPool(target.URL.Host, sink.user, sink.pass)
+	uc, err := pool.getOrDial(sink.user, sink.pass, wp.dialTimeout, wp.upstreamTLS)
 	if err != nil {
 		wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: wire.StatusNotLeader})
 		return

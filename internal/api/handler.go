@@ -75,6 +75,10 @@ type txnKVService interface {
 	ExecuteOrForwardTxn(clientID string, seqNum uint64, txn *state.TxnCommand) (state.TxnResult, error)
 }
 
+type authSyncKVService interface {
+	ExecuteOrForwardAuthSync(data []byte) error
+}
+
 // KVService defines the narrow KV and watch surface required by HTTP endpoints.
 type KVService interface {
 	Get(key string) (state.Item, error)
@@ -343,6 +347,9 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			Limit:    limit,
 			KeysOnly: keysOnly,
 		}
+		if u != nil {
+			ropts.Filter = u.CanRead
+		}
 		var (
 			res state.RangeResult
 			err error
@@ -415,6 +422,9 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 					Cursor:   cursor,
 					Limit:    limit,
 					KeysOnly: keysOnly,
+				}
+				if u != nil {
+					ropts.Filter = u.CanRead
 				}
 				var (
 					res state.RangeResult
@@ -851,6 +861,10 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
+		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanWriteAny() {
+			writeForbidden(w, r, "lease_grant", r.URL.Path)
+			return
+		}
 		var req struct {
 			TTLMs int64 `json:"ttl_ms"`
 		}
@@ -877,6 +891,10 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 	mux.HandleFunc("/lease/keepalive", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeError(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanWriteAny() {
+			writeForbidden(w, r, "lease_keepalive", r.URL.Path)
 			return
 		}
 		var req struct {
@@ -909,6 +927,10 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 	mux.HandleFunc("/lease/revoke", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeError(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanWriteAny() {
+			writeForbidden(w, r, "lease_revoke", r.URL.Path)
 			return
 		}
 		var req struct {
@@ -1219,7 +1241,27 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 				writeError(w, http.StatusBadRequest, "invalid JSON")
 				return
 			}
-			if err := mgr.UpsertUser(req.Username, req.Password, req.Role, req.Prefixes); err != nil {
+			if as, ok := rs.(authSyncKVService); ok {
+				authBytes, prepErr := mgr.PrepareUpsertUser(req.Username, req.Password, req.Role, req.Prefixes)
+				if prepErr != nil {
+					if errors.Is(prepErr, auth.ErrAuthSaturated) {
+						w.Header().Set("Retry-After", "1")
+						writeCodedError(w, http.StatusTooManyRequests, "AUTH_SATURATED", prepErr.Error())
+						return
+					}
+					writeError(w, http.StatusBadRequest, prepErr.Error())
+					return
+				}
+				if err := as.ExecuteOrForwardAuthSync(authBytes); err != nil {
+					writeDomainError(w, err)
+					return
+				}
+			} else if err := mgr.UpsertUser(req.Username, req.Password, req.Role, req.Prefixes); err != nil {
+				if errors.Is(err, auth.ErrAuthSaturated) {
+					w.Header().Set("Retry-After", "1")
+					writeCodedError(w, http.StatusTooManyRequests, "AUTH_SATURATED", err.Error())
+					return
+				}
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
 			}
@@ -1235,7 +1277,21 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 				writeError(w, http.StatusBadRequest, "username required")
 				return
 			}
-			if err := mgr.DeleteUser(req.Username); err != nil {
+			if as, ok := rs.(authSyncKVService); ok {
+				authBytes, prepErr := mgr.PrepareDeleteUser(req.Username)
+				if prepErr != nil {
+					if errors.Is(prepErr, auth.ErrUserNotFound) {
+						writeError(w, http.StatusNotFound, prepErr.Error())
+						return
+					}
+					writeError(w, http.StatusBadRequest, prepErr.Error())
+					return
+				}
+				if err := as.ExecuteOrForwardAuthSync(authBytes); err != nil {
+					writeDomainError(w, err)
+					return
+				}
+			} else if err := mgr.DeleteUser(req.Username); err != nil {
 				if errors.Is(err, auth.ErrUserNotFound) {
 					writeError(w, http.StatusNotFound, err.Error())
 					return
@@ -1272,7 +1328,31 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		if req.Username == "" {
 			req.Username = mgr.Username()
 		}
-		if err := mgr.RotatePassword(req.Username, req.NewPassword); err != nil {
+		if as, ok := rs.(authSyncKVService); ok {
+			authBytes, prepErr := mgr.PrepareRotatePassword(req.Username, req.NewPassword)
+			if prepErr != nil {
+				if errors.Is(prepErr, auth.ErrAuthSaturated) {
+					w.Header().Set("Retry-After", "1")
+					writeCodedError(w, http.StatusTooManyRequests, "AUTH_SATURATED", prepErr.Error())
+					return
+				}
+				if errors.Is(prepErr, auth.ErrUserNotFound) {
+					writeError(w, http.StatusNotFound, prepErr.Error())
+					return
+				}
+				writeError(w, http.StatusBadRequest, prepErr.Error())
+				return
+			}
+			if err := as.ExecuteOrForwardAuthSync(authBytes); err != nil {
+				writeDomainError(w, err)
+				return
+			}
+		} else if err := mgr.RotatePassword(req.Username, req.NewPassword); err != nil {
+			if errors.Is(err, auth.ErrAuthSaturated) {
+				w.Header().Set("Retry-After", "1")
+				writeCodedError(w, http.StatusTooManyRequests, "AUTH_SATURATED", err.Error())
+				return
+			}
 			if errors.Is(err, auth.ErrUserNotFound) {
 				writeError(w, http.StatusNotFound, err.Error())
 				return

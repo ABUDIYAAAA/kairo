@@ -417,8 +417,8 @@ func TestProxySimpleAuthAndCustomProtocol(t *testing.T) {
 		t.Fatalf("expected 401 Unauthorized, got %d", unauthResp.StatusCode)
 	}
 
-	// 3. Request with wrong credentials should return 401 Unauthorized
-	reqBad, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/get?key=test", nil)
+	// 3. Request with wrong credentials to proxy-local /proxy/status should return 401 Unauthorized
+	reqBad, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/proxy/status", nil)
 	reqBad.SetBasicAuth("wrong", "credentials")
 	badResp, err := http.DefaultClient.Do(reqBad)
 	if err != nil {

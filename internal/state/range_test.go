@@ -117,3 +117,46 @@ func TestKVStoreBinaryValueSnapshotRoundTrip(t *testing.T) {
 		t.Fatalf("binary value corrupted across snapshot: got %x want %x", []byte(got.Value), raw)
 	}
 }
+
+
+func TestKVStoreRangeFilterPreventsNextCursorACLLeakage(t *testing.T) {
+	kv := NewKVStore()
+	defer kv.Close()
+
+	// Mix allowed ("app/*") and forbidden ("secret/*") keys.
+	kv.Put("app/1", "a1")
+	kv.Put("app/2", "a2")
+	kv.Put("secret/1", "s1")
+	kv.Put("secret/2", "s2")
+	kv.Put("secret/3", "s3")
+
+	allowApp := func(k string) bool {
+		return len(k) >= 4 && k[:4] == "app/"
+	}
+
+	// Request limit=2 over [app/, z): only 2 allowed keys exist, so More MUST be false
+	// and NextCursor MUST be empty (never leaking "secret/1").
+	res := kv.Range(RangeOptions{
+		StartKey: "app/",
+		EndKey:   "z",
+		Limit:    2,
+		Filter:   allowApp,
+	})
+	if len(res.Entries) != 2 || res.Entries[0].Key != "app/1" || res.Entries[1].Key != "app/2" {
+		t.Fatalf("unexpected entries: %+v", res.Entries)
+	}
+	if res.More || res.NextCursor != "" {
+		t.Fatalf("ACL leakage: expected More=false and empty NextCursor when only forbidden keys remain, got More=%v NextCursor=%q", res.More, res.NextCursor)
+	}
+
+	// Request limit=1 over [app/, z): More=true and NextCursor MUST be "app/1" (an authorized key).
+	page1 := kv.Range(RangeOptions{
+		StartKey: "app/",
+		EndKey:   "z",
+		Limit:    1,
+		Filter:   allowApp,
+	})
+	if len(page1.Entries) != 1 || page1.Entries[0].Key != "app/1" || !page1.More || page1.NextCursor != "app/1" {
+		t.Fatalf("unexpected page1: %+v", page1)
+	}
+}

@@ -219,8 +219,13 @@ func (s *Server) serveConn(c net.Conn) {
 	if err != nil {
 		return
 	}
-	principal, ok := s.authMgr.VerifyUser(user, pass)
-	if !ok {
+	principal, authErr := s.authMgr.VerifyUserStrict(user, pass)
+	if errors.Is(authErr, auth.ErrAuthSaturated) {
+		_ = WriteHandshakeReply(bw, StatusError, 0)
+		_ = bw.Flush()
+		return
+	}
+	if principal == nil {
 		s.authMgr.RecordAuthFailure(remoteAddr, "krp1", user)
 		_ = WriteHandshakeReply(bw, StatusUnauthorized, 0)
 		_ = bw.Flush()
@@ -745,6 +750,7 @@ func (s *Server) dispatch(principal *auth.User, opCode byte, data []byte) (byte,
 			Cursor:   req.Cursor,
 			Limit:    int(req.Limit),
 			KeysOnly: req.KeysOnly,
+			Filter:   principal.CanRead,
 		}
 		var res state.RangeResult
 		if req.Stale {

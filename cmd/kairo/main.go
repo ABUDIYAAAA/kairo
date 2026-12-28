@@ -324,6 +324,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to initialize auth credentials: %v\n", err)
 		os.Exit(1)
 	}
+	rServer.SetAuthSyncHook(func(data []byte) {
+		if syncErr := authMgr.ApplyReplicatedUsersJSON(data); syncErr != nil {
+			slog.Error("failed to apply Raft-replicated auth users", slog.Any("error", syncErr))
+		}
+	})
 
 	slog.Info("authentication initialized and enforced",
 		slog.String("username", authMgr.Username()),

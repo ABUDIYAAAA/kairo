@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 var (
@@ -134,6 +135,8 @@ const (
 	OpLeaseGrant     OpType = "LEASE_GRANT"
 	OpLeaseKeepAlive OpType = "LEASE_KEEPALIVE"
 	OpLeaseRevoke    OpType = "LEASE_REVOKE"
+	OpExpireKeys     OpType = "EXPIRE_KEYS"
+	OpAuthSync       OpType = "AUTH_SYNC"
 )
 
 // Command represents a state machine operation encoded into Raft log entries.
@@ -149,6 +152,7 @@ type Command struct {
 	TTLMs           int64       `json:"ttl_ms,omitempty"`
 	BatchOps        []Command   `json:"batch_ops,omitempty"`
 	Txn             *TxnCommand `json:"txn,omitempty"`
+	ExpireKeys      []string    `json:"expire_keys,omitempty"`
 }
 
 // SnapshotKVEntry stores a single key-value entry in deterministic LRU order.
@@ -170,6 +174,8 @@ type SnapshotState struct {
 	Revision     uint64
 	SessionOrder []SnapshotSessionEntry
 	Leases       []LeaseInfo
+	NextLeaseID  uint64
+	AuthData     []byte
 }
 
 type kvShard struct {
@@ -218,8 +224,13 @@ type KVStore struct {
 	keyIndex *radixTree[struct{}]
 
 	// Distributed leases and standalone per-key TTL tracking (guarded by writeMu)
-	leases  map[uint64]*leaseRecord
-	ttlKeys map[string]int64 // key -> ExpiresAt (Unix ms)
+	leases      map[uint64]*leaseRecord
+	ttlKeys     map[string]int64 // key -> ExpiresAt (Unix ms)
+	nextLeaseID uint64           // Raft-applied monotonic lease ID counter (persisted in snapshots)
+
+	// Replicated auth state (stored outside user KV shards so password hashes never leak via KV APIs)
+	authData   []byte
+	onAuthSync func([]byte)
 
 	// Real-time key/prefix subscription dispatcher
 	hubMu sync.RWMutex
@@ -325,12 +336,16 @@ func (s *KVStore) getHub() *WatcherHub {
 }
 
 // Get retrieves the current value and version metadata for a key (shard-local RLock only).
+// Keys whose ExpiresAt has already passed are filtered out immediately on read.
 func (s *KVStore) Get(key string) (Item, error) {
 	sh := &s.shards[shardIndex(key)]
 	sh.mu.RLock()
 	item, exists := sh.data[key]
 	sh.mu.RUnlock()
 	if !exists {
+		return Item{}, ErrKeyNotFound
+	}
+	if item.ExpiresAt > 0 && item.ExpiresAt <= time.Now().UnixMilli() {
 		return Item{}, ErrKeyNotFound
 	}
 	return item, nil
@@ -345,10 +360,11 @@ type RangeEntry struct {
 // RangeOptions configures a sorted, half-open [StartKey, EndKey) range query.
 type RangeOptions struct {
 	StartKey string
-	EndKey   string // Exclusive upper bound; empty string means unbounded.
-	Cursor   string // Optional exclusive resume key (returns keys strictly > Cursor).
-	Limit    int    // Max entries to return (<= 0 means unlimited).
-	KeysOnly bool   // When true, omits Item.Value from returned entries.
+	EndKey   string            // Exclusive upper bound; empty string means unbounded.
+	Cursor   string            // Optional exclusive resume key (returns keys strictly > Cursor).
+	Limit    int               // Max entries to return (<= 0 means unlimited).
+	KeysOnly bool              // When true, omits Item.Value from returned entries.
+	Filter   func(string) bool // Optional ACL predicate evaluated before limit/more/next_cursor.
 }
 
 // RangeResult holds the ordered entries and pagination metadata for a Range query.
@@ -397,21 +413,25 @@ func (s *KVStore) Range(opts RangeOptions) RangeResult {
 	}
 	more := false
 
+	nowMs := time.Now().UnixMilli()
 	s.indexMu.RLock()
 	s.keyIndex.WalkRange(start, opts.EndKey, func(k string, _ struct{}) bool {
 		if opts.Cursor != "" && k <= opts.Cursor {
 			return true
 		}
-		if opts.Limit > 0 && len(entries) >= opts.Limit {
-			more = true
-			return false
+		if opts.Filter != nil && !opts.Filter(k) {
+			return true
 		}
 		sh := &s.shards[shardIndex(k)]
 		sh.mu.RLock()
 		item, ok := sh.data[k]
 		sh.mu.RUnlock()
-		if !ok {
+		if !ok || (item.ExpiresAt > 0 && item.ExpiresAt <= nowMs) {
 			return true
+		}
+		if opts.Limit > 0 && len(entries) >= opts.Limit {
+			more = true
+			return false
 		}
 		if opts.KeysOnly {
 			item.Value = ""
@@ -447,12 +467,13 @@ func (s *KVStore) ScanPrefixWithRevision(prefix string) (map[string]Item, uint64
 	defer s.writeMu.RUnlock()
 
 	rev := s.revision.Load()
+	nowMs := time.Now().UnixMilli()
 	results := make(map[string]Item)
 	s.indexMu.RLock()
 	s.keyIndex.WalkPrefix(prefix, func(k string, _ struct{}) bool {
 		sh := &s.shards[shardIndex(k)]
 		sh.mu.RLock()
-		if item, ok := sh.data[k]; ok {
+		if item, ok := sh.data[k]; ok && (item.ExpiresAt == 0 || item.ExpiresAt > nowMs) {
 			results[k] = item
 		}
 		sh.mu.RUnlock()
@@ -760,9 +781,17 @@ func (s *KVStore) PutFull(clientID string, seqNum uint64, key, value string, exp
 }
 
 // GrantLease deterministically registers a distributed lease in the state machine.
+// When id == 0, allocates the next Raft-replicated monotonic lease ID from s.nextLeaseID.
 func (s *KVStore) GrantLease(id uint64, ttlMs, expiresAt int64) (LeaseInfo, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+
+	if id == 0 {
+		s.nextLeaseID++
+		id = s.nextLeaseID
+	} else if id > s.nextLeaseID {
+		s.nextLeaseID = id
+	}
 
 	info := LeaseInfo{ID: id, TTLMs: ttlMs, ExpiresAt: expiresAt}
 	s.leases[id] = &leaseRecord{
@@ -820,6 +849,51 @@ func (s *KVStore) LeaseTTL(id uint64) (LeaseInfo, bool) {
 		return LeaseInfo{}, false
 	}
 	return lr.info, true
+}
+
+// SetAuthSyncHook registers a callback invoked whenever Raft applies OpAuthSync or restores a snapshot with AuthData.
+func (s *KVStore) SetAuthSyncHook(fn func([]byte)) {
+	s.writeMu.Lock()
+	s.onAuthSync = fn
+	existing := append([]byte(nil), s.authData...)
+	s.writeMu.Unlock()
+	if fn != nil && len(existing) > 0 {
+		fn(existing)
+	}
+}
+
+// ApplyAuthSync stores Raft-replicated auth state outside user KV shards and notifies the auth hook.
+func (s *KVStore) ApplyAuthSync(data []byte) {
+	cp := append([]byte(nil), data...)
+	s.writeMu.Lock()
+	s.authData = cp
+	hook := s.onAuthSync
+	s.writeMu.Unlock()
+	if hook != nil && len(cp) > 0 {
+		hook(cp)
+	}
+}
+
+// ExpireKeys atomically deletes only those keys in keys whose current ExpiresAt > 0 and <= nowMs.
+// Already-deleted keys and keys whose TTL was refreshed (> nowMs) or cleared (== 0) are safely ignored.
+func (s *KVStore) ExpireKeys(keys []string, nowMs int64) int {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	deleted := 0
+	for _, k := range keys {
+		sh := &s.shards[shardIndex(k)]
+		sh.mu.RLock()
+		item, exists := sh.data[k]
+		sh.mu.RUnlock()
+		if !exists || item.ExpiresAt <= 0 || item.ExpiresAt > nowMs {
+			continue
+		}
+		if _, err := s.deleteLocked(k); err == nil {
+			deleted++
+		}
+	}
+	return deleted
 }
 
 // ExpiredKeysAndLeases returns standalone TTL keys and leases whose ExpiresAt <= nowMs.
@@ -1112,6 +1186,14 @@ func (s *KVStore) ApplyFull(cmdBytes []byte) (Item, []Item, *TxnResult, string, 
 		_, err := s.RevokeLease(cmd.LeaseID)
 		return Item{LeaseID: cmd.LeaseID, ModRevision: s.revision.Load()}, nil, nil, cmd.ClientID, cmd.SequenceNum, err
 
+	case OpExpireKeys:
+		s.ExpireKeys(cmd.ExpireKeys, cmd.ExpiresAt)
+		return Item{ModRevision: s.revision.Load()}, nil, nil, cmd.ClientID, cmd.SequenceNum, nil
+
+	case OpAuthSync:
+		s.ApplyAuthSync([]byte(cmd.Value))
+		return Item{ModRevision: s.revision.Load()}, nil, nil, cmd.ClientID, cmd.SequenceNum, nil
+
 	default:
 		return Item{}, nil, nil, cmd.ClientID, cmd.SequenceNum, fmt.Errorf("unknown operation type: %s", cmd.Op)
 	}
@@ -1153,6 +1235,8 @@ func (s *KVStore) CaptureSnapshotState() *SnapshotState {
 		Revision:     s.revision.Load(),
 		SessionOrder: sessions,
 		Leases:       leases,
+		NextLeaseID:  s.nextLeaseID,
+		AuthData:     append([]byte(nil), s.authData...),
 	}
 }
 
@@ -1189,10 +1273,14 @@ func (s *KVStore) Restore(data []byte) error {
 	s.lruTail = nil
 
 	s.leases = make(map[uint64]*leaseRecord, len(snap.Leases))
+	maxLeaseID := snap.NextLeaseID
 	for _, li := range snap.Leases {
 		s.leases[li.ID] = &leaseRecord{
 			info: li,
 			keys: make(map[string]struct{}),
+		}
+		if li.ID > maxLeaseID {
+			maxLeaseID = li.ID
 		}
 	}
 	s.ttlKeys = make(map[string]int64)
@@ -1210,6 +1298,9 @@ func (s *KVStore) Restore(data []byte) error {
 			s.ttlKeys[entry.Key] = entry.Item.ExpiresAt
 		}
 		if entry.Item.LeaseID != 0 {
+			if entry.Item.LeaseID > maxLeaseID {
+				maxLeaseID = entry.Item.LeaseID
+			}
 			if lr, ok := s.leases[entry.Item.LeaseID]; ok {
 				lr.keys[entry.Key] = struct{}{}
 			}
@@ -1217,6 +1308,10 @@ func (s *KVStore) Restore(data []byte) error {
 		used += itemSize(entry.Key, entry.Item.Value)
 	}
 	s.indexMu.Unlock()
+	s.nextLeaseID = maxLeaseID
+	s.authData = append([]byte(nil), snap.AuthData...)
+	authHook := s.onAuthSync
+	authCopy := append([]byte(nil), s.authData...)
 	s.usedMemoryBytes.Store(used)
 	s.revision.Store(snap.Revision)
 
@@ -1229,6 +1324,12 @@ func (s *KVStore) Restore(data []byte) error {
 
 	if hub := s.getHub(); hub != nil {
 		hub.Reset(snap.Revision)
+	}
+
+	if authHook != nil && len(authCopy) > 0 {
+		// Invoke outside writeMu via deferred call? Actually defer s.writeMu.Unlock() runs on return;
+		// calling authHook in a non-blocking manner or after unlocking avoids lock-order inversion.
+		defer authHook(authCopy)
 	}
 
 	return nil

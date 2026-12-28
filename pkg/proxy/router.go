@@ -55,17 +55,27 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Reuse canonical auth.Manager.Middleware (exempts /docs and /openapi.yaml in sync with nodes)
-	rt.authMgr.Middleware(http.HandlerFunc(rt.routeAuthenticated)).ServeHTTP(w, r)
+	// Proxy-local inspection endpoints validate against the proxy's own auth manager.
+	if path == "/proxy/status" || path == "/proxy/nodes" {
+		rt.authMgr.Middleware(http.HandlerFunc(rt.handleProxyStatus)).ServeHTTP(w, r)
+		return
+	}
+
+	// Reject requests with no Authorization header upfront (except public docs/health endpoints)
+	// before forwarding valid/per-user credentials to upstream Raft-replicated auth nodes.
+	if path != "/docs" && path != "/openapi.yaml" && r.Header.Get("Authorization") == "" {
+		w.Header().Set("WWW-Authenticate", `Basic realm="kairo"`)
+		writeProxyError(w, http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized: missing credentials")
+		return
+	}
+
+	// All cluster routes forward the client's Authorization header directly to upstream nodes
+	// so per-user Raft-replicated credentials and RBAC prefix ACLs are enforced end-to-end.
+	rt.routeAuthenticated(w, r)
 }
 
 func (rt *Router) routeAuthenticated(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
-
-	if path == "/proxy/status" || path == "/proxy/nodes" {
-		rt.handleProxyStatus(w, r)
-		return
-	}
 
 	switch {
 	case path == "/watch":

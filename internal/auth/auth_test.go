@@ -191,3 +191,45 @@ func TestAuthMiddlewareAndRateLimiting(t *testing.T) {
 		t.Fatalf("expected 429 Too Many Requests after %d failures, got %d", defaultFailLimit, recBlocked.Code)
 	}
 }
+
+
+func TestArgon2idSemaphoreSaturatedReturns429Immediately(t *testing.T) {
+	mgr := NewStaticManager("admin", "secret")
+
+	// Saturate all global Argon2id semaphore slots.
+	for i := 0; i < cap(argonSem); i++ {
+		argonSem <- struct{}{}
+	}
+	defer func() {
+		for i := 0; i < cap(argonSem); i++ {
+			<-argonSem
+		}
+	}()
+
+	// Direct HashPassword and VerifyUserStrict (uncached) must fail immediately with ErrAuthSaturated.
+	if _, err := HashPassword("pw"); !errors.Is(err, ErrAuthSaturated) {
+		t.Fatalf("expected ErrAuthSaturated from HashPassword, got %v", err)
+	}
+	if _, err := mgr.VerifyUserStrict("admin", "wrong-uncached"); !errors.Is(err, ErrAuthSaturated) {
+		t.Fatalf("expected ErrAuthSaturated from VerifyUserStrict, got %v", err)
+	}
+
+	// HTTP Middleware: uncached credentials hitting Argon2id must return 429 Too Many Requests immediately
+	// without tripping IP rate-limiting.
+	handler := mgr.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	mgr.clearCaches()
+	req := httptest.NewRequest(http.MethodGet, "/status", nil)
+	req.RemoteAddr = "10.0.0.99:54321"
+	req.SetBasicAuth("admin", "secret")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 Too Many Requests when Argon2id semaphore is saturated, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if mgr.IsRateLimited("10.0.0.99:54321") {
+		t.Fatal("Argon2id saturation must not penalize client IP in failure rate limiter")
+	}
+}

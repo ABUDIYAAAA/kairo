@@ -199,6 +199,14 @@ func (r *ClientRouter) HandleClientForward(args *transport.ClientForwardArgs, re
 		reply.Status = "ok"
 		return nil
 
+	case "AUTH_SYNC":
+		if err := s.SyncAuth([]byte(args.Value)); err != nil {
+			setReplyError(reply, err)
+			return nil
+		}
+		reply.Status = "ok"
+		return nil
+
 	case "READ_INDEX":
 		readIndex, err := s.LinearizableReadIndex(s.proposeTimeout)
 		if err != nil {
@@ -273,6 +281,25 @@ func (r *ClientRouter) ExecuteOrForwardPutWithOptions(clientID string, seqNum ui
 		return state.Item{}, decodeForwardError(reply.ErrorCode, reply.Error)
 	}
 	return reply.Item, nil
+}
+
+// ExecuteOrForwardAuthSync replicates auth users through Raft locally if leader, or forwards to the leader.
+func (r *ClientRouter) ExecuteOrForwardAuthSync(data []byte) error {
+	s := r.server
+	if s.Role() == state.Leader {
+		return s.SyncAuth(data)
+	}
+	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
+		Op:    "AUTH_SYNC",
+		Value: string(data),
+	})
+	if err != nil {
+		return err
+	}
+	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
+		return decodeForwardError(reply.ErrorCode, reply.Error)
+	}
+	return nil
 }
 
 // ExecuteOrForwardPutWithClient executes a deduplicated PUT if leader, or forwards to the cluster leader if follower.

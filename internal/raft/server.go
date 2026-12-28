@@ -147,7 +147,6 @@ type RaftServer struct {
 
 	lastSnapshotIndex atomic.Uint64
 	lastApplied       atomic.Uint64
-	leaseSeq          atomic.Uint64
 	snapshotting      atomic.Bool
 	compactMu         sync.Mutex
 	snapRecv          snapshotReceiver
@@ -340,7 +339,6 @@ func NewRaftServer(cfg ServerConfig) (*RaftServer, error) {
 	}
 	s.lastSnapshotIndex.Store(snapIdx)
 	s.lastApplied.Store(snapIdx)
-	s.leaseSeq.Store(uint64(time.Now().UnixNano()))
 
 	s.directory = newClusterDirectory(cfg.ID, cfg.Addr, cfg.ClientAddr, allPeers, allClientPeers, node, tr, stopCh, &s.wg)
 	s.router = newClientRouter(s)
@@ -1104,15 +1102,15 @@ func (s *RaftServer) PutFull(clientID string, seqNum uint64, key, value string, 
 }
 
 // GrantLease creates a new distributed lease with the specified TTL in milliseconds.
+// Lease IDs are allocated deterministically inside KVStore upon Raft apply (LeaseID: 0).
 func (s *RaftServer) GrantLease(ttlMs int64) (state.LeaseInfo, error) {
 	if ttlMs <= 0 {
 		return state.LeaseInfo{}, fmt.Errorf("lease ttl_ms must be > 0")
 	}
-	id := s.leaseSeq.Add(1)
 	expiresAt := time.Now().UnixMilli() + ttlMs
 	item, err := s.Propose(state.Command{
 		Op:        state.OpLeaseGrant,
-		LeaseID:   id,
+		LeaseID:   0,
 		TTLMs:     ttlMs,
 		ExpiresAt: expiresAt,
 	})
@@ -1171,7 +1169,7 @@ func (s *RaftServer) HotBackup() ([]byte, error) {
 }
 
 // expirationSweeper runs on the Raft leader every 200ms and proposes deterministic
-// OpLeaseRevoke / OpDelete commands for expired leases and standalone TTL keys.
+// OpLeaseRevoke / OpExpireKeys commands for expired leases and standalone TTL keys.
 func (s *RaftServer) expirationSweeper() {
 	defer s.wg.Done()
 	ticker := time.NewTicker(200 * time.Millisecond)
@@ -1185,16 +1183,17 @@ func (s *RaftServer) expirationSweeper() {
 			if s.Role() != state.Leader {
 				continue
 			}
-			expiredKeys, expiredLeases := s.kv.ExpiredKeysAndLeases(time.Now().UnixMilli())
+			nowMs := time.Now().UnixMilli()
+			expiredKeys, expiredLeases := s.kv.ExpiredKeysAndLeases(nowMs)
 			for _, lid := range expiredLeases {
 				_ = s.RevokeLease(lid)
 			}
 			if len(expiredKeys) > 0 {
-				ops := make([]state.Command, len(expiredKeys))
-				for i, k := range expiredKeys {
-					ops[i] = state.Command{Op: state.OpDelete, Key: k}
-				}
-				_, _ = s.BatchWrite(ops)
+				_, _ = s.Propose(state.Command{
+					Op:         state.OpExpireKeys,
+					ExpiresAt:  nowMs,
+					ExpireKeys: expiredKeys,
+				})
 			}
 		}
 	}
@@ -1695,6 +1694,26 @@ func (s *RaftServer) ExecuteTxn(clientID string, seqNum uint64, txn *state.TxnCo
 // ExecuteOrForwardTxn executes an atomic multi-key transaction locally if leader, or forwards to the leader.
 func (s *RaftServer) ExecuteOrForwardTxn(clientID string, seqNum uint64, txn *state.TxnCommand) (state.TxnResult, error) {
 	return s.router.ExecuteOrForwardTxn(clientID, seqNum, txn)
+}
+
+// SetAuthSyncHook registers a callback invoked on every replica whenever Raft applies OpAuthSync
+// or restores a snapshot containing replicated auth users.
+func (s *RaftServer) SetAuthSyncHook(fn func([]byte)) {
+	s.kv.SetAuthSyncHook(fn)
+}
+
+// SyncAuth proposes a replicated auth user snapshot through Raft consensus.
+func (s *RaftServer) SyncAuth(data []byte) error {
+	_, err := s.Propose(state.Command{
+		Op:    state.OpAuthSync,
+		Value: string(data),
+	})
+	return err
+}
+
+// ExecuteOrForwardAuthSync replicates auth users through Raft locally if leader, or forwards to the leader.
+func (s *RaftServer) ExecuteOrForwardAuthSync(data []byte) error {
+	return s.router.ExecuteOrForwardAuthSync(data)
 }
 
 // Revision returns the current applied state machine revision.
