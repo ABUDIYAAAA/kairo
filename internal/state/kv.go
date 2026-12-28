@@ -688,6 +688,12 @@ func (s *KVStore) putWithExpiryLocked(key, value string, expiresAt int64, leaseI
 
 				s.usedMemoryBytes.Add(-itemSize(victimKey, evicted.Value))
 				evictRev := s.revision.Add(1)
+				_ = s.recordMVCCLocked(lsm.Record{
+					Key:         victimKey,
+					Version:     evicted.Version + 1,
+					ModRevision: evictRev,
+					Tombstone:   true,
+				})
 
 				if hub != nil {
 					hub.Publish(WatchEvent{
@@ -1368,6 +1374,14 @@ func (s *KVStore) Restore(data []byte) error {
 	}
 	s.ttlKeys = make(map[string]int64)
 
+	// Reset MVCC history (both in-memory and attached LSM) so restored snapshot never
+	// split-brains with stale pre-snapshot MVCC history.
+	s.mvccMem = make(map[string][]lsm.Record, len(snap.Entries))
+	s.compactedRev = snap.Revision
+	if s.lsmDB != nil {
+		_ = s.lsmDB.Reset(snap.Revision)
+	}
+
 	var used int64
 	s.indexMu.Lock()
 	for _, entry := range snap.Entries {
@@ -1377,6 +1391,14 @@ func (s *KVStore) Restore(data []byte) error {
 		sh.mu.Unlock()
 		s.keyIndex.Insert(entry.Key, struct{}{})
 		s.lruTouchLocked(entry.Key)
+		_ = s.recordMVCCLocked(lsm.Record{
+			Key:         entry.Key,
+			Value:       entry.Item.Value,
+			Version:     entry.Item.Version,
+			ModRevision: entry.Item.ModRevision,
+			ExpiresAt:   entry.Item.ExpiresAt,
+			LeaseID:     entry.Item.LeaseID,
+		})
 		if entry.Item.ExpiresAt > 0 {
 			s.ttlKeys[entry.Key] = entry.Item.ExpiresAt
 		}

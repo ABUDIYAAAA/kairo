@@ -5,30 +5,40 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 )
 
-const defaultMemtableMaxBytes = 4 << 20 // 4 MiB per memtable flush
+const (
+	defaultMemtableMaxBytes = 4 << 20 // 4 MiB per memtable flush
+	maxL0Tables             = 8       // automatic compaction threshold to bound open FDs
+)
 
 // DB is Kairo's zero-dependency disk-backed LSM + MVCC storage engine.
-// Records are ordered by (Key ASC, ModRevision DESC) across an active MemTable
-// and immutable CRC32C-verified, Bloom-filtered SSTables on disk.
+// It features:
+//   - Atomic CRC32C-verified MANIFEST (prevents resurrection on crash during compaction)
+//   - Append-only CRC32C LSM WAL protecting the active MemTable across crashes
+//   - O(1) per-key indexed MemTable
+//   - Immutable Bloom-filtered, sparse-indexed, dataCRC-verified SSTables
+//   - Streaming O(limit) k-way merge RangeAt and non-blocking streaming Compact()
+//   - Automatic background compaction when SSTable count reaches maxL0Tables
 type DB struct {
 	mu           sync.RWMutex
+	compactMu    sync.Mutex // serializes compactions without blocking reads/writes during merge I/O
 	dir          string
 	memLimit     int64
-	mem          []Record
+	memByKey     map[string][]Record // per-key records ordered by ascending ModRevision
 	memBytes     int64
-	memSorted    bool
-	tables       []*SSTable // newest first
+	wal          *lsmWAL
+	tables       []*SSTable // ordered newest-first
 	nextTableID  uint64
 	compactedRev uint64
 	closed       bool
 }
 
-// Open opens or creates an LSM DB in dir, loading any existing immutable *.sst files.
+// Open opens or creates an LSM DB in dir.
+// Only SSTables listed in the CRC32C-verified MANIFEST are loaded; orphaned .sst/.tmp files
+// left by a crash during compaction are cleaned up automatically.
 func Open(dir string, memtableMaxBytes int64) (*DB, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("lsm: failed to create dir %s: %w", dir, err)
@@ -37,82 +47,167 @@ func Open(dir string, memtableMaxBytes int64) (*DB, error) {
 		memtableMaxBytes = defaultMemtableMaxBytes
 	}
 
-	entries, err := os.ReadDir(dir)
+	manifest, hasManifest, err := readManifest(dir)
 	if err != nil {
 		return nil, err
 	}
-	var ids []uint64
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		name := e.Name()
-		if strings.HasSuffix(name, ".tmp") {
-			_ = os.Remove(filepath.Join(dir, name))
-			continue
-		}
-		if !strings.HasSuffix(name, sstFileExtension) {
-			continue
-		}
-		idStr := strings.TrimSuffix(name, sstFileExtension)
-		if id, err := strconv.ParseUint(idStr, 10, 64); err == nil {
-			ids = append(ids, id)
+
+	activeIDs := make(map[uint64]struct{}, len(manifest.Tables))
+	var tables []*SSTable
+	nextID := manifest.NextTableID
+	if nextID == 0 {
+		nextID = 1
+	}
+
+	if hasManifest {
+		for _, id := range manifest.Tables {
+			activeIDs[id] = struct{}{}
+			if id >= nextID {
+				nextID = id + 1
+			}
+			sst, openErr := OpenSSTable(filepath.Join(dir, sstFileName(id)), id)
+			if openErr != nil {
+				for _, t := range tables {
+					_ = t.Close()
+				}
+				return nil, openErr
+			}
+			tables = append(tables, sst)
 		}
 	}
-	// Sort descending so tables[0] is newest.
-	sort.Slice(ids, func(i, j int) bool { return ids[i] > ids[j] })
 
-	var tables []*SSTable
-	var maxID uint64
-	for _, id := range ids {
-		if id > maxID {
-			maxID = id
-		}
-		sst, err := OpenSSTable(filepath.Join(dir, sstFileName(id)), id)
-		if err != nil {
-			for _, t := range tables {
-				_ = t.Close()
+	// Clean up any orphaned .sst or .tmp files not referenced by MANIFEST.
+	if dirEntries, derr := os.ReadDir(dir); derr == nil {
+		for _, e := range dirEntries {
+			if e.IsDir() {
+				continue
 			}
+			name := e.Name()
+			if strings.HasSuffix(name, ".tmp") {
+				_ = os.Remove(filepath.Join(dir, name))
+				continue
+			}
+			if strings.HasSuffix(name, sstFileExtension) {
+				var id uint64
+				if _, scanErr := fmt.Sscanf(strings.TrimSuffix(name, sstFileExtension), "%d", &id); scanErr == nil {
+					if _, keep := activeIDs[id]; !keep {
+						_ = os.Remove(filepath.Join(dir, name))
+					}
+				}
+			}
+		}
+	}
+
+	wal, replayed, err := openLSMWAL(dir)
+	if err != nil {
+		for _, t := range tables {
+			_ = t.Close()
+		}
+		return nil, err
+	}
+
+	memByKey := make(map[string][]Record, len(replayed))
+	var memBytes int64
+	for _, r := range replayed {
+		memByKey[r.Key] = append(memByKey[r.Key], r)
+		memBytes += int64(len(r.Key)+len(r.Value)) + 48
+	}
+
+	db := &DB{
+		dir:          dir,
+		memLimit:     memtableMaxBytes,
+		memByKey:     memByKey,
+		memBytes:     memBytes,
+		wal:          wal,
+		tables:       tables,
+		nextTableID:  nextID,
+		compactedRev: manifest.CompactedRev,
+	}
+
+	if !hasManifest {
+		if err := db.writeManifestLocked(); err != nil {
+			_ = db.Close()
 			return nil, err
 		}
-		tables = append(tables, sst)
 	}
 
-	return &DB{
-		dir:         dir,
-		memLimit:    memtableMaxBytes,
-		tables:      tables,
-		nextTableID: maxID + 1,
-	}, nil
+	return db, nil
 }
 
-func sortRecords(recs []Record) {
-	sort.Slice(recs, func(i, j int) bool {
-		if recs[i].Key != recs[j].Key {
-			return recs[i].Key < recs[j].Key
-		}
-		return recs[i].ModRevision > recs[j].ModRevision
+func (db *DB) writeManifestLocked() error {
+	ids := make([]uint64, len(db.tables))
+	for i, t := range db.tables {
+		ids[i] = t.id
+	}
+	return writeManifest(db.dir, manifestState{
+		NextTableID:  db.nextTableID,
+		CompactedRev: db.compactedRev,
+		Tables:       ids,
 	})
 }
 
-// Put appends an MVCC record (or tombstone) to the active MemTable, flushing to a new SSTable
-// when the MemTable exceeds memLimit.
+func (db *DB) sortedMemRecordsLocked(startKey, endKey string) []Record {
+	if len(db.memByKey) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(db.memByKey))
+	for k := range db.memByKey {
+		if startKey != "" && k < startKey {
+			continue
+		}
+		if endKey != "" && k >= endKey {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var out []Record
+	for _, k := range keys {
+		hist := db.memByKey[k]
+		// Append newest ModRevision first to match SSTable order (Key ASC, ModRevision DESC).
+		for i := len(hist) - 1; i >= 0; i-- {
+			out = append(out, hist[i])
+		}
+	}
+	return out
+}
+
+// Put appends an MVCC record (or tombstone) to lsm.wal and the O(1) indexed MemTable,
+// flushing to a new SSTable when memBytes >= memLimit and triggering background compaction
+// when SSTable count reaches maxL0Tables.
 func (db *DB) Put(rec Record) error {
 	db.mu.Lock()
-	defer db.mu.Unlock()
 	if db.closed {
+		db.mu.Unlock()
 		return os.ErrClosed
 	}
-	db.mem = append(db.mem, rec)
+	if err := db.wal.Append(rec); err != nil {
+		db.mu.Unlock()
+		return err
+	}
+	db.memByKey[rec.Key] = append(db.memByKey[rec.Key], rec)
 	db.memBytes += int64(len(rec.Key)+len(rec.Value)) + 48
-	db.memSorted = false
+
+	shouldCompact := false
 	if db.memBytes >= db.memLimit {
-		return db.flushLocked()
+		if err := db.flushLocked(); err != nil {
+			db.mu.Unlock()
+			return err
+		}
+		shouldCompact = len(db.tables) >= maxL0Tables
+	}
+	db.mu.Unlock()
+
+	if shouldCompact {
+		go func() {
+			_, _ = db.Compact(db.CompactedRevision())
+		}()
 	}
 	return nil
 }
 
-// Flush forces the active MemTable to disk as a new immutable SSTable.
+// Flush forces the active MemTable to disk as a new immutable SSTable and updates MANIFEST.
 func (db *DB) Flush() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -123,35 +218,43 @@ func (db *DB) Flush() error {
 }
 
 func (db *DB) flushLocked() error {
-	if len(db.mem) == 0 {
+	if len(db.memByKey) == 0 {
 		return nil
 	}
-	if !db.memSorted {
-		sortRecords(db.mem)
-		db.memSorted = true
-	}
-	sst, err := WriteSSTable(db.dir, db.nextTableID, db.mem)
+	recs := db.sortedMemRecordsLocked("", "")
+	sst, err := WriteSSTable(db.dir, db.nextTableID, recs)
 	if err != nil {
 		return err
 	}
 	db.nextTableID++
-	// Prepend so tables[0] is always the newest SSTable.
 	db.tables = append([]*SSTable{sst}, db.tables...)
-	db.mem = nil
+	if err := db.writeManifestLocked(); err != nil {
+		return err
+	}
+	if err := db.wal.Reset(); err != nil {
+		return err
+	}
+	db.memByKey = make(map[string][]Record)
 	db.memBytes = 0
-	db.memSorted = true
 	return nil
 }
 
-// CompactedRevision returns the highest MVCC revision below which historical versions have been compacted.
+// CompactedRevision returns the persisted MVCC compaction watermark.
 func (db *DB) CompactedRevision() uint64 {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	return db.compactedRev
 }
 
-// GetAt retrieves the newest MVCC version of key with ModRevision <= rev (or latest if rev == 0).
-// Returns (rec, true, nil) if a live record exists at rev, or (Record{}, false, nil) if missing/deleted.
+// TableCount returns the current number of active immutable SSTables.
+func (db *DB) TableCount() int {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return len(db.tables)
+}
+
+// GetAt retrieves the newest MVCC version of key with ModRevision <= rev (or latest if rev == 0)
+// in O(1) MemTable lookup + Bloom-filtered SSTable sparse-index pread.
 func (db *DB) GetAt(key string, rev uint64) (Record, bool, error) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
@@ -162,18 +265,15 @@ func (db *DB) GetAt(key string, rev uint64) (Record, bool, error) {
 	var best Record
 	found := false
 
-	// Check active MemTable (scan newest-added first or all matching records).
-	for i := len(db.mem) - 1; i >= 0; i-- {
-		r := db.mem[i]
-		if r.Key != key {
-			continue
-		}
-		if rev != 0 && r.ModRevision > rev {
-			continue
-		}
-		if !found || r.ModRevision > best.ModRevision {
-			best = r
-			found = true
+	// O(1) MemTable lookup via per-key slice (ordered ascending by ModRevision).
+	if hist := db.memByKey[key]; len(hist) > 0 {
+		for i := len(hist) - 1; i >= 0; i-- {
+			r := hist[i]
+			if rev == 0 || r.ModRevision <= rev {
+				best = r
+				found = true
+				break
+			}
 		}
 	}
 
@@ -195,8 +295,8 @@ func (db *DB) GetAt(key string, rev uint64) (Record, bool, error) {
 	return best, true, nil
 }
 
-// RangeAt returns a strictly consistent, lexicographically sorted MVCC page for [startKey, endKey)
-// pinned at revision rev (0 = latest), skipping tombstones and expired keys (ExpiresAt <= nowMs).
+// RangeAt performs a streaming O(limit) k-way merge across the MemTable and all SSTables,
+// stopping immediately once limit entries (+1 probe for more) have been emitted.
 func (db *DB) RangeAt(
 	startKey, endKey, cursor string,
 	rev uint64,
@@ -218,151 +318,230 @@ func (db *DB) RangeAt(
 		return nil, false, "", nil
 	}
 
-	// Collect newest version <= rev per key across MemTable and all SSTables.
-	bestByKey := make(map[string]Record)
-	consider := func(r Record) {
-		if effectiveStart != "" && r.Key < effectiveStart {
-			return
-		}
-		if cursor != "" && r.Key <= cursor {
-			return
-		}
-		if endKey != "" && r.Key >= endKey {
-			return
-		}
-		if rev != 0 && r.ModRevision > rev {
-			return
-		}
-		if filter != nil && !filter(r.Key) {
-			return
-		}
-		if prev, ok := bestByKey[r.Key]; !ok || r.ModRevision > prev.ModRevision {
-			bestByKey[r.Key] = r
-		}
-	}
-
-	for _, r := range db.mem {
-		consider(r)
+	iters := make([]recordIter, 0, len(db.tables)+1)
+	if memRecs := db.sortedMemRecordsLocked(effectiveStart, endKey); len(memRecs) > 0 {
+		iters = append(iters, newSliceIter(memRecs))
 	}
 	for _, sst := range db.tables {
-		if err := sst.ScanRange(effectiveStart, endKey, func(r Record) bool {
-			consider(r)
-			return true
-		}); err != nil {
-			return nil, false, "", err
-		}
+		iters = append(iters, sst.NewIterator(effectiveStart, endKey))
 	}
 
-	keys := make([]string, 0, len(bestByKey))
-	for k, r := range bestByKey {
-		if r.Tombstone {
-			continue
-		}
-		if nowMs > 0 && r.ExpiresAt > 0 && r.ExpiresAt <= nowMs {
-			continue
-		}
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+	m := newMergeIter(iters...)
+	var (
+		hasKey     bool
+		curKey     string
+		resolved   bool
+	)
 
-	if limit > 0 && len(keys) > limit {
-		more = true
-		keys = keys[:limit]
+	for {
+		rec, ok, nextErr := m.Next()
+		if nextErr != nil {
+			return nil, false, "", nextErr
+		}
+		if !ok {
+			break
+		}
+		if cursor != "" && rec.Key <= cursor {
+			continue
+		}
+		if !hasKey || rec.Key != curKey {
+			hasKey = true
+			curKey = rec.Key
+			resolved = false
+		}
+		if resolved {
+			continue // Already selected the newest ModRevision <= rev for curKey.
+		}
+		if rev != 0 && rec.ModRevision > rev {
+			continue
+		}
+		// This is the newest version <= rev for curKey.
+		resolved = true
+		if rec.Tombstone {
+			continue
+		}
+		if nowMs > 0 && rec.ExpiresAt > 0 && rec.ExpiresAt <= nowMs {
+			continue
+		}
+		if filter != nil && !filter(rec.Key) {
+			continue
+		}
+		if limit > 0 && len(entries) >= limit {
+			more = true
+			break
+		}
+		entries = append(entries, rec)
 	}
-	entries = make([]Record, len(keys))
-	for i, k := range keys {
-		entries[i] = bestByKey[k]
-	}
+
 	if more && len(entries) > 0 {
 		nextCursor = entries[len(entries)-1].Key
 	}
 	return entries, more, nextCursor, nil
 }
 
-// Compact merges all SSTables and the active MemTable into a single compacted SSTable,
-// dropping superseded historical versions with ModRevision < beforeRev (while always preserving
-// the latest live version of every key) and reclaiming tombstones < beforeRev.
+// Compact performs a streaming, non-blocking k-way merge compaction:
+//  1. Briefly acquires db.mu to flush MemTable and snapshot input SSTables + allocate output table ID.
+//  2. Releases db.mu and streams records through mergeIter directly into WriteSSTableStream (O(K) RAM).
+//  3. Briefly re-acquires db.mu to atomically write MANIFEST, swap tables, and unlink obsolete .sst files.
 func (db *DB) Compact(beforeRev uint64) (int, error) {
+	db.compactMu.Lock()
+	defer db.compactMu.Unlock()
+
 	db.mu.Lock()
-	defer db.mu.Unlock()
 	if db.closed {
+		db.mu.Unlock()
+		return 0, os.ErrClosed
+	}
+	if err := db.flushLocked(); err != nil {
+		db.mu.Unlock()
+		return 0, err
+	}
+	inputTables := append([]*SSTable(nil), db.tables...)
+	if len(inputTables) == 0 {
+		if beforeRev > db.compactedRev {
+			db.compactedRev = beforeRev
+			_ = db.writeManifestLocked()
+		}
+		db.mu.Unlock()
+		return 0, nil
+	}
+	outID := db.nextTableID
+	db.nextTableID++
+	effectiveBefore := beforeRev
+	if db.compactedRev > effectiveBefore {
+		effectiveBefore = db.compactedRev
+	}
+	db.mu.Unlock()
+
+	// Stream k-way merge WITHOUT holding db.mu!
+	iters := make([]recordIter, len(inputTables))
+	for i, sst := range inputTables {
+		iters[i] = sst.NewIterator("", "")
+	}
+	m := newMergeIter(iters...)
+
+	var (
+		hasKey   bool
+		curKey   string
+		dropped  int
+		dropRest bool
+	)
+
+	newSST, err := WriteSSTableStream(db.dir, outID, func() (Record, bool, error) {
+		for {
+			rec, ok, nextErr := m.Next()
+			if nextErr != nil {
+				return Record{}, false, nextErr
+			}
+			if !ok {
+				return Record{}, false, nil
+			}
+			if !hasKey || rec.Key != curKey {
+				hasKey = true
+				curKey = rec.Key
+				if rec.Tombstone && rec.ModRevision < effectiveBefore {
+					// Key was deleted before effectiveBefore: drop tombstone and all older versions.
+					dropRest = true
+					dropped++
+					continue
+				}
+				dropRest = false
+				return rec, true, nil
+			}
+			// Older version of curKey.
+			if dropRest || rec.ModRevision < effectiveBefore {
+				dropped++
+				continue
+			}
+			return rec, true, nil
+		}
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	// Atomically commit new table list + compactedRev to MANIFEST before unlinking old tables.
+	db.mu.Lock()
+	if db.closed {
+		db.mu.Unlock()
+		if newSST != nil {
+			_ = newSST.Close()
+			_ = os.Remove(newSST.path)
+		}
 		return 0, os.ErrClosed
 	}
 
-	all := make([]Record, 0, len(db.mem)+len(db.tables)*64)
-	all = append(all, db.mem...)
-	for _, sst := range db.tables {
-		if err := sst.ScanRange("", "", func(r Record) bool {
-			all = append(all, r)
-			return true
-		}); err != nil {
-			return 0, err
+	replacedSet := make(map[uint64]struct{}, len(inputTables))
+	for _, t := range inputTables {
+		replacedSet[t.id] = struct{}{}
+	}
+	// Preserve any newer SSTables flushed while compaction was streaming off-lock.
+	nextTables := make([]*SSTable, 0, len(db.tables)+1)
+	for _, t := range db.tables {
+		if _, replaced := replacedSet[t.id]; !replaced {
+			nextTables = append(nextTables, t)
 		}
 	}
-	if len(all) == 0 {
-		if beforeRev > db.compactedRev {
-			db.compactedRev = beforeRev
-		}
-		return 0, nil
+	if newSST != nil {
+		nextTables = append(nextTables, newSST)
 	}
-
-	sortRecords(all)
-
-	kept := make([]Record, 0, len(all))
-	dropped := 0
-	for i := 0; i < len(all); {
-		j := i + 1
-		for j < len(all) && all[j].Key == all[i].Key {
-			j++
-		}
-		// Group all[i:j] has the same Key, ordered newest ModRevision first.
-		newest := all[i]
-		if newest.Tombstone && newest.ModRevision < beforeRev {
-			// Entire key was deleted before beforeRev: drop all versions including tombstone.
-			dropped += j - i
-			i = j
-			continue
-		}
-		// Always keep the newest live version (or tombstone >= beforeRev).
-		kept = append(kept, newest)
-		for k := i + 1; k < j; k++ {
-			if all[k].ModRevision >= beforeRev {
-				kept = append(kept, all[k])
-			} else {
-				dropped++
-			}
-		}
-		i = j
+	db.tables = nextTables
+	if effectiveBefore > db.compactedRev {
+		db.compactedRev = effectiveBefore
 	}
-
-	oldTables := db.tables
-	var newTables []*SSTable
-	if len(kept) > 0 {
-		sst, err := WriteSSTable(db.dir, db.nextTableID, kept)
-		if err != nil {
-			return 0, err
-		}
-		db.nextTableID++
-		newTables = []*SSTable{sst}
+	if err := db.writeManifestLocked(); err != nil {
+		db.mu.Unlock()
+		return 0, err
 	}
+	db.mu.Unlock()
 
-	db.tables = newTables
-	db.mem = nil
-	db.memBytes = 0
-	db.memSorted = true
-	if beforeRev > db.compactedRev {
-		db.compactedRev = beforeRev
-	}
-
-	for _, old := range oldTables {
+	// Safe to close and unlink obsolete tables now that MANIFEST is durably committed on disk.
+	for _, old := range inputTables {
 		_ = old.Close()
 		_ = os.Remove(old.path)
 	}
 	return dropped, nil
 }
 
-// Close flushes the active MemTable to disk and closes all open SSTable file descriptors.
+// Reset atomically clears the MemTable, WAL, and all SSTables and commits a fresh MANIFEST
+// with CompactedRev = compactedRev (used by KVStore.Restore on Raft InstallSnapshot so lsmDB
+// never retains stale pre-snapshot history).
+func (db *DB) Reset(compactedRev uint64) error {
+	db.compactMu.Lock()
+	defer db.compactMu.Unlock()
+
+	db.mu.Lock()
+	if db.closed {
+		db.mu.Unlock()
+		return os.ErrClosed
+	}
+	oldTables := db.tables
+	db.tables = nil
+	db.memByKey = make(map[string][]Record)
+	db.memBytes = 0
+	db.compactedRev = compactedRev
+	if err := db.writeManifestLocked(); err != nil {
+		db.mu.Unlock()
+		return err
+	}
+	if err := db.wal.Reset(); err != nil {
+		db.mu.Unlock()
+		return err
+	}
+	db.mu.Unlock()
+
+	for _, old := range oldTables {
+		_ = old.Close()
+		_ = os.Remove(old.path)
+	}
+	return nil
+}
+
+// Close flushes the active MemTable, persists MANIFEST, and closes the WAL and all SSTables.
 func (db *DB) Close() error {
+	db.compactMu.Lock()
+	defer db.compactMu.Unlock()
+
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if db.closed {
@@ -370,6 +549,9 @@ func (db *DB) Close() error {
 	}
 	flushErr := db.flushLocked()
 	db.closed = true
+	if db.wal != nil {
+		_ = db.wal.Close()
+	}
 	for _, sst := range db.tables {
 		_ = sst.Close()
 	}

@@ -22,6 +22,7 @@ const (
 	sparseIndexStep  = 32
 	bloomBitsPerKey  = 10
 	sstFileExtension = ".sst"
+	maxSSTRecordSize = 64 << 20 // 64 MiB safety cap per record
 )
 
 // Record is a single MVCC versioned key-value entry or tombstone stored in the LSM tree.
@@ -46,6 +47,7 @@ type SSTable struct {
 	path        string
 	file        *os.File
 	dataEnd     int64
+	dataCRC     uint32
 	recordCount uint32
 	index       []indexEntry
 	bloom       []byte
@@ -131,7 +133,7 @@ func decodeRecord(data []byte, pos int) (Record, int, error) {
 	}
 	kLen := int(binary.LittleEndian.Uint32(data[pos : pos+4]))
 	pos += 4
-	if pos+kLen+37 > len(data) {
+	if kLen < 0 || pos+kLen+37 > len(data) {
 		return Record{}, pos, io.ErrUnexpectedEOF
 	}
 	key := string(data[pos : pos+kLen])
@@ -143,7 +145,7 @@ func decodeRecord(data []byte, pos int) (Record, int, error) {
 	tomb := data[pos+32] != 0
 	vLen := int(binary.LittleEndian.Uint32(data[pos+33 : pos+37]))
 	pos += 37
-	if pos+vLen > len(data) {
+	if vLen < 0 || pos+vLen > len(data) {
 		return Record{}, pos, io.ErrUnexpectedEOF
 	}
 	val := string(data[pos : pos+vLen])
@@ -159,12 +161,70 @@ func decodeRecord(data []byte, pos int) (Record, int, error) {
 	}, pos, nil
 }
 
+func readStreamRecord(br *bufio.Reader) (Record, error) {
+	var kLenBuf [4]byte
+	if _, err := io.ReadFull(br, kLenBuf[:]); err != nil {
+		return Record{}, err
+	}
+	kLen := int(binary.LittleEndian.Uint32(kLenBuf[:]))
+	if kLen < 0 || kLen > maxSSTRecordSize {
+		return Record{}, fmt.Errorf("lsm: corrupt record key length %d", kLen)
+	}
+	kBuf := make([]byte, kLen)
+	if _, err := io.ReadFull(br, kBuf); err != nil {
+		return Record{}, err
+	}
+	var meta [37]byte
+	if _, err := io.ReadFull(br, meta[:]); err != nil {
+		return Record{}, err
+	}
+	modRev := binary.LittleEndian.Uint64(meta[0:8])
+	ver := binary.LittleEndian.Uint64(meta[8:16])
+	expAt := int64(binary.LittleEndian.Uint64(meta[16:24]))
+	leaseID := binary.LittleEndian.Uint64(meta[24:32])
+	tomb := meta[32] != 0
+	vLen := int(binary.LittleEndian.Uint32(meta[33:37]))
+	if vLen < 0 || vLen > maxSSTRecordSize {
+		return Record{}, fmt.Errorf("lsm: corrupt record value length %d", vLen)
+	}
+	var val string
+	if vLen > 0 {
+		vBuf := make([]byte, vLen)
+		if _, err := io.ReadFull(br, vBuf); err != nil {
+			return Record{}, err
+		}
+		val = string(vBuf)
+	}
+	return Record{
+		Key:         string(kBuf),
+		Value:       val,
+		Version:     ver,
+		ModRevision: modRev,
+		ExpiresAt:   expAt,
+		LeaseID:     leaseID,
+		Tombstone:   tomb,
+	}, nil
+}
+
 // WriteSSTable atomically writes sorted records (Key ASC, ModRevision DESC) to a new SSTable file.
 func WriteSSTable(dir string, id uint64, records []Record) (*SSTable, error) {
 	if len(records) == 0 {
 		return nil, errors.New("lsm: cannot write empty SSTable")
 	}
+	idx := 0
+	return WriteSSTableStream(dir, id, func() (Record, bool, error) {
+		if idx >= len(records) {
+			return Record{}, false, nil
+		}
+		r := records[idx]
+		idx++
+		return r, true, nil
+	})
+}
 
+// WriteSSTableStream atomically streams sorted records from next() directly to disk in O(1)
+// record buffer memory (used by streaming k-way merge compaction).
+func WriteSSTableStream(dir string, id uint64, next func() (Record, bool, error)) (*SSTable, error) {
 	finalPath := filepath.Join(dir, sstFileName(id))
 	tmpPath := finalPath + ".tmp"
 
@@ -175,19 +235,29 @@ func WriteSSTable(dir string, id uint64, records []Record) (*SSTable, error) {
 	bw := bufio.NewWriterSize(f, 128*1024)
 
 	var (
-		offset      int64
-		dataCRC     uint32
-		index       []indexEntry
-		uniqueKeys  = make([]string, 0, len(records))
-		lastKey     string
-		scratch     = make([]byte, 0, 512)
+		offset     int64
+		dataCRC    uint32
+		index      []indexEntry
+		uniqueKeys []string
+		lastKey    string
+		recCount   uint32
+		scratch    = make([]byte, 0, 512)
 	)
 
-	for i, r := range records {
-		if i%sparseIndexStep == 0 {
+	for {
+		r, ok, err := next()
+		if err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmpPath)
+			return nil, err
+		}
+		if !ok {
+			break
+		}
+		if recCount%sparseIndexStep == 0 {
 			index = append(index, indexEntry{key: r.Key, offset: offset})
 		}
-		if i == 0 || r.Key != lastKey {
+		if recCount == 0 || r.Key != lastKey {
 			uniqueKeys = append(uniqueKeys, r.Key)
 			lastKey = r.Key
 		}
@@ -199,6 +269,13 @@ func WriteSSTable(dir string, id uint64, records []Record) (*SSTable, error) {
 			return nil, err
 		}
 		offset += int64(len(scratch))
+		recCount++
+	}
+
+	if recCount == 0 {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return nil, nil
 	}
 
 	indexOffset := offset
@@ -209,10 +286,8 @@ func WriteSSTable(dir string, id uint64, records []Record) (*SSTable, error) {
 		metaBuf = append(metaBuf, ie.key...)
 		metaBuf = binary.LittleEndian.AppendUint64(metaBuf, uint64(ie.offset))
 	}
-	// Store maxKey in metadata for fast range/point bounds checks.
-	maxKey := records[len(records)-1].Key
-	metaBuf = binary.LittleEndian.AppendUint32(metaBuf, uint32(len(maxKey)))
-	metaBuf = append(metaBuf, maxKey...)
+	metaBuf = binary.LittleEndian.AppendUint32(metaBuf, uint32(len(lastKey)))
+	metaBuf = append(metaBuf, lastKey...)
 
 	bloomOffset := indexOffset + int64(len(metaBuf))
 	bloom, bloomBits := buildBloom(uniqueKeys)
@@ -230,7 +305,7 @@ func WriteSSTable(dir string, id uint64, records []Record) (*SSTable, error) {
 	var footer [sstFooterSize]byte
 	binary.LittleEndian.PutUint64(footer[0:8], uint64(indexOffset))
 	binary.LittleEndian.PutUint64(footer[8:16], uint64(bloomOffset))
-	binary.LittleEndian.PutUint32(footer[16:20], uint32(len(records)))
+	binary.LittleEndian.PutUint32(footer[16:20], recCount)
 	binary.LittleEndian.PutUint32(footer[20:24], dataCRC)
 	binary.LittleEndian.PutUint32(footer[24:28], metaCRC)
 	copy(footer[28:32], sstMagic[:])
@@ -266,7 +341,8 @@ func WriteSSTable(dir string, id uint64, records []Record) (*SSTable, error) {
 	return OpenSSTable(finalPath, id)
 }
 
-// OpenSSTable opens an existing immutable SSTable, verifying its footer magic and metadata CRC32C.
+// OpenSSTable opens an existing immutable SSTable, verifying its footer magic,
+// metadata CRC32C (with strict bounds checks), AND streaming dataCRC verification.
 func OpenSSTable(path string, id uint64) (*SSTable, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -294,11 +370,23 @@ func OpenSSTable(path string, id uint64) (*SSTable, error) {
 
 	indexOffset := int64(binary.LittleEndian.Uint64(footer[0:8]))
 	recCount := binary.LittleEndian.Uint32(footer[16:20])
+	storedDataCRC := binary.LittleEndian.Uint32(footer[20:24])
 	storedMetaCRC := binary.LittleEndian.Uint32(footer[24:28])
 	metaLen := st.Size() - sstFooterSize - indexOffset
-	if indexOffset < 0 || metaLen < 4 {
+	if indexOffset < 0 || indexOffset > st.Size()-sstFooterSize || metaLen < 4 {
 		_ = f.Close()
 		return nil, fmt.Errorf("lsm: corrupt SSTable offsets in %s", path)
+	}
+
+	// Verify dataCRC in bounded 64 KB chunks so bit rot / torn data blocks are caught on Open.
+	h := crc32.New(crc32cTable)
+	if _, err := io.CopyBuffer(h, io.NewSectionReader(f, 0, indexOffset), make([]byte, 64*1024)); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("lsm: failed to read SSTable data for CRC check in %s: %w", path, err)
+	}
+	if h.Sum32() != storedDataCRC {
+		_ = f.Close()
+		return nil, fmt.Errorf("lsm: SSTable data CRC32C mismatch in %s", path)
 	}
 
 	metaBuf := make([]byte, metaLen)
@@ -312,26 +400,58 @@ func OpenSSTable(path string, id uint64) (*SSTable, error) {
 	}
 
 	pos := 0
+	if pos+4 > len(metaBuf) {
+		_ = f.Close()
+		return nil, fmt.Errorf("lsm: truncated SSTable index count in %s", path)
+	}
 	idxCount := int(binary.LittleEndian.Uint32(metaBuf[pos : pos+4]))
 	pos += 4
+	if idxCount < 0 || idxCount > len(metaBuf)/12+1 {
+		_ = f.Close()
+		return nil, fmt.Errorf("lsm: corrupt SSTable index count %d in %s", idxCount, path)
+	}
 	index := make([]indexEntry, idxCount)
 	for i := 0; i < idxCount; i++ {
+		if pos+4 > len(metaBuf) {
+			_ = f.Close()
+			return nil, fmt.Errorf("lsm: truncated SSTable index key length in %s", path)
+		}
 		kLen := int(binary.LittleEndian.Uint32(metaBuf[pos : pos+4]))
 		pos += 4
+		if kLen < 0 || pos+kLen+8 > len(metaBuf) {
+			_ = f.Close()
+			return nil, fmt.Errorf("lsm: truncated SSTable index entry in %s", path)
+		}
 		k := string(metaBuf[pos : pos+kLen])
 		pos += kLen
 		off := int64(binary.LittleEndian.Uint64(metaBuf[pos : pos+8]))
 		pos += 8
+		if off < 0 || off > indexOffset {
+			_ = f.Close()
+			return nil, fmt.Errorf("lsm: invalid SSTable index offset %d in %s", off, path)
+		}
 		index[i] = indexEntry{key: k, offset: off}
+	}
+	if pos+4 > len(metaBuf) {
+		_ = f.Close()
+		return nil, fmt.Errorf("lsm: truncated SSTable maxKey length in %s", path)
 	}
 	maxKLen := int(binary.LittleEndian.Uint32(metaBuf[pos : pos+4]))
 	pos += 4
+	if maxKLen < 0 || pos+maxKLen+8 > len(metaBuf) {
+		_ = f.Close()
+		return nil, fmt.Errorf("lsm: truncated SSTable maxKey/bloom header in %s", path)
+	}
 	maxKey := string(metaBuf[pos : pos+maxKLen])
 	pos += maxKLen
 	bloomBits := binary.LittleEndian.Uint32(metaBuf[pos : pos+4])
 	pos += 4
 	bloomLen := int(binary.LittleEndian.Uint32(metaBuf[pos : pos+4]))
 	pos += 4
+	if bloomLen < 0 || pos+bloomLen > len(metaBuf) {
+		_ = f.Close()
+		return nil, fmt.Errorf("lsm: truncated SSTable bloom filter in %s", path)
+	}
 	bloom := append([]byte(nil), metaBuf[pos:pos+bloomLen]...)
 
 	var minKey string
@@ -344,6 +464,7 @@ func OpenSSTable(path string, id uint64) (*SSTable, error) {
 		path:        path,
 		file:        f,
 		dataEnd:     indexOffset,
+		dataCRC:     storedDataCRC,
 		recordCount: recCount,
 		index:       index,
 		bloom:       bloom,
@@ -360,7 +481,6 @@ func (s *SSTable) GetAt(key string, maxRev uint64) (Record, bool, error) {
 		return Record{}, false, nil
 	}
 
-	// Find the last index entry with ie.key <= key.
 	idx := sort.Search(len(s.index), func(i int) bool {
 		return s.index[i].key > key
 	}) - 1
@@ -368,31 +488,25 @@ func (s *SSTable) GetAt(key string, maxRev uint64) (Record, bool, error) {
 		return Record{}, false, nil
 	}
 
-	// Scan from index[idx].offset until we pass key (handles keys with >32 MVCC versions spanning blocks).
 	startOff := s.index[idx].offset
 	endIdx := idx + 1
 	for endIdx < len(s.index) && s.index[endIdx].key <= key {
 		endIdx++
 	}
-	var endOff int64
+	endOff := s.dataEnd
 	if endIdx < len(s.index) {
 		endOff = s.index[endIdx].offset
-	} else {
-		endOff = s.dataEnd
 	}
 
-	buf := make([]byte, endOff-startOff)
-	if _, err := s.file.ReadAt(buf, startOff); err != nil {
-		return Record{}, false, err
-	}
-
-	pos := 0
-	for pos < len(buf) {
-		rec, nextPos, err := decodeRecord(buf, pos)
+	br := bufio.NewReaderSize(io.NewSectionReader(s.file, startOff, endOff-startOff), 32*1024)
+	for {
+		rec, err := readStreamRecord(br)
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return Record{}, false, nil
+			}
 			return Record{}, false, err
 		}
-		pos = nextPos
 		if rec.Key < key {
 			continue
 		}
@@ -406,16 +520,28 @@ func (s *SSTable) GetAt(key string, maxRev uint64) (Record, bool, error) {
 	return Record{}, false, nil
 }
 
-// ScanRange iterates all records in [startKey, endKey) (empty endKey = unbounded) in sorted order.
-func (s *SSTable) ScanRange(startKey, endKey string, fn func(Record) bool) error {
+// SSTableIterator streams records in [startKey, endKey) using a bounded 64 KB buffer
+// (never loading the entire SSTable into RAM).
+type SSTableIterator struct {
+	br       *bufio.Reader
+	startKey string
+	endKey   string
+	curr     Record
+	valid    bool
+	err      error
+}
+
+// NewIterator opens a bounded streaming iterator positioned at the first record >= startKey.
+func (s *SSTable) NewIterator(startKey, endKey string) *SSTableIterator {
+	it := &SSTableIterator{startKey: startKey, endKey: endKey}
 	if len(s.index) == 0 {
-		return nil
+		return it
 	}
 	if endKey != "" && s.minKey >= endKey {
-		return nil
+		return it
 	}
 	if startKey != "" && s.maxKey < startKey {
-		return nil
+		return it
 	}
 
 	startOff := int64(0)
@@ -427,30 +553,41 @@ func (s *SSTable) ScanRange(startKey, endKey string, fn func(Record) bool) error
 			startOff = s.index[idx].offset
 		}
 	}
+	it.br = bufio.NewReaderSize(io.NewSectionReader(s.file, startOff, s.dataEnd-startOff), 64*1024)
+	it.Next()
+	return it
+}
 
-	buf := make([]byte, s.dataEnd-startOff)
-	if _, err := s.file.ReadAt(buf, startOff); err != nil {
-		return err
+func (it *SSTableIterator) Next() bool {
+	if it.br == nil || it.err != nil {
+		it.valid = false
+		return false
 	}
-	pos := 0
-	for pos < len(buf) {
-		rec, nextPos, err := decodeRecord(buf, pos)
+	for {
+		rec, err := readStreamRecord(it.br)
 		if err != nil {
-			return err
+			if !errors.Is(err, io.EOF) {
+				it.err = err
+			}
+			it.valid = false
+			return false
 		}
-		pos = nextPos
-		if startKey != "" && rec.Key < startKey {
+		if it.startKey != "" && rec.Key < it.startKey {
 			continue
 		}
-		if endKey != "" && rec.Key >= endKey {
-			break
+		if it.endKey != "" && rec.Key >= it.endKey {
+			it.valid = false
+			return false
 		}
-		if !fn(rec) {
-			break
-		}
+		it.curr = rec
+		it.valid = true
+		return true
 	}
-	return nil
 }
+
+func (it *SSTableIterator) Valid() bool    { return it.valid }
+func (it *SSTableIterator) Record() Record { return it.curr }
+func (it *SSTableIterator) Err() error     { return it.err }
 
 // Close closes the underlying SSTable file descriptor.
 func (s *SSTable) Close() error {

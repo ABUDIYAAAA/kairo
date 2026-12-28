@@ -2,6 +2,8 @@ package lsm
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -91,5 +93,106 @@ func TestLSMMVCCPersistenceCompactionAndConsistentRange(t *testing.T) {
 	live, _, _, err := db2.RangeAt("k/", "l/", "", 0, 0, nil, 0)
 	if err != nil || len(live) != 49 {
 		t.Fatalf("expected 49 live keys after Compact, got %d (err=%v)", len(live), err)
+	}
+}
+
+
+func TestLSMManifestPreventsResurrectionAndPersistsCompactedRev(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, 1024)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := db.Put(Record{Key: "ghost", Value: "alive", Version: 1, ModRevision: 1}); err != nil {
+		t.Fatalf("Put ghost: %v", err)
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatalf("Flush 1: %v", err)
+	}
+	// Copy table 1 as an orphan to simulate a crash mid-unlink after compaction.
+	oldSSTPath := filepath.Join(dir, sstFileName(1))
+	oldSSTBytes, err := os.ReadFile(oldSSTPath)
+	if err != nil {
+		t.Fatalf("ReadFile old SST: %v", err)
+	}
+
+	if err := db.Put(Record{Key: "ghost", Version: 2, ModRevision: 2, Tombstone: true}); err != nil {
+		t.Fatalf("Delete ghost: %v", err)
+	}
+	if err := db.Put(Record{Key: "keeper", Value: "ok", Version: 1, ModRevision: 3}); err != nil {
+		t.Fatalf("Put keeper: %v", err)
+	}
+	if _, err := db.Compact(5); err != nil {
+		t.Fatalf("Compact(5): %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Simulate crash before oldSSTPath was unlinked by putting table 1 back on disk!
+	if err := os.WriteFile(oldSSTPath, oldSSTBytes, 0o600); err != nil {
+		t.Fatalf("restore orphan SST: %v", err)
+	}
+
+	// Reopen: MANIFEST must ignore orphan table 1, prevent "ghost" resurrection,
+	// delete the orphan file, and preserve CompactedRevision() == 5.
+	db2, err := Open(dir, 1024)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer func() { _ = db2.Close() }()
+
+	if db2.CompactedRevision() != 5 {
+		t.Fatalf("expected persisted CompactedRevision=5, got %d", db2.CompactedRevision())
+	}
+	if _, ok, err := db2.GetAt("ghost", 0); err != nil || ok {
+		t.Fatalf("MANIFEST failed to prevent resurrection of deleted key 'ghost': ok=%v err=%v", ok, err)
+	}
+	if got, ok, err := db2.GetAt("keeper", 0); err != nil || !ok || got.Value != "ok" {
+		t.Fatalf("expected keeper=ok, got (%+v, %v, %v)", got, ok, err)
+	}
+	if _, err := os.Stat(oldSSTPath); !os.IsNotExist(err) {
+		t.Fatalf("expected orphaned SSTable %s to be cleaned up on Open", oldSSTPath)
+	}
+}
+
+func TestLSMDataCRCDetectsBitRotAndWALRecoversUnflushedMemTable(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, 1<<20) // large memtable so Put stays unflushed in WAL+MemTable
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := db.Put(Record{Key: "wal/k1", Value: "durable", Version: 1, ModRevision: 1}); err != nil {
+		t.Fatalf("Put wal/k1: %v", err)
+	}
+	// Simulate abrupt crash without Flush: close only the underlying WAL FD without calling db.Close().
+	_ = db.wal.file.Sync()
+	_ = db.wal.file.Close()
+
+	// Reopen on same dir: lsm.wal must replay wal/k1!
+	db2, err := Open(dir, 1<<20)
+	if err != nil {
+		t.Fatalf("Reopen after WAL crash: %v", err)
+	}
+	got, ok, err := db2.GetAt("wal/k1", 0)
+	if err != nil || !ok || got.Value != "durable" {
+		t.Fatalf("lsm.wal failed to recover unflushed record: (%+v, %v, %v)", got, ok, err)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatalf("Close db2: %v", err)
+	}
+
+	// Corrupt 1 byte in the data block of the flushed SSTable and verify OpenSSTable rejects it via dataCRC.
+	sstPath := filepath.Join(dir, sstFileName(1))
+	raw, err := os.ReadFile(sstPath)
+	if err != nil {
+		t.Fatalf("ReadFile SST: %v", err)
+	}
+	raw[2] ^= 0xFF
+	if err := os.WriteFile(sstPath, raw, 0o600); err != nil {
+		t.Fatalf("WriteFile corrupt SST: %v", err)
+	}
+	if _, err := OpenSSTable(sstPath, 1); err == nil {
+		t.Fatal("expected OpenSSTable to reject bit-rotted SSTable via dataCRC, but it succeeded")
 	}
 }

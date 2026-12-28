@@ -1,33 +1,59 @@
 package state
 
 import (
+	"log/slog"
 	"sort"
 
 	"github.com/ABUDIYAAAA/kairo/internal/lsm"
 )
 
-// AttachLSM attaches a disk-backed zero-dependency LSM+MVCC database to KVStore.
-// When attached, all mutations persist MVCC versions to the LSM and historical/pinned-revision
-// reads query the LSM directly.
+const (
+	// In default (memory) mode, cap per-key MVCC history to prevent unbounded OOM leaks
+	// when a hot key is overwritten in a tight loop.
+	maxMVCCVersionsPerKey = 32
+)
+
+// AttachLSM attaches a disk-backed zero-dependency LSM+MVCC database to KVStore,
+// restoring its persisted MVCC compaction watermark so compacted revisions stay rejected after restart.
+// When an LSM is attached, live key-value payloads are served directly from disk/LSM without
+// duplicating them in KVStore's in-memory shards or radix tree.
 func (s *KVStore) AttachLSM(db *lsm.DB) {
 	s.writeMu.Lock()
 	s.lsmDB = db
+	if db != nil && db.CompactedRevision() > s.compactedRev {
+		s.compactedRev = db.CompactedRevision()
+	}
 	s.writeMu.Unlock()
 }
 
-func (s *KVStore) recordMVCCLocked(rec lsm.Record) {
+func (s *KVStore) recordMVCCLocked(rec lsm.Record) error {
 	if s.lsmDB != nil {
-		_ = s.lsmDB.Put(rec)
-		return
+		if err := s.lsmDB.Put(rec); err != nil {
+			slog.Error("lsm: failed to persist MVCC record",
+				slog.String("key", rec.Key),
+				slog.Uint64("mod_revision", rec.ModRevision),
+				slog.Any("error", err),
+			)
+			return err
+		}
+		return nil
 	}
 	if s.mvccMem == nil {
 		s.mvccMem = make(map[string][]lsm.Record)
 	}
-	s.mvccMem[rec.Key] = append(s.mvccMem[rec.Key], rec)
+	hist := append(s.mvccMem[rec.Key], rec)
+	if len(hist) > maxMVCCVersionsPerKey {
+		// Drop oldest version beyond per-key bound so hot-key loops cannot OOM-kill memory mode.
+		hist = hist[len(hist)-maxMVCCVersionsPerKey:]
+	}
+	s.mvccMem[rec.Key] = hist
+	return nil
 }
 
 // GetAtRevision retrieves the value of key as it existed at MVCC revision rev.
 // If rev == 0, behaves identically to Get(key).
+// Historical reads (rev > 0) do NOT filter by current wall/monotonic time — they return
+// the exact committed state at rev (including keys that expired after rev).
 // Returns ErrCompacted if rev > 0 and rev < compactedRev.
 func (s *KVStore) GetAtRevision(key string, rev uint64) (Item, error) {
 	if rev == 0 {
@@ -40,13 +66,12 @@ func (s *KVStore) GetAtRevision(key string, rev uint64) (Item, error) {
 		return Item{}, ErrCompacted
 	}
 
-	nowMs := MonotonicNowMs()
 	if s.lsmDB != nil {
 		rec, ok, err := s.lsmDB.GetAt(key, rev)
 		if err != nil {
 			return Item{}, err
 		}
-		if !ok || (rec.ExpiresAt > 0 && rec.ExpiresAt <= nowMs) {
+		if !ok {
 			return Item{}, ErrKeyNotFound
 		}
 		return Item{
@@ -62,7 +87,7 @@ func (s *KVStore) GetAtRevision(key string, rev uint64) (Item, error) {
 	for i := len(hist) - 1; i >= 0; i-- {
 		r := hist[i]
 		if r.ModRevision <= rev {
-			if r.Tombstone || (r.ExpiresAt > 0 && r.ExpiresAt <= nowMs) {
+			if r.Tombstone {
 				return Item{}, ErrKeyNotFound
 			}
 			return Item{
@@ -79,6 +104,7 @@ func (s *KVStore) GetAtRevision(key string, rev uint64) (Item, error) {
 
 // RangeAtRevision executes a strictly consistent, lexicographically sorted half-open [StartKey, EndKey)
 // range scan pinned to MVCC revision opts.Rev (if opts.Rev == 0, delegates to live Range).
+// Historical scans (opts.Rev > 0) return the exact committed state at opts.Rev without current-time expiry filtering.
 // Returns ErrCompacted if opts.Rev > 0 and opts.Rev < compactedRev.
 func (s *KVStore) RangeAtRevision(opts RangeOptions) (RangeResult, error) {
 	if opts.Rev == 0 {
@@ -91,10 +117,9 @@ func (s *KVStore) RangeAtRevision(opts RangeOptions) (RangeResult, error) {
 		return RangeResult{}, ErrCompacted
 	}
 
-	nowMs := MonotonicNowMs()
 	if s.lsmDB != nil {
 		recs, more, nextCursor, err := s.lsmDB.RangeAt(
-			opts.StartKey, opts.EndKey, opts.Cursor, opts.Rev, opts.Limit, opts.Filter, nowMs,
+			opts.StartKey, opts.EndKey, opts.Cursor, opts.Rev, opts.Limit, opts.Filter, 0,
 		)
 		if err != nil {
 			return RangeResult{}, err
@@ -153,7 +178,7 @@ func (s *KVStore) RangeAtRevision(opts RangeOptions) (RangeResult, error) {
 		for i := len(hist) - 1; i >= 0; i-- {
 			r := hist[i]
 			if r.ModRevision <= opts.Rev {
-				if !r.Tombstone && (r.ExpiresAt == 0 || r.ExpiresAt > nowMs) {
+				if !r.Tombstone {
 					cands = append(cands, candidate{key: k, rec: r})
 				}
 				break

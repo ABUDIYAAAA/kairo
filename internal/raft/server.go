@@ -1289,14 +1289,58 @@ func (s *RaftServer) Get(key string) (state.Item, error) {
 }
 
 // Range executes a local (stale) point-in-time atomic sorted range scan.
-// GetAtRevision reads key at a pinned historical MVCC revision (or live Get if rev == 0).
+// GetAtRevision reads key at a pinned historical MVCC revision with Raft linearizability
+// (waiting for local state machine to catch up to the cluster's ReadIndex before reading).
 func (s *RaftServer) GetAtRevision(key string, rev uint64) (state.Item, error) {
+	if rev == 0 {
+		return s.ExecuteOrForwardLinearizableGet(key)
+	}
+	if err := s.ensureLinearizableApplied(); err != nil {
+		return state.Item{}, err
+	}
 	return s.kv.GetAtRevision(key, rev)
 }
 
-// RangeAtRevision executes a consistent sorted Range scan at a pinned MVCC revision.
+// RangeAtRevision executes a consistent sorted Range scan at a pinned MVCC revision
+// after ensuring local state machine catch-up via Raft ReadIndex.
 func (s *RaftServer) RangeAtRevision(opts state.RangeOptions) (state.RangeResult, error) {
+	if opts.Rev == 0 {
+		return s.ExecuteOrForwardLinearizableRange(opts)
+	}
+	if err := s.ensureLinearizableApplied(); err != nil {
+		return state.RangeResult{}, err
+	}
 	return s.kv.RangeAtRevision(opts)
+}
+
+func (s *RaftServer) ensureLinearizableApplied() error {
+	var targetIdx uint64
+	if !s.disableLeaderLease && s.HasValidLease() {
+		targetIdx = s.node.CommitIndex()
+	} else {
+		readIdx, err := s.LinearizableReadIndex(s.proposeTimeout)
+		if err != nil {
+			return err
+		}
+		targetIdx = readIdx
+	}
+	if s.lastApplied.Load() >= targetIdx {
+		return nil
+	}
+	waitCh, ready := s.proposals.enqueueWaitingRead(targetIdx, "", &s.lastApplied)
+	if ready {
+		return nil
+	}
+	timer := time.NewTimer(s.proposeTimeout)
+	defer timer.Stop()
+	select {
+	case res := <-waitCh:
+		return res.err
+	case <-timer.C:
+		return ErrTimeout
+	case <-s.stopCh:
+		return s.stoppedErr()
+	}
 }
 
 // CompactMVCC compacts superseded MVCC historical revisions strictly below beforeRev.
