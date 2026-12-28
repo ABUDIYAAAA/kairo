@@ -77,6 +77,11 @@ type KVBackend interface {
 	ExecuteOrForwardDelete(key string) (state.Item, error)
 }
 
+type connAuthMeta struct {
+	user        string
+	fingerprint string
+}
+
 // Server serves Kairo's multiplexed, pipelined binary client protocol over TCP (optionally TLS 1.3).
 type Server struct {
 	mu          sync.Mutex
@@ -86,7 +91,7 @@ type Server struct {
 	handshakeTO time.Duration
 	maxConns    int
 	maxInflight int
-	conns       map[net.Conn]struct{}
+	conns       map[net.Conn]*connAuthMeta
 	quit        chan struct{}
 	wg          sync.WaitGroup
 }
@@ -115,9 +120,10 @@ func NewServerWithTLS(addr string, rs KVBackend, authMgr *auth.Manager, tlsCfg *
 		handshakeTO: defaultHandshakeTO,
 		maxConns:    defaultMaxConns,
 		maxInflight: defaultMaxInflight,
-		conns:       make(map[net.Conn]struct{}),
+		conns:       make(map[net.Conn]*connAuthMeta),
 		quit:        make(chan struct{}),
 	}
+	authMgr.OnAuthChange(s.kickRevokedConns)
 	s.wg.Add(1)
 	go s.serve()
 	return s, nil
@@ -129,15 +135,17 @@ func NewHandlerServer(rs KVBackend, authMgr *auth.Manager) *Server {
 	if authMgr == nil {
 		authMgr = auth.NewStaticManager(auth.DefaultUsername, auth.DefaultPassword)
 	}
-	return &Server{
+	s := &Server{
 		rs:          rs,
 		authMgr:     authMgr,
 		handshakeTO: defaultHandshakeTO,
 		maxConns:    defaultMaxConns,
 		maxInflight: defaultMaxInflight,
-		conns:       make(map[net.Conn]struct{}),
+		conns:       make(map[net.Conn]*connAuthMeta),
 		quit:        make(chan struct{}),
 	}
+	authMgr.OnAuthChange(s.kickRevokedConns)
+	return s
 }
 
 // ServeConn serves a single binary client connection (e.g. dispatched by MuxListener).
@@ -233,6 +241,9 @@ func (s *Server) serveConn(c net.Conn) {
 		_ = WriteHandshakeReply(bw, StatusUnauthorized, 0)
 		_ = bw.Flush()
 		return
+	}
+	if fp, ok := s.authMgr.UserFingerprint(user); ok {
+		s.setConnAuth(c, user, fp)
 	}
 	leaderID := 0
 	if s.rs != nil {
@@ -926,7 +937,7 @@ func (s *Server) tryTrackConn(c net.Conn) bool {
 	if len(s.conns) >= s.maxConns {
 		return false
 	}
-	s.conns[c] = struct{}{}
+	s.conns[c] = &connAuthMeta{}
 	return true
 }
 
@@ -1028,11 +1039,43 @@ func wireTxnToState(req TxnReq, principal *auth.User) (*state.TxnCommand, error)
 	return &state.TxnCommand{If: cmps, Then: thenOps, Else: elseOps}, nil
 }
 
+func (s *Server) setConnAuth(c net.Conn, user, fingerprint string) {
+	s.mu.Lock()
+	if meta, ok := s.conns[c]; ok {
+		meta.user = user
+		meta.fingerprint = fingerprint
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) kickRevokedConns() {
+	type target struct {
+		conn net.Conn
+		user string
+		fp   string
+	}
+	s.mu.Lock()
+	snapshot := make([]target, 0, len(s.conns))
+	for c, meta := range s.conns {
+		if meta != nil && meta.user != "" {
+			snapshot = append(snapshot, target{conn: c, user: meta.user, fp: meta.fingerprint})
+		}
+	}
+	s.mu.Unlock()
+
+	for _, t := range snapshot {
+		curFP, ok := s.authMgr.UserFingerprint(t.user)
+		if !ok || curFP != t.fp {
+			_ = t.conn.Close()
+		}
+	}
+}
+
 func (s *Server) trackConn(c net.Conn, add bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if add {
-		s.conns[c] = struct{}{}
+		s.conns[c] = &connAuthMeta{}
 	} else {
 		delete(s.conns, c)
 	}

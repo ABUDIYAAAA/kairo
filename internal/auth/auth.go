@@ -322,6 +322,9 @@ type Manager struct {
 	trustedIPs   map[string]struct{}
 	trustedCIDRs []*net.IPNet
 
+	changeMu    sync.RWMutex
+	changeHooks []func()
+
 	limiter *failLimiter
 }
 
@@ -346,6 +349,29 @@ func (m *Manager) cacheKey(parts ...string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+// OnAuthChange registers a callback invoked asynchronously whenever users, passwords,
+// roles, or prefix ACLs are modified, rotated, reloaded, or replicated via Raft.
+func (m *Manager) OnAuthChange(fn func()) {
+	if fn == nil {
+		return
+	}
+	m.changeMu.Lock()
+	m.changeHooks = append(m.changeHooks, fn)
+	m.changeMu.Unlock()
+}
+
+// UserFingerprint returns an opaque fingerprint of username's current password hash, role,
+// and prefix ACLs, or ("", false) if the user no longer exists.
+func (m *Manager) UserFingerprint(username string) (string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rec, ok := m.users[username]
+	if !ok {
+		return "", false
+	}
+	return rec.PasswordHash + "|" + string(rec.Role) + "|" + strings.Join(rec.Prefixes, "\x00"), true
+}
+
 func (m *Manager) clearCaches() {
 	m.credCache.Range(func(k, _ any) bool {
 		m.credCache.Delete(k)
@@ -355,6 +381,12 @@ func (m *Manager) clearCaches() {
 		m.hdrCache.Delete(k)
 		return true
 	})
+	m.changeMu.RLock()
+	hooks := append([]func(){}, m.changeHooks...)
+	m.changeMu.RUnlock()
+	for _, fn := range hooks {
+		go fn()
+	}
 }
 
 func (m *Manager) writeAuthFileLocked() error {

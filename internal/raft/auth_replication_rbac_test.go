@@ -267,3 +267,139 @@ func TestLeaseRBACAndRaftAuthReplicationAndProxyPerUserAuth(t *testing.T) {
 		})
 	}
 }
+
+
+func TestWireProxyRevocationKickAndNoPoolPoisoning(t *testing.T) {
+	srv, err := raft.NewRaftServer(raft.ServerConfig{
+		ID:         1,
+		Addr:       freeTCPAddr(t),
+		ClientAddr: freeTCPAddr(t),
+		Storage:    storage.NewMemoryStorage(),
+	})
+	if err != nil {
+		t.Fatalf("NewRaftServer failed: %v", err)
+	}
+	defer srv.Stop()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && srv.Role() != state.Leader {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if srv.Role() != state.Leader {
+		t.Fatal("failed to elect single-node leader")
+	}
+
+	mgr := auth.NewStaticManager("admin", "secret")
+	_ = mgr.SetTrustedProxies([]string{"127.0.0.1", "::1"})
+	srv.SetAuthSyncHook(func(data []byte) {
+		_ = mgr.ApplyReplicatedUsersJSON(data)
+	})
+
+	if err := mgr.UpsertUser("alice", "alice-pw", auth.RoleReadWrite, []string{"app/"}); err != nil {
+		t.Fatalf("UpsertUser alice: %v", err)
+	}
+	if err := mgr.UpsertUser("eve", "eve-pw", auth.RoleReadWrite, []string{"app/"}); err != nil {
+		t.Fatalf("UpsertUser eve: %v", err)
+	}
+
+	muxAddr := freeTCPAddr(t)
+	wireSrv := wire.NewHandlerServer(srv, mgr)
+	muxLn, err := net.Listen("tcp", muxAddr)
+	if err != nil {
+		t.Fatalf("listen muxAddr: %v", err)
+	}
+	ml := wire.NewMuxListener(muxLn, wireSrv.ServeConn)
+	backendHTTP := &http.Server{Handler: api.NewHandler(srv, mgr)}
+	go func() { _ = backendHTTP.Serve(ml) }()
+	defer func() {
+		_ = backendHTTP.Close()
+		_ = wireSrv.Close()
+	}()
+
+	proxyAddr := freeTCPAddr(t)
+	pSrv, err := proxy.NewServer(proxy.Config{
+		ListenAddr:   proxyAddr,
+		Endpoints:    []string{"http://" + muxAddr},
+		AuthUser:     "admin",
+		AuthPassword: "secret",
+	})
+	if err != nil {
+		t.Fatalf("proxy.NewServer failed: %v", err)
+	}
+	go func() { _ = pSrv.Start() }()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = pSrv.Close(ctx)
+	}()
+
+	time.Sleep(300 * time.Millisecond)
+	ctx := context.Background()
+
+	// 1. Both alice and eve connect over KRP1 through kairo-proxy.
+	aliceCli, err := client.New(client.Config{
+		Endpoints: []string{"kairo://" + proxyAddr},
+		Username:  "alice",
+		Password:  "alice-pw",
+	})
+	if err != nil {
+		t.Fatalf("alice client.New: %v", err)
+	}
+	defer func() { _ = aliceCli.Close() }()
+
+	if _, err := aliceCli.Put(ctx, "app/a1", "v1"); err != nil {
+		t.Fatalf("alice initial Put failed: %v", err)
+	}
+
+	eveCli, err := client.New(client.Config{
+		Endpoints: []string{"kairo://" + proxyAddr},
+		Username:  "eve",
+		Password:  "eve-pw",
+	})
+	if err != nil {
+		t.Fatalf("eve client.New: %v", err)
+	}
+	defer func() { _ = eveCli.Close() }()
+
+	if _, err := eveCli.Put(ctx, "app/e1", "v1"); err != nil {
+		t.Fatalf("eve initial Put failed: %v", err)
+	}
+
+	// 2. Bug 1: Rotate eve's password; backend immediately kicks eve's pooled upstream conn,
+	// and a brand-new KRP1 client using eve's old password through kairo-proxy MUST be rejected!
+	if err := mgr.RotatePassword("eve", "eve-new-pw"); err != nil {
+		t.Fatalf("RotatePassword eve: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	eveStaleCli, err := client.New(client.Config{
+		Endpoints:     []string{"kairo://" + proxyAddr},
+		Username:      "eve",
+		Password:      "eve-pw",
+		RetryAttempts: 1,
+	})
+	if err != nil {
+		t.Fatalf("eveStaleCli client.New: %v", err)
+	}
+	defer func() { _ = eveStaleCli.Close() }()
+
+	if _, err := eveStaleCli.Get(ctx, "app/e1"); err == nil {
+		t.Fatal("revoked/rotated user eve succeeded through WireProxy with old password")
+	}
+
+	// 3. Bug 2: Failed bogus handshakes must NOT poison wp.upstreams or evict live user alice.
+	for i := 0; i < 10; i++ {
+		conn, dialErr := net.DialTimeout("tcp", proxyAddr, time.Second)
+		if dialErr != nil {
+			continue
+		}
+		_ = wire.WriteHandshake(conn, fmt.Sprintf("bogus-%d", i), "wrong")
+		_, _, _ = wire.ReadHandshakeReply(conn)
+		_ = conn.Close()
+	}
+
+	// Alice's existing KRP1 connection must still work seamlessly.
+	if got, err := aliceCli.Get(ctx, "app/a1"); err != nil || got.Value != "v1" {
+		t.Fatalf("alice's live KRP1 session was disrupted after bogus handshakes / eve rotation: (%+v, %v)", got, err)
+	}
+}
