@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,6 +64,11 @@ type leaseAndOpsService interface {
 	ExecuteOrForwardLeaseRevoke(leaseID uint64) error
 	ExecuteOrForwardTransferLeader(targetID int) error
 	HotBackup() ([]byte, error)
+}
+
+type rangeKVService interface {
+	Range(opts state.RangeOptions) state.RangeResult
+	ExecuteOrForwardLinearizableRange(opts state.RangeOptions) (state.RangeResult, error)
 }
 
 // KVService defines the narrow KV and watch surface required by HTTP endpoints.
@@ -293,6 +299,83 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		}
 	})
 
+	mux.HandleFunc("/range", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		startKey := q.Get("start")
+		endKey := q.Get("end")
+		cursor := q.Get("cursor")
+		keysOnly := q.Get("keys_only") == "true"
+		stale := q.Get("stale") == "true" || q.Get("consistent") == "false"
+		asBase64 := q.Get("encoding") == "base64"
+		var limit int
+		if lStr := q.Get("limit"); lStr != "" {
+			v, err := strconv.Atoi(lStr)
+			if err != nil || v < 0 {
+				writeError(w, http.StatusBadRequest, "invalid limit parameter")
+				return
+			}
+			limit = v
+		}
+
+		u := auth.UserFromContext(r.Context())
+		if u != nil && startKey != "" && !u.CanRead(startKey) {
+			writeForbidden(w, r, "range", startKey)
+			return
+		}
+
+		rb, ok := rs.(rangeKVService)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, "range queries unsupported")
+			return
+		}
+		ropts := state.RangeOptions{
+			StartKey: startKey,
+			EndKey:   endKey,
+			Cursor:   cursor,
+			Limit:    limit,
+			KeysOnly: keysOnly,
+		}
+		var (
+			res state.RangeResult
+			err error
+		)
+		if stale {
+			res = rb.Range(ropts)
+		} else {
+			res, err = rb.ExecuteOrForwardLinearizableRange(ropts)
+			if err != nil {
+				writeDomainError(w, err)
+				return
+			}
+		}
+
+		kvs := make([]map[string]any, 0, len(res.Entries))
+		for _, e := range res.Entries {
+			if u != nil && !u.CanRead(e.Key) {
+				continue
+			}
+			row := map[string]any{
+				"key":          e.Key,
+				"version":      e.Item.Version,
+				"mod_revision": e.Item.ModRevision,
+			}
+			if !keysOnly {
+				if asBase64 {
+					row["value_base64"] = base64.StdEncoding.EncodeToString([]byte(e.Item.Value))
+				} else {
+					row["value"] = e.Item.Value
+				}
+			}
+			kvs = append(kvs, row)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"kvs":          kvs,
+			"mod_revision": res.Revision,
+			"more":         res.More,
+			"next_cursor":  res.NextCursor,
+		})
+	})
+
 	mux.HandleFunc("/get", func(w http.ResponseWriter, r *http.Request) {
 		key := r.URL.Query().Get("key")
 		if key == "" {
@@ -306,8 +389,66 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		}
 
 		stale := r.URL.Query().Get("stale") == "true" || r.URL.Query().Get("consistent") == "false"
+		asBase64 := r.URL.Query().Get("encoding") == "base64"
 
 		if r.URL.Query().Get("prefix") == "true" {
+			if rb, ok := rs.(rangeKVService); ok {
+				keysOnly := r.URL.Query().Get("keys_only") == "true"
+				cursor := r.URL.Query().Get("cursor")
+				var limit int
+				if lStr := r.URL.Query().Get("limit"); lStr != "" {
+					if v, err := strconv.Atoi(lStr); err == nil && v >= 0 {
+						limit = v
+					}
+				}
+				ropts := state.RangeOptions{
+					StartKey: key,
+					EndKey:   state.PrefixEnd(key),
+					Cursor:   cursor,
+					Limit:    limit,
+					KeysOnly: keysOnly,
+				}
+				var (
+					res state.RangeResult
+					err error
+				)
+				if stale {
+					res = rb.Range(ropts)
+				} else {
+					res, err = rb.ExecuteOrForwardLinearizableRange(ropts)
+					if err != nil {
+						writeDomainError(w, err)
+						return
+					}
+				}
+				kvs := make([]map[string]any, 0, len(res.Entries))
+				for _, e := range res.Entries {
+					if u != nil && !u.CanRead(e.Key) {
+						continue
+					}
+					row := map[string]any{
+						"key":          e.Key,
+						"version":      e.Item.Version,
+						"mod_revision": e.Item.ModRevision,
+					}
+					if !keysOnly {
+						if asBase64 {
+							row["value_base64"] = base64.StdEncoding.EncodeToString([]byte(e.Item.Value))
+						} else {
+							row["value"] = e.Item.Value
+						}
+					}
+					kvs = append(kvs, row)
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"kvs":          kvs,
+					"mod_revision": res.Revision,
+					"more":         res.More,
+					"next_cursor":  res.NextCursor,
+				})
+				return
+			}
+
 			var (
 				items map[string]state.Item
 				rev   uint64
@@ -360,6 +501,15 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			writeDomainError(w, err)
 			return
 		}
+		if asBase64 {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"key":          key,
+				"value_base64": base64.StdEncoding.EncodeToString([]byte(item.Value)),
+				"version":      item.Version,
+				"mod_revision": item.ModRevision,
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, getResponse{
 			Key:         key,
 			Value:       item.Value,
@@ -376,6 +526,7 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		var req struct {
 			Key             string  `json:"key"`
 			Value           string  `json:"value"`
+			ValueBase64     string  `json:"value_base64,omitempty"`
 			ExpectedVersion *uint64 `json:"expected_version,omitempty"`
 			TTLMs           int64   `json:"ttl_ms,omitempty"`
 			LeaseID         uint64  `json:"lease_id,omitempty"`
@@ -386,6 +537,14 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		} else if err != nil || req.Key == "" {
 			writeError(w, http.StatusBadRequest, "invalid JSON, key required")
 			return
+		}
+		if req.ValueBase64 != "" {
+			rawBytes, decErr := base64.StdEncoding.DecodeString(req.ValueBase64)
+			if decErr != nil {
+				writeError(w, http.StatusBadRequest, "invalid value_base64 encoding")
+				return
+			}
+			req.Value = string(rawBytes)
 		}
 		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanWrite(req.Key) {
 			writeForbidden(w, r, "write", req.Key)

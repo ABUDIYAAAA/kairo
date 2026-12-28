@@ -33,6 +33,7 @@ export {
   VersionMismatchError,
 } from './errors.js';
 export {
+  type BinaryKeyValue,
   type ClientStats,
   type ClusterEvent,
   type ClusterEventsOptions,
@@ -43,9 +44,13 @@ export {
   type HealthResponse,
   type JsonKeyValue,
   type KeyValue,
+  type LeaseInfo,
   type MemberChangeResponse,
   type MembersResponse,
   type NodeRole,
+  type PutOptions,
+  type RangeOptions,
+  type RangeResult,
   type RequestOptions,
   type SnapshotResponse,
   type StatusResponse,

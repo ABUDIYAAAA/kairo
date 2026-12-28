@@ -1228,6 +1228,54 @@ func (s *RaftServer) Get(key string) (state.Item, error) {
 	return s.kv.Get(key)
 }
 
+// Range executes a local (stale) point-in-time atomic sorted range scan.
+func (s *RaftServer) Range(opts state.RangeOptions) state.RangeResult {
+	return s.kv.Range(opts)
+}
+
+func (s *RaftServer) waitAppliedAndRange(opts state.RangeOptions, readIndex uint64, timeout time.Duration) (state.RangeResult, error) {
+	if s.lastApplied.Load() >= readIndex {
+		return s.kv.Range(opts), nil
+	}
+
+	waitCh, ready := s.proposals.enqueueWaitingRead(readIndex, "", &s.lastApplied)
+	if ready {
+		return s.kv.Range(opts), nil
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case res := <-waitCh:
+		if res.err != nil {
+			return state.RangeResult{}, res.err
+		}
+		return s.kv.Range(opts), nil
+	case <-timer.C:
+		return state.RangeResult{}, ErrTimeout
+	case <-s.stopCh:
+		return state.RangeResult{}, s.stoppedErr()
+	}
+}
+
+// LinearizableRange executes a strictly linearizable, point-in-time atomic sorted range query.
+func (s *RaftServer) LinearizableRange(opts state.RangeOptions) (state.RangeResult, error) {
+	if !s.disableLeaderLease && s.HasValidLease() {
+		commitIdx := s.node.CommitIndex()
+		if s.lastApplied.Load() >= commitIdx {
+			return s.kv.Range(opts), nil
+		}
+		return s.waitAppliedAndRange(opts, commitIdx, s.proposeTimeout)
+	}
+
+	readIndex, err := s.LinearizableReadIndex(s.proposeTimeout)
+	if err != nil {
+		return state.RangeResult{}, err
+	}
+	return s.waitAppliedAndRange(opts, readIndex, s.proposeTimeout)
+}
+
 // ScanPrefix reads all items whose keys start with prefix directly from local state machine
 // as an atomic point-in-time snapshot.
 func (s *RaftServer) ScanPrefix(prefix string) map[string]state.Item {
@@ -1459,6 +1507,11 @@ func (s *RaftServer) ExecuteOrForwardDelete(key string) (state.Item, error) {
 // ExecuteOrForwardLinearizableGet executes a linearizable read.
 func (s *RaftServer) ExecuteOrForwardLinearizableGet(key string) (state.Item, error) {
 	return s.router.ExecuteOrForwardLinearizableGet(key)
+}
+
+// ExecuteOrForwardLinearizableRange executes a strictly linearizable, atomic sorted range query.
+func (s *RaftServer) ExecuteOrForwardLinearizableRange(opts state.RangeOptions) (state.RangeResult, error) {
+	return s.router.ExecuteOrForwardLinearizableRange(opts)
 }
 
 // ExecuteOrForwardLinearizableScanPrefix executes a strictly linearizable, atomic prefix scan.

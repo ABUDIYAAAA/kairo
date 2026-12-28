@@ -333,6 +333,104 @@ func (s *KVStore) Get(key string) (Item, error) {
 	return item, nil
 }
 
+// RangeEntry represents a single key-value pair returned by an ordered Range scan.
+type RangeEntry struct {
+	Key  string
+	Item Item
+}
+
+// RangeOptions configures a sorted, half-open [StartKey, EndKey) range query.
+type RangeOptions struct {
+	StartKey string
+	EndKey   string // Exclusive upper bound; empty string means unbounded.
+	Cursor   string // Optional exclusive resume key (returns keys strictly > Cursor).
+	Limit    int    // Max entries to return (<= 0 means unlimited).
+	KeysOnly bool   // When true, omits Item.Value from returned entries.
+}
+
+// RangeResult holds the ordered entries and pagination metadata for a Range query.
+type RangeResult struct {
+	Entries    []RangeEntry
+	Revision   uint64
+	More       bool
+	NextCursor string
+}
+
+// PrefixEnd returns the exclusive upper bound key for scanning all keys with prefix
+// using half-open [prefix, PrefixEnd(prefix)) range semantics.
+// Returns "" if prefix is empty or consists solely of 0xFF bytes (unbounded).
+func PrefixEnd(prefix string) string {
+	if prefix == "" {
+		return ""
+	}
+	b := []byte(prefix)
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] < 0xFF {
+			b[i]++
+			return string(b[:i+1])
+		}
+	}
+	return ""
+}
+
+// Range returns an atomic, point-in-time, lexicographically sorted slice of entries in
+// [StartKey, EndKey) with optional Cursor pagination, Limit, and KeysOnly.
+func (s *KVStore) Range(opts RangeOptions) RangeResult {
+	s.writeMu.RLock()
+	defer s.writeMu.RUnlock()
+
+	rev := s.revision.Load()
+	start := opts.StartKey
+	if opts.Cursor != "" && (start == "" || opts.Cursor >= start) {
+		start = opts.Cursor
+	}
+	if opts.EndKey != "" && start >= opts.EndKey {
+		return RangeResult{Revision: rev}
+	}
+
+	var entries []RangeEntry
+	if opts.Limit > 0 {
+		entries = make([]RangeEntry, 0, min(opts.Limit, 256))
+	}
+	more := false
+
+	s.indexMu.RLock()
+	s.keyIndex.WalkRange(start, opts.EndKey, func(k string, _ struct{}) bool {
+		if opts.Cursor != "" && k <= opts.Cursor {
+			return true
+		}
+		if opts.Limit > 0 && len(entries) >= opts.Limit {
+			more = true
+			return false
+		}
+		sh := &s.shards[shardIndex(k)]
+		sh.mu.RLock()
+		item, ok := sh.data[k]
+		sh.mu.RUnlock()
+		if !ok {
+			return true
+		}
+		if opts.KeysOnly {
+			item.Value = ""
+		}
+		entries = append(entries, RangeEntry{Key: k, Item: item})
+		return true
+	})
+	s.indexMu.RUnlock()
+
+	var nextCursor string
+	if more && len(entries) > 0 {
+		nextCursor = entries[len(entries)-1].Key
+	}
+
+	return RangeResult{
+		Entries:    entries,
+		Revision:   rev,
+		More:       more,
+		NextCursor: nextCursor,
+	}
+}
+
 // ScanPrefix returns an atomic, point-in-time snapshot of all items whose key starts with prefix
 // in O(len(prefix) + K) time using writeMu.RLock() and the compressed radix tree index.
 func (s *KVStore) ScanPrefix(prefix string) map[string]Item {

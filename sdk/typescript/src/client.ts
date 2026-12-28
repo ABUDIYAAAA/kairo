@@ -17,6 +17,7 @@ import {
 } from './errors.js';
 import { extractErrorMessage, HttpTransport, sleepWithSignal } from './transport.js';
 import {
+  type BinaryKeyValue,
   type ClientStats,
   type GetOptions,
   type JsonKeyValue,
@@ -24,6 +25,8 @@ import {
   type LeaseInfo,
   mapKeyValue,
   type PutOptions,
+  type RangeOptions,
+  type RangeResult,
   type RequestOptions,
   type UpdateOptions,
   type WatchOptions,
@@ -34,18 +37,23 @@ import {
   BinaryTransport,
   decodeBatchResp,
   decodeBinaryStatusError,
+  decodeItemBytesResp,
   decodeItemResp,
+  decodeRangeResp,
   decodeScanResp,
   encodeBatchReq,
   encodeDeleteReq,
   encodeGetReq,
+  encodePutBytesReq,
   encodePutReq,
+  encodeRangeReq,
   encodeScanReq,
   NotBinaryServerError,
   OP_BATCH,
   OP_DELETE,
   OP_GET,
   OP_PUT,
+  OP_RANGE,
   OP_SCAN_PREFIX,
   STATUS_NOT_FOUND,
   STATUS_OK,
@@ -205,6 +213,185 @@ export class KairoClient implements Disposable {
 
     const parsed = JSON.parse(res.bodyText) as { kvs?: WireKeyValue[] | null };
     return (parsed.kvs ?? []).map(mapKeyValue);
+  }
+
+  /**
+   * Executes a sorted, point-in-time atomic half-open `[startKey, endKey)` range query
+   * with optional `limit`, `cursor` pagination, `keysOnly`, and `stale` reads.
+   */
+  async range(
+    startKey: string,
+    endKey = '',
+    options?: RangeOptions,
+  ): Promise<RangeResult> {
+    if (this.binaryTransport?.isAvailable()) {
+      try {
+        const res = await this.binaryTransport.do(
+          OP_RANGE,
+          encodeRangeReq(
+            startKey,
+            endKey,
+            options?.cursor ?? '',
+            options?.limit ?? 0,
+            Boolean(options?.stale),
+            Boolean(options?.keysOnly),
+          ),
+          options,
+        );
+        if (res.status === STATUS_OK) {
+          return decodeRangeResp(res.payload);
+        }
+        throw decodeBinaryStatusError(startKey, res.status, res.payload);
+      } catch (err) {
+        if (!(err instanceof NotBinaryServerError)) {
+          throw err;
+        }
+      }
+    }
+
+    const params = new URLSearchParams();
+    if (startKey) params.set('start', startKey);
+    if (endKey) params.set('end', endKey);
+    if (options?.cursor) params.set('cursor', options.cursor);
+    if (options?.limit && options.limit > 0) params.set('limit', String(options.limit));
+    if (options?.keysOnly) params.set('keys_only', 'true');
+    if (options?.stale) params.set('stale', 'true');
+
+    const res = await this.transport.request('GET', `/range?${params.toString()}`, undefined, options);
+    if (res.status !== 200) {
+      throw new KairoError(
+        `kairo: range failed with status ${res.status}: ${extractErrorMessage(res.bodyText)}`,
+        { statusCode: res.status },
+      );
+    }
+    const parsed = JSON.parse(res.bodyText) as {
+      kvs?: WireKeyValue[] | null;
+      mod_revision?: number;
+      more?: boolean;
+      next_cursor?: string;
+    };
+    return {
+      kvs: (parsed.kvs ?? []).map(mapKeyValue),
+      modRevision: BigInt(parsed.mod_revision ?? 0),
+      more: Boolean(parsed.more),
+      nextCursor: parsed.next_cursor ?? '',
+    };
+  }
+
+  /**
+   * Retrieves arbitrary raw binary bytes for `key` without UTF-8 encoding loss.
+   */
+  async getBytes(key: string, options?: GetOptions): Promise<BinaryKeyValue> {
+    if (!key) {
+      throw new BadRequestError('kairo: key cannot be empty');
+    }
+
+    if (this.binaryTransport?.isAvailable()) {
+      try {
+        const res = await this.binaryTransport.do(
+          OP_GET,
+          encodeGetReq(key, Boolean(options?.stale)),
+          options,
+        );
+        if (res.status === STATUS_OK) {
+          return decodeItemBytesResp(key, res.payload);
+        }
+        throw decodeBinaryStatusError(key, res.status, res.payload);
+      } catch (err) {
+        if (!(err instanceof NotBinaryServerError)) {
+          throw err;
+        }
+      }
+    }
+
+    const params = new URLSearchParams();
+    params.set('key', key);
+    params.set('encoding', 'base64');
+    if (options?.stale) params.set('stale', 'true');
+
+    const res = await this.transport.request('GET', `/get?${params.toString()}`, undefined, options);
+    if (res.status === 404) {
+      throw new KeyNotFoundError(key);
+    }
+    if (res.status !== 200) {
+      throw new KairoError(
+        `kairo: getBytes failed with status ${res.status}: ${extractErrorMessage(res.bodyText)}`,
+        { statusCode: res.status },
+      );
+    }
+    const parsed = JSON.parse(res.bodyText) as {
+      key: string;
+      value_base64?: string;
+      version: number;
+      mod_revision: number;
+    };
+    const raw = Buffer.from(parsed.value_base64 ?? '', 'base64');
+    return {
+      key: parsed.key,
+      value: new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength),
+      version: BigInt(parsed.version),
+      modRevision: BigInt(parsed.mod_revision),
+    };
+  }
+
+  /**
+   * Stores arbitrary raw binary bytes for `key` without UTF-8 encoding loss.
+   */
+  async putBytes(key: string, value: Uint8Array, options?: PutOptions): Promise<BinaryKeyValue> {
+    if (!key) {
+      throw new BadRequestError('kairo: key cannot be empty');
+    }
+    const seqNum = this.nextWriteSeq();
+    const hasTtlOrLease = Boolean(options?.ttlMs) || options?.leaseId !== undefined;
+
+    if (this.binaryTransport?.isAvailable() && !hasTtlOrLease) {
+      try {
+        const res = await this.binaryTransport.do(
+          OP_PUT,
+          encodePutBytesReq(key, value, undefined, this.clientId, seqNum),
+          options,
+        );
+        if (res.status === STATUS_OK) {
+          return decodeItemBytesResp(key, res.payload);
+        }
+        throw decodeBinaryStatusError(key, res.status, res.payload);
+      } catch (err) {
+        if (!(err instanceof NotBinaryServerError)) {
+          throw err;
+        }
+      }
+    }
+
+    const payload: Record<string, unknown> = {
+      key,
+      value_base64: Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('base64'),
+    };
+    if (options?.ttlMs !== undefined && options.ttlMs > 0) payload.ttl_ms = options.ttlMs;
+    if (options?.leaseId !== undefined) payload.lease_id = Number(options.leaseId);
+
+    const res = await this.transport.request(
+      'POST',
+      '/put',
+      JSON.stringify(payload),
+      options,
+      {
+        'X-Kairo-Client-Id': this.clientId,
+        'X-Kairo-Seq-Num': seqNum.toString(),
+      },
+    );
+    if (res.status !== 200) {
+      throw new KairoError(
+        `kairo: putBytes failed with status ${res.status}: ${extractErrorMessage(res.bodyText)}`,
+        { statusCode: res.status },
+      );
+    }
+    const parsed = JSON.parse(res.bodyText) as { version: number; mod_revision: number };
+    return {
+      key,
+      value: new Uint8Array(value),
+      version: BigInt(parsed.version),
+      modRevision: BigInt(parsed.mod_revision),
+    };
   }
 
   /**

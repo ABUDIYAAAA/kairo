@@ -18,6 +18,7 @@ const (
 	OpBatch      byte = 6
 	OpWatch      byte = 7
 	OpUnwatch    byte = 8
+	OpRange      byte = 9
 )
 
 const (
@@ -44,6 +45,10 @@ const (
 
 	WatchFlagPrefix   byte = 1 << 0
 	WatchFlagProgress byte = 1 << 1
+
+	RangeFlagStale    byte = 1 << 0
+	RangeFlagKeysOnly byte = 1 << 1
+	RangeRespFlagMore byte = 1 << 0
 )
 
 // WatchEventType wire codes matching internal/state.WatchEventType.
@@ -567,6 +572,124 @@ func DecodeScanResp(b []byte) ([]ScanEntry, error) {
 		})
 	}
 	return entries, nil
+}
+
+// --- Sorted Range Queries (OpRange) ---
+
+type RangeReq struct {
+	StartKey string
+	EndKey   string
+	Cursor   string
+	Limit    uint32
+	Stale    bool
+	KeysOnly bool
+}
+
+type RangeResp struct {
+	Entries     []ScanEntry
+	ModRevision uint64
+	More        bool
+	NextCursor  string
+}
+
+func EncodeRangeReq(req RangeReq) []byte {
+	size := 1 + 4 + 2 + len(req.StartKey) + 2 + len(req.EndKey) + 2 + len(req.Cursor)
+	buf := make([]byte, size)
+	var flags byte
+	if req.Stale {
+		flags |= RangeFlagStale
+	}
+	if req.KeysOnly {
+		flags |= RangeFlagKeysOnly
+	}
+	buf[0] = flags
+	binary.LittleEndian.PutUint32(buf[1:5], req.Limit)
+	pos := 5
+	binary.LittleEndian.PutUint16(buf[pos:pos+2], uint16(len(req.StartKey)))
+	pos += 2
+	copy(buf[pos:pos+len(req.StartKey)], req.StartKey)
+	pos += len(req.StartKey)
+	binary.LittleEndian.PutUint16(buf[pos:pos+2], uint16(len(req.EndKey)))
+	pos += 2
+	copy(buf[pos:pos+len(req.EndKey)], req.EndKey)
+	pos += len(req.EndKey)
+	binary.LittleEndian.PutUint16(buf[pos:pos+2], uint16(len(req.Cursor)))
+	pos += 2
+	copy(buf[pos:pos+len(req.Cursor)], req.Cursor)
+	return buf
+}
+
+func DecodeRangeReq(b []byte) (RangeReq, error) {
+	if len(b) < 11 {
+		return RangeReq{}, errors.New("wire: truncated RANGE request")
+	}
+	var req RangeReq
+	req.Stale = b[0]&RangeFlagStale != 0
+	req.KeysOnly = b[0]&RangeFlagKeysOnly != 0
+	req.Limit = binary.LittleEndian.Uint32(b[1:5])
+	pos := 5
+
+	sLen := int(binary.LittleEndian.Uint16(b[pos : pos+2]))
+	pos += 2
+	if pos+sLen+2 > len(b) {
+		return RangeReq{}, errors.New("wire: truncated RANGE startKey")
+	}
+	req.StartKey = string(b[pos : pos+sLen])
+	pos += sLen
+
+	eLen := int(binary.LittleEndian.Uint16(b[pos : pos+2]))
+	pos += 2
+	if pos+eLen+2 > len(b) {
+		return RangeReq{}, errors.New("wire: truncated RANGE endKey")
+	}
+	req.EndKey = string(b[pos : pos+eLen])
+	pos += eLen
+
+	cLen := int(binary.LittleEndian.Uint16(b[pos : pos+2]))
+	pos += 2
+	if pos+cLen > len(b) {
+		return RangeReq{}, errors.New("wire: truncated RANGE cursor")
+	}
+	req.Cursor = string(b[pos : pos+cLen])
+	return req, nil
+}
+
+func EncodeRangeResp(resp RangeResp) []byte {
+	scanBytes := EncodeScanResp(resp.Entries)
+	size := 1 + 8 + 2 + len(resp.NextCursor) + len(scanBytes)
+	buf := make([]byte, size)
+	if resp.More {
+		buf[0] = RangeRespFlagMore
+	}
+	binary.LittleEndian.PutUint64(buf[1:9], resp.ModRevision)
+	binary.LittleEndian.PutUint16(buf[9:11], uint16(len(resp.NextCursor)))
+	pos := 11
+	copy(buf[pos:pos+len(resp.NextCursor)], resp.NextCursor)
+	pos += len(resp.NextCursor)
+	copy(buf[pos:], scanBytes)
+	return buf
+}
+
+func DecodeRangeResp(b []byte) (RangeResp, error) {
+	if len(b) < 15 {
+		return RangeResp{}, errors.New("wire: truncated RANGE response")
+	}
+	var resp RangeResp
+	resp.More = b[0]&RangeRespFlagMore != 0
+	resp.ModRevision = binary.LittleEndian.Uint64(b[1:9])
+	ncLen := int(binary.LittleEndian.Uint16(b[9:11]))
+	pos := 11
+	if pos+ncLen+4 > len(b) {
+		return RangeResp{}, errors.New("wire: truncated RANGE nextCursor")
+	}
+	resp.NextCursor = string(b[pos : pos+ncLen])
+	pos += ncLen
+	entries, err := DecodeScanResp(b[pos:])
+	if err != nil {
+		return RangeResp{}, err
+	}
+	resp.Entries = entries
+	return resp, nil
 }
 
 // --- Leader Redirect (StatusNotLeader payload) ---

@@ -57,6 +57,11 @@ type atomicBatchBackend interface {
 	ExecuteOrForwardBatchWrite(ops []state.Command) ([]state.Item, error)
 }
 
+type rangeBackend interface {
+	Range(opts state.RangeOptions) state.RangeResult
+	ExecuteOrForwardLinearizableRange(opts state.RangeOptions) (state.RangeResult, error)
+}
+
 // KVBackend defines the narrow seam required by the binary TCP wire server.
 // Decouples wire framing and connection multiplexing from the full RaftServer surface.
 type KVBackend interface {
@@ -716,6 +721,53 @@ func (s *Server) dispatch(principal *auth.User, opCode byte, data []byte) (byte,
 			})
 		}
 		return StatusOK, EncodeScanResp(entries)
+
+	case OpRange:
+		req, err := DecodeRangeReq(data)
+		if err != nil {
+			return StatusError, []byte(err.Error())
+		}
+		if req.StartKey != "" && !principal.CanRead(req.StartKey) {
+			return StatusUnauthorized, []byte("forbidden: range scan not permitted")
+		}
+		rb, ok := s.rs.(rangeBackend)
+		if !ok {
+			return StatusError, []byte("range queries unsupported")
+		}
+		ropts := state.RangeOptions{
+			StartKey: req.StartKey,
+			EndKey:   req.EndKey,
+			Cursor:   req.Cursor,
+			Limit:    int(req.Limit),
+			KeysOnly: req.KeysOnly,
+		}
+		var res state.RangeResult
+		if req.Stale {
+			res = rb.Range(ropts)
+		} else {
+			res, err = rb.ExecuteOrForwardLinearizableRange(ropts)
+			if err != nil {
+				return s.encodeItemOrErr(state.Item{}, err)
+			}
+		}
+		entries := make([]ScanEntry, 0, len(res.Entries))
+		for _, e := range res.Entries {
+			if !principal.CanRead(e.Key) {
+				continue
+			}
+			entries = append(entries, ScanEntry{
+				Key:         e.Key,
+				Value:       e.Item.Value,
+				Version:     e.Item.Version,
+				ModRevision: e.Item.ModRevision,
+			})
+		}
+		return StatusOK, EncodeRangeResp(RangeResp{
+			Entries:     entries,
+			ModRevision: res.Revision,
+			More:        res.More,
+			NextCursor:  res.NextCursor,
+		})
 
 	case OpBatch:
 		reqs, err := DecodeBatchReq(data)

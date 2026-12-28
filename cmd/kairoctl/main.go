@@ -35,6 +35,7 @@ Commands:
   put <key> <value> [--ttl <duration>] [--lease <id>]
   delete <key>
   scan <prefix> [--stale]
+  range <start> [end] [--limit N] [--cursor K] [--keys-only] [--stale]
   watch <key> [--prefix] [--since-rev <n>]
 
   lease grant <ttl>
@@ -277,6 +278,48 @@ func run(args []string) error {
 		}
 		for _, kv := range kvs {
 			fmt.Printf("%s=%s (version=%d, rev=%d)\n", kv.Key, kv.Value, kv.Version, kv.ModRevision)
+		}
+		return nil
+
+	case "range":
+		f := flag.NewFlagSet("range", flag.ContinueOnError)
+		limit := f.Int("limit", 0, "Max keys to return (0 = unlimited)")
+		cursor := f.String("cursor", "", "Resume strictly after cursor key")
+		keysOnly := f.Bool("keys-only", false, "Return keys and metadata only")
+		stale := f.Bool("stale", false, "Allow stale local read")
+		if err := f.Parse(sub); err != nil {
+			return err
+		}
+		startKey := ""
+		endKey := ""
+		if f.NArg() >= 1 {
+			startKey = f.Arg(0)
+		}
+		if f.NArg() >= 2 {
+			endKey = f.Arg(1)
+		}
+		res, err := cli.Range(ctx, startKey, endKey,
+			client.WithLimit(*limit),
+			client.WithCursor(*cursor),
+			client.WithKeysOnly(*keysOnly),
+			client.WithRangeStale(*stale),
+		)
+		if err != nil {
+			return err
+		}
+		if g.asJSON {
+			printOut(true, res, "")
+			return nil
+		}
+		for _, kv := range res.KVs {
+			if *keysOnly {
+				fmt.Printf("%s (version=%d, rev=%d)\n", kv.Key, kv.Version, kv.ModRevision)
+			} else {
+				fmt.Printf("%s=%s (version=%d, rev=%d)\n", kv.Key, kv.Value, kv.Version, kv.ModRevision)
+			}
+		}
+		if res.More {
+			fmt.Printf("# more=true next_cursor=%s\n", res.NextCursor)
 		}
 		return nil
 

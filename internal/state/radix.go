@@ -231,6 +231,54 @@ func walkSubtree[V any](node *radixNode[V], keyBuf []byte, fn func(key string, v
 	return true
 }
 
+// WalkRange visits all keys in the half-open interval [startKey, endKey) in strict
+// lexicographical order. Empty startKey starts from the smallest key; empty endKey is unbounded.
+func (t *radixTree[V]) WalkRange(startKey, endKey string, fn func(key string, val V) bool) {
+	if endKey != "" && startKey >= endKey {
+		return
+	}
+	buf := make([]byte, 0, 64)
+	walkRangeNode(t.root, buf, startKey, endKey, fn)
+}
+
+func walkRangeNode[V any](node *radixNode[V], keyBuf []byte, startKey, endKey string, fn func(key string, val V) bool) bool {
+	prefix := string(keyBuf)
+
+	// Subtree pruning: every key in this subtree starts with prefix.
+	if endKey != "" && prefix >= endKey {
+		return true
+	}
+	if startKey != "" && len(prefix) > 0 {
+		if len(prefix) >= len(startKey) {
+			// If prefix < startKey and len(prefix) >= len(startKey), then every extension
+			// of prefix is strictly < startKey (Wait: only if prefix[:len(startKey)] < startKey).
+			if prefix[:len(startKey)] < startKey {
+				return true
+			}
+		} else {
+			if prefix < startKey[:len(prefix)] {
+				return true
+			}
+		}
+	}
+
+	if node.hasVal {
+		if (startKey == "" || prefix >= startKey) && (endKey == "" || prefix < endKey) {
+			if !fn(prefix, node.val) {
+				return false
+			}
+		}
+	}
+
+	for _, child := range node.children {
+		nextBuf := append(keyBuf, child.prefix...)
+		if !walkRangeNode(child, nextBuf, startKey, endKey, fn) {
+			return false
+		}
+	}
+	return true
+}
+
 // WalkMatchingPrefixes visits every stored key P in the tree such that strings.HasPrefix(key, P).
 // Complexity: O(len(key)), independent of the total number of registered prefixes.
 func (t *radixTree[V]) WalkMatchingPrefixes(key string, fn func(prefix string, val V) bool) {

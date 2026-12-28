@@ -159,6 +159,31 @@ describe.skipIf(!existsSync(KAIRO_BIN))('KairoClient KRP1 Binary Protocol (live 
       expect(evRes.value?.value).toBe('watched-val');
       expect(typeof evRes.value?.modRevision).toBe('bigint');
       stream.close();
+
+      // 8. Sorted range pagination + keysOnly over KRP1 OpRange
+      for (const k of ['rng/05', 'rng/01', 'rng/04', 'rng/02', 'rng/03']) {
+        await cli.put(k, `val-${k}`);
+      }
+      const page1 = await cli.range('rng/01', 'rng/05', { limit: 2 });
+      expect(page1.kvs.map((e) => e.key)).toEqual(['rng/01', 'rng/02']);
+      expect(page1.more).toBe(true);
+      expect(page1.nextCursor).toBe('rng/02');
+
+      const page2 = await cli.range('rng/01', 'rng/05', {
+        limit: 2,
+        cursor: page1.nextCursor,
+        keysOnly: true,
+      });
+      expect(page2.kvs.map((e) => e.key)).toEqual(['rng/03', 'rng/04']);
+      expect(page2.kvs.every((e) => e.value === '')).toBe(true);
+      expect(page2.more).toBe(false);
+
+      // 9. First-class raw binary values (Uint8Array with NUL + invalid UTF-8 bytes)
+      const rawBytes = new Uint8Array([0x00, 0xff, 0xfe, 0x80, 0x01, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+      const binPut = await cli.putBytes('bin/raw-blob', rawBytes);
+      expect(Array.from(binPut.value)).toEqual(Array.from(rawBytes));
+      const binGet = await cli.getBytes('bin/raw-blob');
+      expect(Array.from(binGet.value)).toEqual(Array.from(rawBytes));
     } finally {
       cli.close();
     }

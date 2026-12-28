@@ -392,6 +392,24 @@ func (r *ClientRouter) ExecuteOrForwardLinearizableGet(key string) (state.Item, 
 	return s.waitAppliedAndGet(key, reply.ReadIndex, s.proposeTimeout)
 }
 
+// ExecuteOrForwardLinearizableRange executes a strictly linearizable, atomic sorted range query.
+func (r *ClientRouter) ExecuteOrForwardLinearizableRange(opts state.RangeOptions) (state.RangeResult, error) {
+	s := r.server
+	if s.Role() == state.Leader {
+		return s.LinearizableRange(opts)
+	}
+
+	reply, err := r.forwardToLeader(transport.ClientForwardArgs{Op: "READ_INDEX"})
+	if err != nil {
+		return state.RangeResult{}, err
+	}
+	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
+		return state.RangeResult{}, decodeForwardError(reply.ErrorCode, reply.Error)
+	}
+
+	return s.waitAppliedAndRange(opts, reply.ReadIndex, s.proposeTimeout)
+}
+
 // ExecuteOrForwardLinearizableScanPrefix executes a strictly linearizable, atomic prefix scan.
 func (r *ClientRouter) ExecuteOrForwardLinearizableScanPrefix(prefix string) (map[string]state.Item, uint64, error) {
 	s := r.server

@@ -183,6 +183,40 @@ export interface LeaseInfo {
 }
 
 /**
+ * A versioned key-value record with a lossless raw binary `Uint8Array` value.
+ */
+export interface BinaryKeyValue {
+  key: string;
+  value: Uint8Array;
+  version: bigint;
+  modRevision: bigint;
+}
+
+/**
+ * Options for sorted half-open `[startKey, endKey)` `range()` queries.
+ */
+export interface RangeOptions extends RequestOptions {
+  /** Maximum number of keys to return (0 or omitted = unlimited). */
+  limit?: number;
+  /** Optional exclusive resume cursor key. */
+  cursor?: string;
+  /** Omit values from returned entries when `true`. */
+  keysOnly?: boolean;
+  /** Allow stale local reads bypassing ReadIndex. */
+  stale?: boolean;
+}
+
+/**
+ * Result of a sorted, paginated `range()` query.
+ */
+export interface RangeResult {
+  kvs: KeyValue[];
+  modRevision: bigint;
+  more: boolean;
+  nextCursor: string;
+}
+
+/**
  * Options for optimistic concurrency control (`update()` and `updateJson()`).
  */
 export interface UpdateOptions extends RequestOptions {

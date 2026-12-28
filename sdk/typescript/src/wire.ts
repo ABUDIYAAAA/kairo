@@ -29,6 +29,7 @@ export const OP_SCAN_PREFIX = 5;
 export const OP_BATCH = 6;
 export const OP_WATCH = 7;
 export const OP_UNWATCH = 8;
+export const OP_RANGE = 9;
 
 export const STATUS_OK = 0;
 export const STATUS_NOT_FOUND = 1;
@@ -48,6 +49,9 @@ const PUT_FLAG_CLIENT_ID = 1 << 1;
 const DELETE_FLAG_CLIENT_ID = 1 << 0;
 const WATCH_FLAG_PREFIX = 1 << 0;
 const WATCH_FLAG_PROGRESS = 1 << 1;
+const RANGE_FLAG_STALE = 1 << 0;
+const RANGE_FLAG_KEYS_ONLY = 1 << 1;
+const RANGE_RESP_FLAG_MORE = 1 << 0;
 const FRAME_HEADER_SIZE = 13;
 const MAX_CLIENT_FRAME_SIZE = 16 * 1024 * 1024; // 16 MB DoS bound
 export const MAX_KEY_BYTES = 65535; // uint16 wire length limit
@@ -285,6 +289,134 @@ export function decodeWatchEvent(payload: Uint8Array): { watchId: bigint; event:
   if (vLen > 0) event.value = value;
   if (prevLen > 0) event.prevValue = prevValue;
   return { watchId, event };
+}
+
+export function encodePutBytesReq(
+  key: string,
+  value: Uint8Array,
+  expectedVersion?: bigint | number,
+  clientId?: string,
+  seqNum?: bigint,
+): Uint8Array {
+  const kBytes = textEncoder.encode(key);
+  assertMaxBytes('key', kBytes, MAX_KEY_BYTES);
+  const hasExp = expectedVersion !== undefined;
+  const hasClient = Boolean(clientId) && seqNum !== undefined && seqNum > 0n;
+  const cBytes = hasClient ? textEncoder.encode(clientId) : null;
+  if (cBytes) {
+    assertMaxBytes('clientId', cBytes, MAX_KEY_BYTES);
+  }
+  const size =
+    1 +
+    2 +
+    kBytes.length +
+    4 +
+    value.length +
+    (hasExp ? 8 : 0) +
+    (hasClient && cBytes ? 2 + cBytes.length + 8 : 0);
+  const buf = new Uint8Array(size);
+  const view = new DataView(buf.buffer);
+  let flags = 0;
+  if (hasExp) flags |= PUT_FLAG_EXPECTED_VERSION;
+  if (hasClient) flags |= PUT_FLAG_CLIENT_ID;
+  buf[0] = flags;
+  view.setUint16(1, kBytes.length, true);
+  buf.set(kBytes, 3);
+  let pos = 3 + kBytes.length;
+  view.setUint32(pos, value.length, true);
+  pos += 4;
+  buf.set(value, pos);
+  pos += value.length;
+  if (hasExp) {
+    view.setBigUint64(pos, BigInt(expectedVersion), true);
+    pos += 8;
+  }
+  if (hasClient && cBytes && seqNum !== undefined) {
+    view.setUint16(pos, cBytes.length, true);
+    pos += 2;
+    buf.set(cBytes, pos);
+    pos += cBytes.length;
+    view.setBigUint64(pos, seqNum, true);
+  }
+  return buf;
+}
+
+export function decodeItemBytesResp(
+  key: string,
+  payload: Uint8Array,
+): { key: string; value: Uint8Array; version: bigint; modRevision: bigint } {
+  if (payload.length < 20) {
+    throw new KairoError('kairo: truncated binary item response');
+  }
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const version = view.getBigUint64(0, true);
+  const modRevision = view.getBigUint64(8, true);
+  const vLen = view.getUint32(16, true);
+  if (20 + vLen > payload.length) {
+    throw new KairoError('kairo: truncated binary item value');
+  }
+  const value = payload.slice(20, 20 + vLen);
+  return { key, value, version, modRevision };
+}
+
+export function encodeRangeReq(
+  startKey: string,
+  endKey: string,
+  cursor: string,
+  limit: number,
+  stale: boolean,
+  keysOnly: boolean,
+): Uint8Array {
+  const sBytes = textEncoder.encode(startKey);
+  const eBytes = textEncoder.encode(endKey);
+  const cBytes = textEncoder.encode(cursor);
+  assertMaxBytes('startKey', sBytes, MAX_KEY_BYTES);
+  assertMaxBytes('endKey', eBytes, MAX_KEY_BYTES);
+  assertMaxBytes('cursor', cBytes, MAX_KEY_BYTES);
+
+  const buf = new Uint8Array(1 + 4 + 2 + sBytes.length + 2 + eBytes.length + 2 + cBytes.length);
+  const view = new DataView(buf.buffer);
+  let flags = 0;
+  if (stale) flags |= RANGE_FLAG_STALE;
+  if (keysOnly) flags |= RANGE_FLAG_KEYS_ONLY;
+  buf[0] = flags;
+  view.setUint32(1, Math.max(0, limit), true);
+  let pos = 5;
+  view.setUint16(pos, sBytes.length, true);
+  pos += 2;
+  buf.set(sBytes, pos);
+  pos += sBytes.length;
+  view.setUint16(pos, eBytes.length, true);
+  pos += 2;
+  buf.set(eBytes, pos);
+  pos += eBytes.length;
+  view.setUint16(pos, cBytes.length, true);
+  pos += 2;
+  buf.set(cBytes, pos);
+  return buf;
+}
+
+export function decodeRangeResp(payload: Uint8Array): {
+  kvs: KeyValue[];
+  modRevision: bigint;
+  more: boolean;
+  nextCursor: string;
+} {
+  if (payload.length < 15) {
+    throw new KairoError('kairo: truncated binary range response');
+  }
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const more = (payload[0]! & RANGE_RESP_FLAG_MORE) !== 0;
+  const modRevision = view.getBigUint64(1, true);
+  const ncLen = view.getUint16(9, true);
+  let pos = 11;
+  if (pos + ncLen + 4 > payload.length) {
+    throw new KairoError('kairo: truncated binary range nextCursor');
+  }
+  const nextCursor = textDecoder.decode(payload.subarray(pos, pos + ncLen));
+  pos += ncLen;
+  const kvs = decodeScanResp(payload.subarray(pos));
+  return { kvs, modRevision, more, nextCursor };
 }
 
 export function decodeItemResp(key: string, payload: Uint8Array): KeyValue {
