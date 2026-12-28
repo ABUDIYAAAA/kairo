@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ABUDIYAAAA/kairo/internal/lsm"
 	"github.com/ABUDIYAAAA/kairo/internal/state"
 	"github.com/ABUDIYAAAA/kairo/internal/storage"
 	"github.com/ABUDIYAAAA/kairo/internal/transport"
@@ -119,6 +120,8 @@ type ServerConfig struct {
 	WatcherMaxWatchers     int           // Maximum concurrent active watchers (0 defaults to 10,000)
 	WatcherChanCap         int           // Per-watcher event channel buffer size (0 defaults to 2,048)
 	OnFatalError           func(error)   // Optional hook invoked asynchronously when a fatal storage persistence error halts the node
+	StorageEngine          string        // Optional v2 storage engine ("memory" default, or "lsm" for disk-backed LSM+MVCC)
+	LSMDir                 string        // Directory for LSM SSTable files when StorageEngine == "lsm"
 }
 
 // RaftServer coordinates the Ready persistence/apply loop around the pure Raft FSM,
@@ -184,6 +187,13 @@ func NewRaftServer(cfg ServerConfig) (*RaftServer, error) {
 	kv := cfg.KVStore
 	if kv == nil {
 		kv = state.NewKVStore()
+	}
+	if cfg.StorageEngine == "lsm" && cfg.LSMDir != "" {
+		lsmDB, lsmErr := lsm.Open(cfg.LSMDir, 4<<20)
+		if lsmErr != nil {
+			return nil, fmt.Errorf("failed to open LSM storage engine at %s: %w", cfg.LSMDir, lsmErr)
+		}
+		kv.AttachLSM(lsmDB)
 	}
 	if cfg.MaxMemoryBytes > 0 || cfg.EvictionPolicy != "" {
 		kv.SetMemoryLimit(cfg.MaxMemoryBytes, state.EvictionPolicy(cfg.EvictionPolicy))
@@ -263,6 +273,7 @@ func NewRaftServer(cfg ServerConfig) (*RaftServer, error) {
 		ElectionTimeout:   cfg.ElectionTicks,
 		HeartbeatTimeout:  cfg.HeartbeatTicks,
 		PreVote:           !cfg.DisablePreVote,
+		LogReader:         cfg.Storage.GetEntries,
 	})
 
 	tr := cfg.Transport
@@ -1208,6 +1219,14 @@ func (s *RaftServer) HotBackup() ([]byte, error) {
 	return storage.EncodeSnapshotFile(payload), nil
 }
 
+// WriteHotBackup streams a consistent point-in-time CRC32C-checksummed KSNP v2 snapshot
+// directly to w without holding writeMu during serialization or allocating a duplicate envelope copy.
+func (s *RaftServer) WriteHotBackup(w io.Writer) error {
+	snapState := s.kv.CaptureSnapshotState()
+	payload := state.EncodeSnapshot(snapState)
+	return storage.WriteSnapshotFile(w, payload)
+}
+
 // expirationSweeper runs on the Raft leader every 200ms and proposes deterministic
 // OpLeaseRevoke / OpExpireKeys commands for expired leases and standalone TTL keys.
 func (s *RaftServer) expirationSweeper() {
@@ -1270,6 +1289,21 @@ func (s *RaftServer) Get(key string) (state.Item, error) {
 }
 
 // Range executes a local (stale) point-in-time atomic sorted range scan.
+// GetAtRevision reads key at a pinned historical MVCC revision (or live Get if rev == 0).
+func (s *RaftServer) GetAtRevision(key string, rev uint64) (state.Item, error) {
+	return s.kv.GetAtRevision(key, rev)
+}
+
+// RangeAtRevision executes a consistent sorted Range scan at a pinned MVCC revision.
+func (s *RaftServer) RangeAtRevision(opts state.RangeOptions) (state.RangeResult, error) {
+	return s.kv.RangeAtRevision(opts)
+}
+
+// CompactMVCC compacts superseded MVCC historical revisions strictly below beforeRev.
+func (s *RaftServer) CompactMVCC(beforeRev uint64) (int, error) {
+	return s.kv.CompactMVCC(beforeRev)
+}
+
 func (s *RaftServer) Range(opts state.RangeOptions) state.RangeResult {
 	return s.kv.Range(opts)
 }

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/ABUDIYAAAA/kairo/internal/wire"
 )
 
 // ErrLeaseNotFound indicates the referenced distributed lease does not exist or has expired.
@@ -42,11 +44,28 @@ func WithLease(leaseID uint64) PutOption {
 	}
 }
 
-// GrantLease creates a new distributed lease with the specified TTL.
+// GrantLease creates a new distributed lease with the specified TTL (KRP1 binary with HTTP fallback).
 func (c *Client) GrantLease(ctx context.Context, ttl time.Duration) (*Lease, error) {
 	if ttl <= 0 {
 		return nil, errors.New("kairo: lease ttl must be > 0")
 	}
+	if c.useBinary() {
+		st, resp, err := c.binPool.do(ctx, wire.OpLeaseGrant, wire.EncodeLeaseGrantReq(ttl.Milliseconds()))
+		if err == nil {
+			if st == wire.StatusOK {
+				id, ttlMs, expAt, decErr := wire.DecodeLeaseResp(resp)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return &Lease{ID: id, TTLMs: ttlMs, ExpiresAt: expAt}, nil
+			}
+			return nil, fmt.Errorf("kairo: GrantLease failed (status=%d): %s", st, string(resp))
+		}
+		if !errors.Is(err, errNotBinaryServer) {
+			return nil, err
+		}
+	}
+
 	reqBytes, err := json.Marshal(map[string]any{"ttl_ms": ttl.Milliseconds()})
 	if err != nil {
 		return nil, err
@@ -65,8 +84,28 @@ func (c *Client) GrantLease(ctx context.Context, ttl time.Duration) (*Lease, err
 	return &lease, nil
 }
 
-// KeepAliveLease refreshes an active distributed lease's expiration timer.
+// KeepAliveLease refreshes an active distributed lease's expiration timer (KRP1 binary with HTTP fallback).
 func (c *Client) KeepAliveLease(ctx context.Context, leaseID uint64) (*Lease, error) {
+	if c.useBinary() {
+		st, resp, err := c.binPool.do(ctx, wire.OpLeaseKeepAlive, wire.EncodeLeaseIDReq(leaseID))
+		if err == nil {
+			if st == wire.StatusOK {
+				id, ttlMs, expAt, decErr := wire.DecodeLeaseResp(resp)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return &Lease{ID: id, TTLMs: ttlMs, ExpiresAt: expAt}, nil
+			}
+			if st == wire.StatusNotFound {
+				return nil, ErrLeaseNotFound
+			}
+			return nil, fmt.Errorf("kairo: KeepAliveLease failed (status=%d): %s", st, string(resp))
+		}
+		if !errors.Is(err, errNotBinaryServer) {
+			return nil, err
+		}
+	}
+
 	reqBytes, err := json.Marshal(map[string]any{"lease_id": leaseID})
 	if err != nil {
 		return nil, err
@@ -88,8 +127,24 @@ func (c *Client) KeepAliveLease(ctx context.Context, leaseID uint64) (*Lease, er
 	return &lease, nil
 }
 
-// RevokeLease revokes a distributed lease and immediately deletes all keys attached to it.
+// RevokeLease revokes a distributed lease and immediately deletes all keys attached to it (KRP1 binary with HTTP fallback).
 func (c *Client) RevokeLease(ctx context.Context, leaseID uint64) error {
+	if c.useBinary() {
+		st, resp, err := c.binPool.do(ctx, wire.OpLeaseRevoke, wire.EncodeLeaseIDReq(leaseID))
+		if err == nil {
+			if st == wire.StatusOK {
+				return nil
+			}
+			if st == wire.StatusNotFound {
+				return ErrLeaseNotFound
+			}
+			return fmt.Errorf("kairo: RevokeLease failed (status=%d): %s", st, string(resp))
+		}
+		if !errors.Is(err, errNotBinaryServer) {
+			return err
+		}
+	}
+
 	reqBytes, err := json.Marshal(map[string]any{"lease_id": leaseID})
 	if err != nil {
 		return err

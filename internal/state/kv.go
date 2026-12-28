@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/ABUDIYAAAA/kairo/internal/lsm"
 )
 
 var (
@@ -254,6 +256,11 @@ type KVStore struct {
 	authData        []byte
 	onAuthSync      func([]byte)
 
+	// MVCC revision history (either disk-backed zero-dependency LSM or in-memory log)
+	lsmDB        *lsm.DB
+	mvccMem      map[string][]lsm.Record
+	compactedRev uint64
+
 	// Real-time key/prefix subscription dispatcher
 	hubMu sync.RWMutex
 	hub   *WatcherHub
@@ -302,10 +309,17 @@ func NewKVStore() *KVStore {
 	return s
 }
 
-// Close shuts down background resources owned by the KVStore (such as the async WatcherHub dispatcher).
+// Close shuts down background resources owned by the KVStore (WatcherHub and optional LSM DB).
 func (s *KVStore) Close() {
 	if hub := s.getHub(); hub != nil {
 		hub.Close()
+	}
+	s.writeMu.Lock()
+	db := s.lsmDB
+	s.lsmDB = nil
+	s.writeMu.Unlock()
+	if db != nil {
+		_ = db.Close()
 	}
 }
 
@@ -387,6 +401,7 @@ type RangeOptions struct {
 	Limit    int               // Max entries to return (<= 0 means unlimited).
 	KeysOnly bool              // When true, omits Item.Value from returned entries.
 	Filter   func(string) bool // Optional ACL predicate evaluated before limit/more/next_cursor.
+	Rev      uint64            // Optional pinned MVCC revision (0 = latest live state).
 }
 
 // RangeResult holds the ordered entries and pagination metadata for a Range query.
@@ -734,6 +749,14 @@ func (s *KVStore) putWithExpiryLocked(key, value string, expiresAt int64, leaseI
 
 	// Only maintain LRU list nodes if memory limit / LRU eviction could be used, or always in O(1)
 	s.lruTouchLocked(key)
+	s.recordMVCCLocked(lsm.Record{
+		Key:         key,
+		Value:       value,
+		Version:     newVersion,
+		ModRevision: newRev,
+		ExpiresAt:   expiresAt,
+		LeaseID:     leaseID,
+	})
 
 	if hub != nil {
 		hub.Publish(WatchEvent{
@@ -990,6 +1013,12 @@ func (s *KVStore) deleteLocked(key string) (Item, error) {
 	s.lruDeleteLocked(key)
 
 	newRev := s.revision.Add(1)
+	s.recordMVCCLocked(lsm.Record{
+		Key:         key,
+		Version:     existing.Version + 1,
+		ModRevision: newRev,
+		Tombstone:   true,
+	})
 	deletedItem := Item{
 		Value:       existing.Value,
 		Version:     existing.Version + 1,

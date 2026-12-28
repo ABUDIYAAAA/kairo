@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -127,6 +128,7 @@ func main() {
 	preVote := flag.Bool("pre-vote", true, "Enable Pre-Vote protocol (Ongaro §9.6) to prevent election disruptions")
 	maxMemory := flag.String("max-memory", "", "Maximum memory capacity limit before eviction/rejection (e.g. 512MB, 1GB; 0 or empty for unlimited)")
 	evictionPolicy := flag.String("eviction-policy", "", "Eviction policy when max-memory is reached: 'reject' (default) or 'lru'")
+	storageEngine := flag.String("storage-engine", "", "KV storage engine: 'memory' (default) or 'lsm' (zero-dependency disk-backed LSM+MVCC)")
 	clusterSecret := flag.String("cluster-secret", "", "Shared secret for Raft :8000 peer authentication (required; defaults to KAIRO_CLUSTER_SECRET)")
 	tlsCert := flag.String("tls-cert", "", "Path to client TLS certificate PEM file (defaults to KAIRO_TLS_CERT)")
 	tlsKey := flag.String("tls-key", "", "Path to client TLS private key PEM file (defaults to KAIRO_TLS_KEY)")
@@ -174,6 +176,7 @@ func main() {
 		PreVote:             *preVote,
 		MaxMemory:           *maxMemory,
 		EvictionPolicy:      *evictionPolicy,
+		StorageEngine:       *storageEngine,
 		ClusterSecret:       *clusterSecret,
 		TLSCert:             *tlsCert,
 		TLSKey:              *tlsKey,
@@ -287,6 +290,8 @@ func main() {
 		DisablePreVote:         !cfg.PreVote,
 		MaxMemoryBytes:         cfg.MaxMemoryBytes,
 		EvictionPolicy:         cfg.EvictionPolicy,
+		StorageEngine:          cfg.StorageEngine,
+		LSMDir:                 filepath.Join(cfg.DataDir, "lsm"),
 		WatcherHistoryCapacity: cfg.WatcherHistorySize,
 		WatcherMaxWatchers:     cfg.WatcherMaxWatchers,
 		WatcherChanCap:         cfg.WatcherChanCap,
@@ -378,6 +383,7 @@ func main() {
 			if err := authMgr.Reload(); err != nil {
 				slog.Error("failed to reload auth.json on SIGHUP", "error", err)
 			}
+			tlsutil.ReloadAll()
 		}
 	}()
 

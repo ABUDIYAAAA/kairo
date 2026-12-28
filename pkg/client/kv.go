@@ -215,8 +215,8 @@ func (c *Client) putWithOptions(ctx context.Context, key, value string, expected
 
 	seqNum := c.writeSeq.Add(1)
 
-	if c.useBinary() && ttlMs == 0 && leaseID == 0 {
-		st, resp, err := c.binPool.do(ctx, wire.OpPut, wire.EncodePutReqWithClient(key, value, expectedVersion, c.clientID, seqNum))
+	if c.useBinary() {
+		st, resp, err := c.binPool.do(ctx, wire.OpPut, wire.EncodePutReqFull(key, value, expectedVersion, c.clientID, seqNum, ttlMs, leaseID))
 		if err == nil {
 			return decodeBinaryKV(key, st, resp)
 		}

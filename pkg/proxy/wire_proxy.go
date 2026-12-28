@@ -561,7 +561,8 @@ func (wp *WireProxy) pickNode(opCode byte, payload []byte) (*Node, bool) {
 			return wp.tracker.PickForStaleRead(), false
 		}
 		return wp.tracker.PickForLinearRead(), false
-	case wire.OpPut, wire.OpDelete, wire.OpBatch, wire.OpTxn:
+	case wire.OpPut, wire.OpDelete, wire.OpBatch, wire.OpTxn,
+		wire.OpLeaseGrant, wire.OpLeaseKeepAlive, wire.OpLeaseRevoke:
 		return wp.tracker.Leader(), true
 	default:
 		return wp.tracker.Leader(), false

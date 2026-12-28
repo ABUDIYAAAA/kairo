@@ -32,6 +32,7 @@ type FileConfig struct {
 	PreVote         *bool  `yaml:"pre_vote" json:"pre_vote"`
 	MaxMemory       string `yaml:"max_memory" json:"max_memory"`
 	EvictionPolicy  string `yaml:"eviction_policy" json:"eviction_policy"`
+	StorageEngine   string `yaml:"storage_engine" json:"storage_engine"`
 	ClusterSecret   string `yaml:"cluster_secret" json:"cluster_secret"`
 	Raft            RaftFileConfig    `yaml:"raft" json:"raft"`
 	Storage         StorageFileConfig `yaml:"storage" json:"storage"`
@@ -90,6 +91,7 @@ type Config struct {
 	ClientTemplate      string
 	MaxMemoryBytes      int64
 	EvictionPolicy      string
+	StorageEngine       string
 	ClusterSecret       string
 	TLSCert             string
 	TLSKey              string
@@ -137,6 +139,7 @@ type ConfigFlags struct {
 	PeerTemplate        string
 	MaxMemory           string
 	EvictionPolicy      string
+	StorageEngine       string
 	ClusterSecret       string
 	TLSCert             string
 	TLSKey              string
@@ -365,6 +368,15 @@ func ResolveConfig(flags ConfigFlags) (Config, error) {
 		return cfg, fmt.Errorf("invalid eviction policy %q, expected 'reject' or 'lru'", evictionPolicy)
 	}
 	cfg.EvictionPolicy = evictionPolicy
+
+	storageEngine := strings.ToLower(firstNonEmpty(flags.StorageEngine, os.Getenv("KAIRO_STORAGE_ENGINE"), fc.StorageEngine))
+	if storageEngine == "" {
+		storageEngine = "memory"
+	}
+	if storageEngine != "memory" && storageEngine != "lsm" {
+		return cfg, fmt.Errorf("invalid storage_engine %q: must be 'memory' or 'lsm'", storageEngine)
+	}
+	cfg.StorageEngine = storageEngine
 
 	// 10. Cluster Secret & TLS configuration
 	cfg.ClusterSecret = firstNonEmpty(flags.ClusterSecret, os.Getenv("KAIRO_CLUSTER_SECRET"), fc.ClusterSecret)

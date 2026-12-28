@@ -33,11 +33,6 @@ type walSegment struct {
 	lastIndex  uint64
 }
 
-type entryLocation struct {
-	segID  uint64
-	offset int64
-}
-
 func segmentFileName(id uint64) string {
 	return fmt.Sprintf("%016d%s", id, walSegmentExt)
 }

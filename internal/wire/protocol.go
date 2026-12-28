@@ -18,8 +18,11 @@ const (
 	OpBatch      byte = 6
 	OpWatch      byte = 7
 	OpUnwatch    byte = 8
-	OpRange      byte = 9
-	OpTxn        byte = 10
+	OpRange          byte = 9
+	OpTxn            byte = 10
+	OpLeaseGrant     byte = 11
+	OpLeaseKeepAlive byte = 12
+	OpLeaseRevoke    byte = 13
 )
 
 const (
@@ -41,6 +44,8 @@ const (
 
 	PutFlagExpectedVersion byte = 1 << 0
 	PutFlagClientID        byte = 1 << 1
+	PutFlagTTL             byte = 1 << 2
+	PutFlagLease           byte = 1 << 3
 
 	DeleteFlagClientID byte = 1 << 0
 
@@ -302,6 +307,10 @@ func EncodePutReq(key, value string, expectedVersion *uint64) []byte {
 }
 
 func EncodePutReqWithClient(key, value string, expectedVersion *uint64, clientID string, seqNum uint64) []byte {
+	return EncodePutReqFull(key, value, expectedVersion, clientID, seqNum, 0, 0)
+}
+
+func EncodePutReqFull(key, value string, expectedVersion *uint64, clientID string, seqNum uint64, ttlMs int64, leaseID uint64) []byte {
 	size := 1 + 2 + len(key) + 4 + len(value)
 	var flags byte
 	if expectedVersion != nil {
@@ -312,6 +321,14 @@ func EncodePutReqWithClient(key, value string, expectedVersion *uint64, clientID
 	if hasClient {
 		flags |= PutFlagClientID
 		size += 2 + len(clientID) + 8
+	}
+	if ttlMs > 0 {
+		flags |= PutFlagTTL
+		size += 8
+	}
+	if leaseID != 0 {
+		flags |= PutFlagLease
+		size += 8
 	}
 	buf := make([]byte, size)
 	buf[0] = flags
@@ -331,37 +348,50 @@ func EncodePutReqWithClient(key, value string, expectedVersion *uint64, clientID
 		copy(buf[pos:pos+len(clientID)], clientID)
 		pos += len(clientID)
 		binary.LittleEndian.PutUint64(buf[pos:pos+8], seqNum)
+		pos += 8
+	}
+	if ttlMs > 0 {
+		binary.LittleEndian.PutUint64(buf[pos:pos+8], uint64(ttlMs))
+		pos += 8
+	}
+	if leaseID != 0 {
+		binary.LittleEndian.PutUint64(buf[pos:pos+8], leaseID)
 	}
 	return buf
 }
 
 func DecodePutReq(b []byte) (key, value string, expectedVersion *uint64, err error) {
-	key, value, expectedVersion, _, _, err = DecodePutReqWithClient(b)
+	key, value, expectedVersion, _, _, _, _, err = DecodePutReqFull(b)
 	return key, value, expectedVersion, err
 }
 
 func DecodePutReqWithClient(b []byte) (key, value string, expectedVersion *uint64, clientID string, seqNum uint64, err error) {
+	key, value, expectedVersion, clientID, seqNum, _, _, err = DecodePutReqFull(b)
+	return key, value, expectedVersion, clientID, seqNum, err
+}
+
+func DecodePutReqFull(b []byte) (key, value string, expectedVersion *uint64, clientID string, seqNum uint64, ttlMs int64, leaseID uint64, err error) {
 	if len(b) < 7 {
-		return "", "", nil, "", 0, errors.New("wire: truncated PUT request")
+		return "", "", nil, "", 0, 0, 0, errors.New("wire: truncated PUT request")
 	}
 	flags := b[0]
 	kLen := int(binary.LittleEndian.Uint16(b[1:3]))
 	pos := 3
 	if pos+kLen+4 > len(b) {
-		return "", "", nil, "", 0, errors.New("wire: truncated PUT key")
+		return "", "", nil, "", 0, 0, 0, errors.New("wire: truncated PUT key")
 	}
 	key = string(b[pos : pos+kLen])
 	pos += kLen
 	vLen := int(binary.LittleEndian.Uint32(b[pos : pos+4]))
 	pos += 4
 	if pos+vLen > len(b) {
-		return "", "", nil, "", 0, errors.New("wire: truncated PUT value")
+		return "", "", nil, "", 0, 0, 0, errors.New("wire: truncated PUT value")
 	}
 	value = string(b[pos : pos+vLen])
 	pos += vLen
 	if flags&PutFlagExpectedVersion != 0 {
 		if pos+8 > len(b) {
-			return "", "", nil, "", 0, errors.New("wire: truncated PUT expectedVersion")
+			return "", "", nil, "", 0, 0, 0, errors.New("wire: truncated PUT expectedVersion")
 		}
 		ev := binary.LittleEndian.Uint64(b[pos : pos+8])
 		expectedVersion = &ev
@@ -369,18 +399,78 @@ func DecodePutReqWithClient(b []byte) (key, value string, expectedVersion *uint6
 	}
 	if flags&PutFlagClientID != 0 {
 		if pos+2 > len(b) {
-			return "", "", nil, "", 0, errors.New("wire: truncated PUT clientID length")
+			return "", "", nil, "", 0, 0, 0, errors.New("wire: truncated PUT clientID length")
 		}
 		cLen := int(binary.LittleEndian.Uint16(b[pos : pos+2]))
 		pos += 2
 		if pos+cLen+8 > len(b) {
-			return "", "", nil, "", 0, errors.New("wire: truncated PUT clientID/seqNum")
+			return "", "", nil, "", 0, 0, 0, errors.New("wire: truncated PUT clientID/seqNum")
 		}
 		clientID = string(b[pos : pos+cLen])
 		pos += cLen
 		seqNum = binary.LittleEndian.Uint64(b[pos : pos+8])
+		pos += 8
 	}
-	return key, value, expectedVersion, clientID, seqNum, nil
+	if flags&PutFlagTTL != 0 {
+		if pos+8 > len(b) {
+			return "", "", nil, "", 0, 0, 0, errors.New("wire: truncated PUT ttlMs")
+		}
+		ttlMs = int64(binary.LittleEndian.Uint64(b[pos : pos+8]))
+		pos += 8
+	}
+	if flags&PutFlagLease != 0 {
+		if pos+8 > len(b) {
+			return "", "", nil, "", 0, 0, 0, errors.New("wire: truncated PUT leaseID")
+		}
+		leaseID = binary.LittleEndian.Uint64(b[pos : pos+8])
+	}
+	return key, value, expectedVersion, clientID, seqNum, ttlMs, leaseID, nil
+}
+
+// Lease KRP1 binary framing helpers.
+
+func EncodeLeaseGrantReq(ttlMs int64) []byte {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], uint64(ttlMs))
+	return b[:]
+}
+
+func DecodeLeaseGrantReq(b []byte) (int64, error) {
+	if len(b) < 8 {
+		return 0, errors.New("wire: truncated LEASE_GRANT request")
+	}
+	return int64(binary.LittleEndian.Uint64(b[:8])), nil
+}
+
+func EncodeLeaseIDReq(leaseID uint64) []byte {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], leaseID)
+	return b[:]
+}
+
+func DecodeLeaseIDReq(b []byte) (uint64, error) {
+	if len(b) < 8 {
+		return 0, errors.New("wire: truncated LEASE ID request")
+	}
+	return binary.LittleEndian.Uint64(b[:8]), nil
+}
+
+func EncodeLeaseResp(id uint64, ttlMs, expiresAt int64) []byte {
+	var b [24]byte
+	binary.LittleEndian.PutUint64(b[0:8], id)
+	binary.LittleEndian.PutUint64(b[8:16], uint64(ttlMs))
+	binary.LittleEndian.PutUint64(b[16:24], uint64(expiresAt))
+	return b[:]
+}
+
+func DecodeLeaseResp(b []byte) (id uint64, ttlMs, expiresAt int64, err error) {
+	if len(b) < 24 {
+		return 0, 0, 0, errors.New("wire: truncated LEASE response")
+	}
+	return binary.LittleEndian.Uint64(b[0:8]),
+		int64(binary.LittleEndian.Uint64(b[8:16])),
+		int64(binary.LittleEndian.Uint64(b[16:24])),
+		nil
 }
 
 func EncodeDeleteReq(key string) []byte {

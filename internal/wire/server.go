@@ -71,6 +71,13 @@ type leaseLookupBackend interface {
 	LeaseTTL(leaseID uint64) (state.LeaseInfo, bool)
 }
 
+type leaseBackend interface {
+	ExecuteOrForwardPutWithOptions(clientID string, seqNum uint64, key, value string, expectedVersion *uint64, ttlMs int64, leaseID uint64) (state.Item, error)
+	ExecuteOrForwardLeaseGrantWithOwner(ttlMs int64, owner string) (state.LeaseInfo, error)
+	ExecuteOrForwardLeaseKeepAliveWithOwner(leaseID uint64, callerOwner string) (state.LeaseInfo, error)
+	ExecuteOrForwardLeaseRevokeWithOwner(leaseID uint64, callerOwner string) error
+}
+
 // KVBackend defines the narrow seam required by the binary TCP wire server.
 // Decouples wire framing and connection multiplexing from the full RaftServer surface.
 type KVBackend interface {
@@ -671,14 +678,32 @@ func (s *Server) dispatch(principal *auth.User, opCode byte, data []byte) (byte,
 		return s.encodeItemOrErr(item, err)
 
 	case OpPut:
-		key, val, expVer, clientID, seqNum, err := DecodePutReqWithClient(data)
+		key, val, expVer, clientID, seqNum, ttlMs, leaseID, err := DecodePutReqFull(data)
 		if err != nil {
 			return StatusError, []byte(err.Error())
 		}
 		if !principal.CanWrite(key) {
 			return StatusUnauthorized, []byte("forbidden: write not permitted for key")
 		}
+		if leaseID != 0 && !principal.CanAdmin() {
+			if lb, ok := s.rs.(leaseLookupBackend); ok {
+				info, found := lb.LeaseTTL(leaseID)
+				if !found {
+					return StatusNotFound, []byte(state.ErrLeaseNotFound.Error())
+				}
+				if info.Owner != principal.Username {
+					return StatusUnauthorized, []byte("forbidden: lease owned by another user")
+				}
+			}
+		}
 		var item state.Item
+		if ttlMs > 0 || leaseID != 0 {
+			if lb, ok := s.rs.(leaseBackend); ok {
+				item, err = lb.ExecuteOrForwardPutWithOptions(clientID, seqNum, key, val, expVer, ttlMs, leaseID)
+				return s.encodeItemOrErr(item, err)
+			}
+			return StatusError, []byte("TTL/lease unsupported")
+		}
 		if clientID != "" && seqNum > 0 {
 			if db, ok := s.rs.(clientDedupBackend); ok {
 				item, err = db.ExecuteOrForwardPutWithClient(clientID, seqNum, key, val, expVer)
@@ -687,6 +712,79 @@ func (s *Server) dispatch(principal *auth.User, opCode byte, data []byte) (byte,
 		}
 		item, err = s.rs.ExecuteOrForwardPut(key, val, expVer)
 		return s.encodeItemOrErr(item, err)
+
+	case OpLeaseGrant:
+		if !principal.CanWriteAny() {
+			return StatusUnauthorized, []byte("forbidden: lease grant requires readwrite or admin role")
+		}
+		lb, ok := s.rs.(leaseBackend)
+		if !ok {
+			return StatusError, []byte("leases unsupported")
+		}
+		ttlMs, err := DecodeLeaseGrantReq(data)
+		if err != nil || ttlMs <= 0 {
+			return StatusError, []byte("invalid lease ttl_ms")
+		}
+		info, err := lb.ExecuteOrForwardLeaseGrantWithOwner(ttlMs, principal.Username)
+		if err != nil {
+			return s.encodeItemOrErr(state.Item{}, err)
+		}
+		return StatusOK, EncodeLeaseResp(info.ID, info.TTLMs, info.ExpiresAt)
+
+	case OpLeaseKeepAlive:
+		if !principal.CanWriteAny() {
+			return StatusUnauthorized, []byte("forbidden: lease keepalive requires readwrite or admin role")
+		}
+		lb, ok := s.rs.(leaseBackend)
+		if !ok {
+			return StatusError, []byte("leases unsupported")
+		}
+		lid, err := DecodeLeaseIDReq(data)
+		if err != nil || lid == 0 {
+			return StatusError, []byte("invalid lease_id")
+		}
+		caller := ""
+		if !principal.CanAdmin() {
+			caller = principal.Username
+		}
+		info, err := lb.ExecuteOrForwardLeaseKeepAliveWithOwner(lid, caller)
+		if err != nil {
+			if errors.Is(err, state.ErrLeaseNotFound) {
+				return StatusNotFound, []byte(err.Error())
+			}
+			if errors.Is(err, state.ErrLeaseForbidden) {
+				return StatusUnauthorized, []byte(err.Error())
+			}
+			return s.encodeItemOrErr(state.Item{}, err)
+		}
+		return StatusOK, EncodeLeaseResp(info.ID, info.TTLMs, info.ExpiresAt)
+
+	case OpLeaseRevoke:
+		if !principal.CanWriteAny() {
+			return StatusUnauthorized, []byte("forbidden: lease revoke requires readwrite or admin role")
+		}
+		lb, ok := s.rs.(leaseBackend)
+		if !ok {
+			return StatusError, []byte("leases unsupported")
+		}
+		lid, err := DecodeLeaseIDReq(data)
+		if err != nil || lid == 0 {
+			return StatusError, []byte("invalid lease_id")
+		}
+		caller := ""
+		if !principal.CanAdmin() {
+			caller = principal.Username
+		}
+		if err := lb.ExecuteOrForwardLeaseRevokeWithOwner(lid, caller); err != nil {
+			if errors.Is(err, state.ErrLeaseNotFound) {
+				return StatusNotFound, []byte(err.Error())
+			}
+			if errors.Is(err, state.ErrLeaseForbidden) {
+				return StatusUnauthorized, []byte(err.Error())
+			}
+			return s.encodeItemOrErr(state.Item{}, err)
+		}
+		return StatusOK, nil
 
 	case OpDelete:
 		key, clientID, seqNum, err := DecodeDeleteReqWithClient(data)

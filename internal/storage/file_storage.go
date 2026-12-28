@@ -190,10 +190,6 @@ func OpenFileStorage(dir string) (*FileStorage, error) {
 	return OpenFileStorageWithConfig(dir, FileStorageOptions{})
 }
 
-func openFileStorageWithSegmentSize(dir string, maxSegmentBytes int64) (*FileStorage, error) {
-	return OpenFileStorageWithConfig(dir, FileStorageOptions{MaxSegmentBytes: maxSegmentBytes})
-}
-
 // OpenFileStorageWithOptions opens a segmented WAL FileStorage with custom segment size and entry cache capacity.
 func OpenFileStorageWithOptions(dir string, maxSegmentBytes int64, entryCacheCap int) (*FileStorage, error) {
 	return OpenFileStorageWithConfig(dir, FileStorageOptions{
@@ -770,12 +766,26 @@ var (
 
 const (
 	snapshotEnvelopeVersion uint32 = 2
-	snapshotEnvelopeHeader         = 12 // [4B magic][4B version][4B crc32c]
+	snapshotEnvelopeHeader  int    = 12 // [4B magic][4B version][4B crc32c]
 )
 
 // EncodeSnapshotFile wraps a v2 snapshot payload in the CRC32C-checksummed KSNP envelope.
 func EncodeSnapshotFile(payload []byte) []byte {
 	return encodeChecksummedFile(snapshotDataMagic, payload)
+}
+
+// WriteSnapshotFile streams the 12-byte CRC32C-checksummed KSNP envelope header followed
+// by payload directly to w without allocating a duplicate copy of payload.
+func WriteSnapshotFile(w io.Writer, payload []byte) error {
+	var hdr [snapshotEnvelopeHeader]byte
+	copy(hdr[0:4], snapshotDataMagic[:])
+	binary.LittleEndian.PutUint32(hdr[4:8], snapshotEnvelopeVersion)
+	binary.LittleEndian.PutUint32(hdr[8:12], crc32.Checksum(payload, crc32cTable))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	_, err := w.Write(payload)
+	return err
 }
 
 // DecodeSnapshotFile verifies the KSNP magic, version 2, and CRC32C checksum, returning the inner payload.

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -76,6 +77,12 @@ type leaseOwnerService interface {
 type rangeKVService interface {
 	Range(opts state.RangeOptions) state.RangeResult
 	ExecuteOrForwardLinearizableRange(opts state.RangeOptions) (state.RangeResult, error)
+}
+
+type mvccKVService interface {
+	GetAtRevision(key string, rev uint64) (state.Item, error)
+	RangeAtRevision(opts state.RangeOptions) (state.RangeResult, error)
+	CompactMVCC(beforeRev uint64) (int, error)
 }
 
 type txnKVService interface {
@@ -334,6 +341,15 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		keysOnly := q.Get("keys_only") == "true"
 		stale := q.Get("stale") == "true" || q.Get("consistent") == "false"
 		asBase64 := q.Get("encoding") == "base64"
+		var rev uint64
+		if rStr := q.Get("rev"); rStr != "" {
+			v, err := strconv.ParseUint(rStr, 10, 64)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid rev parameter")
+				return
+			}
+			rev = v
+		}
 		var limit int
 		if lStr := q.Get("limit"); lStr != "" {
 			v, err := strconv.Atoi(lStr)
@@ -361,6 +377,7 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			Cursor:   cursor,
 			Limit:    limit,
 			KeysOnly: keysOnly,
+			Rev:      rev,
 		}
 		if u != nil {
 			ropts.Filter = u.CanRead
@@ -369,7 +386,18 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			res state.RangeResult
 			err error
 		)
-		if stale {
+		if rev > 0 {
+			if ms, ok := rs.(mvccKVService); ok {
+				res, err = ms.RangeAtRevision(ropts)
+				if err != nil {
+					writeDomainError(w, err)
+					return
+				}
+			} else {
+				writeError(w, http.StatusNotImplemented, "MVCC revision queries unsupported")
+				return
+			}
+		} else if stale {
 			res = rb.Range(ropts)
 		} else {
 			res, err = rb.ExecuteOrForwardLinearizableRange(ropts)
@@ -521,10 +549,26 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			return
 		}
 
+		var rev uint64
+		if rStr := r.URL.Query().Get("rev"); rStr != "" {
+			v, parseErr := strconv.ParseUint(rStr, 10, 64)
+			if parseErr != nil {
+				writeError(w, http.StatusBadRequest, "invalid rev parameter")
+				return
+			}
+			rev = v
+		}
 		var item state.Item
 		var err error
 
-		if stale {
+		if rev > 0 {
+			if ms, ok := rs.(mvccKVService); ok {
+				item, err = ms.GetAtRevision(key, rev)
+			} else {
+				writeError(w, http.StatusNotImplemented, "MVCC revision queries unsupported")
+				return
+			}
+		} else if stale {
 			item, err = rs.Get(key)
 		} else {
 			item, err = rs.ExecuteOrForwardLinearizableGet(key)
@@ -866,6 +910,42 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		})
 	})
 
+	mux.HandleFunc("/compact", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanAdmin() {
+			writeForbidden(w, r, "compact", r.URL.Path)
+			return
+		}
+		ms, ok := rs.(mvccKVService)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, "MVCC compaction unsupported")
+			return
+		}
+		var req struct {
+			Revision uint64 `json:"revision"`
+		}
+		if tooLarge, err := decodeBoundedJSON(w, r, &req); tooLarge {
+			writeCodedError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
+			return
+		} else if err != nil || req.Revision == 0 {
+			writeError(w, http.StatusBadRequest, "invalid JSON, revision > 0 required")
+			return
+		}
+		dropped, err := ms.CompactMVCC(req.Revision)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":             "compacted",
+			"compacted_revision": req.Revision,
+			"dropped_versions":   dropped,
+		})
+	})
+
 	mux.HandleFunc("/snapshot", func(w http.ResponseWriter, r *http.Request) {
 		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanAdmin() {
 			writeForbidden(w, r, "snapshot", r.URL.Path)
@@ -881,6 +961,15 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 	mux.HandleFunc("/backup", func(w http.ResponseWriter, r *http.Request) {
 		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanAdmin() {
 			writeForbidden(w, r, "backup", r.URL.Path)
+			return
+		}
+		type streamingBackupService interface {
+			WriteHotBackup(w io.Writer) error
+		}
+		if sb, ok := rs.(streamingBackupService); ok {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.WriteHeader(http.StatusOK)
+			_ = sb.WriteHotBackup(w)
 			return
 		}
 		ls, ok := rs.(leaseAndOpsService)

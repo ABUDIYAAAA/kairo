@@ -42,10 +42,12 @@ type Raft struct {
 	votedFor    int
 
 	// Log management with snapshot compaction offset (Raft §7)
-	entries       []storage.LogEntry // entries[0] is baseline sentinel (Index: snapshotIndex, Term: snapshotTerm)
-	snapshotIndex uint64
-	snapshotTerm  uint64
-	snapshotData  []byte
+	entries        []storage.LogEntry // entries[0] is baseline sentinel (Index: snapshotIndex, Term: snapshotTerm)
+	snapshotIndex  uint64
+	snapshotTerm   uint64
+	snapshotData   []byte
+	logReader      func(lo, hi uint64) ([]storage.LogEntry, error)
+	evictedThrough uint64 // committed+applied+persisted entries <= evictedThrough have Data=nil in RAM
 
 	// Volatile state on all servers
 	commitIndex uint64
@@ -102,6 +104,7 @@ type Raft struct {
 const (
 	maxAppendEntriesPerMsg = 512
 	maxInflightPerPeer     = 64
+	maxInMemPayloads       = 1024 // keep at most 1,024 recent committed entry payloads in Raft.entries RAM
 )
 
 type readWaiter struct {
@@ -125,6 +128,7 @@ type Config struct {
 	ElectionTimeout  int
 	HeartbeatTimeout int
 	PreVote          bool
+	LogReader        func(lo, hi uint64) ([]storage.LogEntry, error)
 }
 
 // NewRaft creates an initialized pure Raft state machine.
@@ -168,6 +172,7 @@ func NewRaft(c Config) *Raft {
 		snapshotIndex:      snapIdx,
 		snapshotTerm:       snapTerm,
 		snapshotData:       c.SnapshotData,
+		logReader:          c.LogReader,
 		commitIndex:        snapIdx,
 		lastApplied:        snapIdx,
 		nextIndex:          make(map[int]uint64),
@@ -1050,8 +1055,16 @@ func (r *Raft) sendAppendTo(peer int) {
 		if sliceEnd-sliceStart > maxAppendEntriesPerMsg {
 			sliceEnd = sliceStart + maxAppendEntriesPerMsg
 		}
-		entriesToSend = make([]storage.LogEntry, sliceEnd-sliceStart)
-		copy(entriesToSend, r.entries[sliceStart:sliceEnd])
+		if next <= r.evictedThrough && r.logReader != nil {
+			endIdx := r.snapshotIndex + sliceEnd
+			if diskEntries, err := r.logReader(next, endIdx); err == nil && len(diskEntries) > 0 {
+				entriesToSend = diskEntries
+			}
+		}
+		if entriesToSend == nil {
+			entriesToSend = make([]storage.LogEntry, sliceEnd-sliceStart)
+			copy(entriesToSend, r.entries[sliceStart:sliceEnd])
+		}
 
 		// Only optimistically advance nextIndex when peer is matched (replicate mode).
 		// While probing a diverging/recovering follower, keep nextIndex anchored so
@@ -1304,6 +1317,25 @@ func (r *Raft) Advance() {
 	r.leaseStartNano = 0
 	r.singleNodeLease = false
 	r.lastApplied = r.commitIndex
+
+	// Evict committed+applied+persisted entry payloads older than maxInMemPayloads from Raft.entries RAM
+	// so FileStorage's bounded LRU cache governs memory usage without duplicating payloads.
+	if r.logReader != nil && r.lastApplied > r.snapshotIndex+maxInMemPayloads {
+		safeCutoff := r.lastApplied - maxInMemPayloads
+		if safeCutoff > r.evictedThrough {
+			start := r.evictedThrough + 1
+			if start <= r.snapshotIndex {
+				start = r.snapshotIndex + 1
+			}
+			for idx := start; idx <= safeCutoff; idx++ {
+				pos := idx - r.snapshotIndex
+				if pos < uint64(len(r.entries)) {
+					r.entries[pos].Data = nil
+				}
+			}
+			r.evictedThrough = safeCutoff
+		}
+	}
 }
 
 func (r *Raft) ID() int {
