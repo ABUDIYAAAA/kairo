@@ -1,16 +1,25 @@
 import { type ResolvedConfig } from './config.js';
 import {
   AuthenticationError,
+  BadRequestError,
   ClientClosedError,
+  CompactedError,
   KairoError,
   KeyNotFoundError,
+  MaxWatchersLimitError,
   MemoryLimitExceededError,
   NoLeaderError,
   TimeoutError,
   VersionMismatchError,
 } from './errors.js';
 import { type HttpTransport, sleepWithSignal } from './transport.js';
-import { type KeyValue, type RequestOptions } from './types.js';
+import {
+  type KeyValue,
+  type RequestOptions,
+  type WatchEvent,
+  type WatchEventType,
+  type WatchOptions,
+} from './types.js';
 
 export const OP_GET = 1;
 export const OP_PUT = 2;
@@ -37,11 +46,22 @@ const SCAN_FLAG_STALE = 1 << 0;
 const PUT_FLAG_EXPECTED_VERSION = 1 << 0;
 const PUT_FLAG_CLIENT_ID = 1 << 1;
 const DELETE_FLAG_CLIENT_ID = 1 << 0;
+const WATCH_FLAG_PREFIX = 1 << 0;
+const WATCH_FLAG_PROGRESS = 1 << 1;
 const FRAME_HEADER_SIZE = 13;
 const MAX_CLIENT_FRAME_SIZE = 16 * 1024 * 1024; // 16 MB DoS bound
+export const MAX_KEY_BYTES = 65535; // uint16 wire length limit
+const MAX_HANDSHAKE_FIELD_BYTES = 1024;
+const CONNS_PER_ENDPOINT = 4;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+function assertMaxBytes(label: string, bytes: Uint8Array, max: number): void {
+  if (bytes.length > max) {
+    throw new BadRequestError(`kairo: ${label} exceeds maximum length of ${max} bytes`);
+  }
+}
 
 /** @internal */
 export class NotBinaryServerError extends Error {
@@ -54,6 +74,8 @@ export class NotBinaryServerError extends Error {
 export function encodeHandshake(user: string, pass: string): Uint8Array {
   const uBytes = textEncoder.encode(user);
   const pBytes = textEncoder.encode(pass);
+  assertMaxBytes('username', uBytes, MAX_HANDSHAKE_FIELD_BYTES);
+  assertMaxBytes('password', pBytes, MAX_HANDSHAKE_FIELD_BYTES);
   const buf = new Uint8Array(4 + 2 + uBytes.length + 2 + pBytes.length + 1);
   const view = new DataView(buf.buffer);
   buf[0] = 0x4b; // 'K'
@@ -84,6 +106,7 @@ export function encodeFrame(reqID: bigint, opCode: number, payload?: Uint8Array)
 
 export function encodeGetReq(key: string, stale: boolean): Uint8Array {
   const kBytes = textEncoder.encode(key);
+  assertMaxBytes('key', kBytes, MAX_KEY_BYTES);
   const buf = new Uint8Array(3 + kBytes.length);
   const view = new DataView(buf.buffer);
   buf[0] = stale ? GET_FLAG_STALE : 0;
@@ -95,15 +118,19 @@ export function encodeGetReq(key: string, stale: boolean): Uint8Array {
 export function encodePutReq(
   key: string,
   value: string,
-  expectedVersion?: number,
+  expectedVersion?: bigint | number,
   clientId?: string,
   seqNum?: bigint,
 ): Uint8Array {
   const kBytes = textEncoder.encode(key);
+  assertMaxBytes('key', kBytes, MAX_KEY_BYTES);
   const vBytes = textEncoder.encode(value);
   const hasExp = expectedVersion !== undefined;
   const hasClient = Boolean(clientId) && seqNum !== undefined && seqNum > 0n;
   const cBytes = hasClient ? textEncoder.encode(clientId) : null;
+  if (cBytes) {
+    assertMaxBytes('clientId', cBytes, MAX_KEY_BYTES);
+  }
   const size =
     1 +
     2 +
@@ -141,8 +168,12 @@ export function encodePutReq(
 
 export function encodeDeleteReq(key: string, clientId?: string, seqNum?: bigint): Uint8Array {
   const kBytes = textEncoder.encode(key);
+  assertMaxBytes('key', kBytes, MAX_KEY_BYTES);
   const hasClient = Boolean(clientId) && seqNum !== undefined && seqNum > 0n;
   const cBytes = hasClient ? textEncoder.encode(clientId) : null;
+  if (cBytes) {
+    assertMaxBytes('clientId', cBytes, MAX_KEY_BYTES);
+  }
   const size = 2 + kBytes.length + (hasClient && cBytes ? 1 + 2 + cBytes.length + 8 : 0);
   const buf = new Uint8Array(size);
   const view = new DataView(buf.buffer);
@@ -163,6 +194,7 @@ export function encodeDeleteReq(key: string, clientId?: string, seqNum?: bigint)
 
 export function encodeScanReq(prefix: string, stale = false): Uint8Array {
   const pBytes = textEncoder.encode(prefix);
+  assertMaxBytes('prefix', pBytes, MAX_KEY_BYTES);
   const buf = new Uint8Array(2 + pBytes.length + (stale ? 1 : 0));
   const view = new DataView(buf.buffer);
   view.setUint16(0, pBytes.length, true);
@@ -173,13 +205,95 @@ export function encodeScanReq(prefix: string, stale = false): Uint8Array {
   return buf;
 }
 
+export function encodeWatchReq(
+  key: string,
+  prefix: boolean,
+  progress: boolean,
+  sinceRev: bigint,
+): Uint8Array {
+  const kBytes = textEncoder.encode(key);
+  assertMaxBytes('key', kBytes, MAX_KEY_BYTES);
+  const buf = new Uint8Array(1 + 8 + 2 + kBytes.length);
+  const view = new DataView(buf.buffer);
+  let flags = 0;
+  if (prefix) flags |= WATCH_FLAG_PREFIX;
+  if (progress) flags |= WATCH_FLAG_PROGRESS;
+  buf[0] = flags;
+  view.setBigUint64(1, sinceRev, true);
+  view.setUint16(9, kBytes.length, true);
+  buf.set(kBytes, 11);
+  return buf;
+}
+
+export function encodeWatchID(watchId: bigint): Uint8Array {
+  const buf = new Uint8Array(8);
+  new DataView(buf.buffer).setBigUint64(0, watchId, true);
+  return buf;
+}
+
+export function decodeWatchID(payload: Uint8Array): bigint {
+  if (payload.length < 8) {
+    throw new KairoError('kairo: truncated binary watchID');
+  }
+  return new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getBigUint64(0, true);
+}
+
+function wireWatchEventType(code: number): WatchEventType {
+  switch (code) {
+    case 1:
+      return 'PUT';
+    case 2:
+      return 'DELETE';
+    case 3:
+      return 'PROGRESS';
+    default:
+      return 'ERROR';
+  }
+}
+
+export function decodeWatchEvent(payload: Uint8Array): { watchId: bigint; event: WatchEvent } {
+  if (payload.length < 35) {
+    throw new KairoError('kairo: truncated binary watch event');
+  }
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const watchId = view.getBigUint64(0, true);
+  const type = wireWatchEventType(payload[8]!);
+  const version = view.getBigUint64(9, true);
+  const modRevision = view.getBigUint64(17, true);
+  let pos = 25;
+  const kLen = view.getUint16(pos, true);
+  pos += 2;
+  if (pos + kLen + 4 > payload.length) {
+    throw new KairoError('kairo: truncated binary watch event key');
+  }
+  const key = textDecoder.decode(payload.subarray(pos, pos + kLen));
+  pos += kLen;
+  const vLen = view.getUint32(pos, true);
+  pos += 4;
+  if (pos + vLen + 4 > payload.length) {
+    throw new KairoError('kairo: truncated binary watch event value');
+  }
+  const value = textDecoder.decode(payload.subarray(pos, pos + vLen));
+  pos += vLen;
+  const prevLen = view.getUint32(pos, true);
+  pos += 4;
+  if (pos + prevLen > payload.length) {
+    throw new KairoError('kairo: truncated binary watch event prevValue');
+  }
+  const prevValue = textDecoder.decode(payload.subarray(pos, pos + prevLen));
+  const event: WatchEvent = { type, key, version, modRevision };
+  if (vLen > 0) event.value = value;
+  if (prevLen > 0) event.prevValue = prevValue;
+  return { watchId, event };
+}
+
 export function decodeItemResp(key: string, payload: Uint8Array): KeyValue {
   if (payload.length < 20) {
     throw new KairoError('kairo: truncated binary item response');
   }
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  const version = Number(view.getBigUint64(0, true));
-  const modRevision = Number(view.getBigUint64(8, true));
+  const version = view.getBigUint64(0, true);
+  const modRevision = view.getBigUint64(8, true);
   const vLen = view.getUint32(16, true);
   if (20 + vLen > payload.length) {
     throw new KairoError('kairo: truncated binary item value');
@@ -207,9 +321,9 @@ export function decodeScanResp(payload: Uint8Array): KeyValue[] {
     }
     const key = textDecoder.decode(payload.subarray(pos, pos + kLen));
     pos += kLen;
-    const version = Number(view.getBigUint64(pos, true));
+    const version = view.getBigUint64(pos, true);
     pos += 8;
-    const modRevision = Number(view.getBigUint64(pos, true));
+    const modRevision = view.getBigUint64(pos, true);
     pos += 8;
     const vLen = view.getUint32(pos, true);
     pos += 4;
@@ -293,7 +407,7 @@ export function decodeBinaryStatusError(
   key: string,
   status: number,
   payload: Uint8Array,
-  expectedVersion?: number,
+  expectedVersion?: bigint | number,
 ): Error {
   switch (status) {
     case STATUS_NOT_FOUND:
@@ -306,6 +420,10 @@ export function decodeBinaryStatusError(
       return new MemoryLimitExceededError();
     case STATUS_UNAUTHORIZED:
       return new AuthenticationError('kairo: authentication failed');
+    case STATUS_COMPACTED:
+      return new CompactedError();
+    case STATUS_MAX_WATCHERS:
+      return new MaxWatchersLimitError();
     default:
       return new KairoError(textDecoder.decode(payload) || `kairo: binary error status ${status}`);
   }
@@ -380,29 +498,110 @@ async function loadNodeTls(): Promise<TlsModule | null> {
   return cachedTlsMod;
 }
 
-function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
-  if (a.length === 0) return b;
-  const out = new Uint8Array(a.length + b.length);
-  out.set(a, 0);
-  out.set(b, a.length);
-  return out;
+/**
+ * O(N) chunked byte queue avoiding O(N^2) buffer concatenation on fragmented TCP streams.
+ * @internal
+ */
+export class ChunkQueue {
+  private chunks: Uint8Array[] = [];
+  private headIdx = 0;
+  private headOff = 0;
+  private buffered = 0;
+
+  get length(): number {
+    return this.buffered;
+  }
+
+  push(chunk: Uint8Array): void {
+    if (chunk.length === 0) return;
+    this.chunks.push(chunk);
+    this.buffered += chunk.length;
+  }
+
+  /** Reads 4 little-endian bytes at offset 0 without consuming. */
+  peekUint32LE(): number {
+    const first = this.chunks[this.headIdx]!;
+    if (first.length - this.headOff >= 4) {
+      return new DataView(first.buffer, first.byteOffset + this.headOff, 4).getUint32(0, true);
+    }
+    const tmp = new Uint8Array(4);
+    let copied = 0;
+    let idx = this.headIdx;
+    let off = this.headOff;
+    while (copied < 4) {
+      const c = this.chunks[idx]!;
+      const avail = c.length - off;
+      const take = Math.min(4 - copied, avail);
+      tmp.set(c.subarray(off, off + take), copied);
+      copied += take;
+      idx++;
+      off = 0;
+    }
+    return new DataView(tmp.buffer).getUint32(0, true);
+  }
+
+  /** Consumes exactly n bytes into a contiguous Uint8Array. */
+  consume(n: number): Uint8Array {
+    if (n === 0) return new Uint8Array(0);
+    const first = this.chunks[this.headIdx]!;
+    const firstAvail = first.length - this.headOff;
+    if (firstAvail >= n) {
+      const slice = first.slice(this.headOff, this.headOff + n);
+      this.headOff += n;
+      this.buffered -= n;
+      if (this.headOff === first.length) {
+        this.headIdx++;
+        this.headOff = 0;
+        this.compact();
+      }
+      return slice;
+    }
+
+    const out = new Uint8Array(n);
+    let written = 0;
+    while (written < n) {
+      const c = this.chunks[this.headIdx]!;
+      const avail = c.length - this.headOff;
+      const take = Math.min(n - written, avail);
+      out.set(c.subarray(this.headOff, this.headOff + take), written);
+      written += take;
+      this.headOff += take;
+      if (this.headOff === c.length) {
+        this.headIdx++;
+        this.headOff = 0;
+      }
+    }
+    this.buffered -= n;
+    this.compact();
+    return out;
+  }
+
+  private compact(): void {
+    if (this.headIdx > 64 || (this.headIdx > 0 && this.headIdx >= this.chunks.length)) {
+      this.chunks = this.chunks.slice(this.headIdx);
+      this.headIdx = 0;
+    }
+  }
 }
 
-class BinaryConn {
+export class BinaryConn {
   private readonly socket: NetSocket;
   private readonly pending = new Map<bigint, PendingCall>();
+  private readonly watches = new Map<bigint, (ev: WatchEvent | null) => void>();
   private seq = 0n;
-  private buf: Uint8Array = new Uint8Array(0);
+  private readonly queue = new ChunkQueue();
   private closed = false;
   private corked = false;
 
   constructor(socket: NetSocket, initialRemainder: Uint8Array) {
     this.socket = socket;
-    this.buf = initialRemainder;
+    if (initialRemainder.length > 0) {
+      this.queue.push(initialRemainder);
+    }
     socket.on('data', (chunk) => this.onData(chunk));
     socket.on('error', (err) => this.closeWithError(err));
     socket.on('close', () => this.closeWithError(new KairoError('kairo: binary connection closed', { code: 'NETWORK_ERROR' })));
-    if (this.buf.length > 0) {
+    if (this.queue.length > 0) {
       this.drainFrames();
     }
   }
@@ -411,15 +610,26 @@ class BinaryConn {
     return this.closed;
   }
 
+  registerWatch(watchId: bigint, cb: (ev: WatchEvent | null) => void): void {
+    if (this.closed) {
+      cb(null);
+      return;
+    }
+    this.watches.set(watchId, cb);
+  }
+
+  unregisterWatch(watchId: bigint): void {
+    this.watches.delete(watchId);
+  }
+
   private onData(chunk: Uint8Array): void {
-    this.buf = concatBytes(this.buf, chunk);
+    this.queue.push(chunk);
     this.drainFrames();
   }
 
   private drainFrames(): void {
-    while (this.buf.length >= FRAME_HEADER_SIZE) {
-      const view = new DataView(this.buf.buffer, this.buf.byteOffset, this.buf.byteLength);
-      const pLen = view.getUint32(0, true);
+    while (this.queue.length >= FRAME_HEADER_SIZE) {
+      const pLen = this.queue.peekUint32LE();
       if (pLen > MAX_CLIENT_FRAME_SIZE) {
         this.closeWithError(
           new KairoError('kairo: binary frame payload exceeds maximum allowed size', {
@@ -429,13 +639,27 @@ class BinaryConn {
         return;
       }
       const total = FRAME_HEADER_SIZE + pLen;
-      if (this.buf.length < total) {
+      if (this.queue.length < total) {
         return;
       }
+      const frame = this.queue.consume(total);
+      const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
       const reqID = view.getBigUint64(4, true);
-      const status = this.buf[12]!;
-      const payload = this.buf.slice(FRAME_HEADER_SIZE, total);
-      this.buf = this.buf.subarray(total);
+      const status = frame[12]!;
+      const payload = frame.subarray(FRAME_HEADER_SIZE);
+
+      if (status === STATUS_WATCH_EVENT && reqID === 0n) {
+        try {
+          const { watchId, event } = decodeWatchEvent(payload);
+          const cb = this.watches.get(watchId);
+          if (cb) {
+            cb(event);
+          }
+        } catch {
+          // Ignore malformed server push frame
+        }
+        continue;
+      }
 
       const entry = this.pending.get(reqID);
       if (entry) {
@@ -523,6 +747,10 @@ class BinaryConn {
       }
       entry.reject(err);
     }
+    for (const [wid, cb] of this.watches) {
+      this.watches.delete(wid);
+      cb(null);
+    }
   }
 
   close(): void {
@@ -592,12 +820,14 @@ async function dialBinaryConn(
       socket.write(encodeHandshake(user, pass));
     });
 
+    const queue = new ChunkQueue();
     const onHandshakeData = (chunk: Uint8Array) => {
       if (settled) return;
-      buf = concatBytes(buf, chunk);
-      if (buf.length < 5) return;
+      queue.push(chunk);
+      if (queue.length < 5) return;
 
-      const status = buf[0]!;
+      const hdr = queue.consume(5);
+      const status = hdr[0]!;
       if (status === STATUS_UNAUTHORIZED) {
         fail(new AuthenticationError('kairo: authentication failed'));
         return;
@@ -609,7 +839,7 @@ async function dialBinaryConn(
 
       settled = true;
       clearTimeout(timer);
-      const remainder = buf.subarray(5);
+      const remainder = queue.consume(queue.length);
       // Hand socket over to BinaryConn (note: socket.on('data') below only runs once settled)
       resolve(new BinaryConn(socket, remainder));
     };
@@ -623,19 +853,26 @@ interface ParsedTarget {
   port: number;
   useTls: boolean;
   key: string;
+  cooldownUntil: number;
+}
+
+interface EndpointPoolSlot {
+  slots: Array<BinaryConn | null>;
+  dialing: Array<Promise<BinaryConn> | null>;
+  rr: number;
 }
 
 /**
  * Multiplexed KRP1 binary TCP (optionally TLS 1.3) transport for Node.js runtimes.
- * Transparently falls back to HttpTransport if the target server does not speak KRP1.
+ * Uses 4 pooled connections per endpoint + circuit-breaker cooldown, and transparently
+ * falls back to HttpTransport if the target server does not speak KRP1.
  * @internal
  */
 export class BinaryTransport {
   private readonly config: ResolvedConfig;
   private readonly httpTransport: HttpTransport;
   private readonly targets: ParsedTarget[];
-  private readonly conns = new Map<string, BinaryConn>();
-  private readonly dialing = new Map<string, Promise<BinaryConn>>();
+  private readonly pools = new Map<string, EndpointPoolSlot>();
   private rrIdx = 0;
   private unsupported = false;
   private closed = false;
@@ -654,7 +891,13 @@ export class BinaryTransport {
         }
         const useTls = u.protocol === 'https:';
         const port = u.port ? Number(u.port) : useTls ? 443 : 80;
-        this.targets.push({ host: u.hostname, port, useTls, key: `${u.hostname}:${port}` });
+        this.targets.push({
+          host: u.hostname,
+          port,
+          useTls,
+          key: `${u.hostname}:${port}`,
+          cooldownUntil: 0,
+        });
       } catch {
         this.unsupported = true;
         break;
@@ -672,18 +915,37 @@ export class BinaryTransport {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    for (const conn of this.conns.values()) {
-      conn.close();
+    for (const pool of this.pools.values()) {
+      for (const conn of pool.slots) {
+        conn?.close();
+      }
     }
-    this.conns.clear();
+    this.pools.clear();
+  }
+
+  private getPool(key: string): EndpointPoolSlot {
+    let pool = this.pools.get(key);
+    if (!pool) {
+      pool = {
+        slots: new Array<BinaryConn | null>(CONNS_PER_ENDPOINT).fill(null),
+        dialing: new Array<Promise<BinaryConn> | null>(CONNS_PER_ENDPOINT).fill(null),
+        rr: 0,
+      };
+      this.pools.set(key, pool);
+    }
+    return pool;
   }
 
   private async getConn(target: ParsedTarget, timeoutMs: number): Promise<BinaryConn> {
-    const existing = this.conns.get(target.key);
+    const pool = this.getPool(target.key);
+    const slotIdx = pool.rr % CONNS_PER_ENDPOINT;
+    pool.rr = (pool.rr + 1) % CONNS_PER_ENDPOINT;
+
+    const existing = pool.slots[slotIdx];
     if (existing && !existing.isClosed()) {
       return existing;
     }
-    const inFlight = this.dialing.get(target.key);
+    const inFlight = pool.dialing[slotIdx];
     if (inFlight) {
       return inFlight;
     }
@@ -698,21 +960,157 @@ export class BinaryTransport {
       timeoutMs,
     )
       .then((conn) => {
-        this.dialing.delete(target.key);
+        pool.dialing[slotIdx] = null;
         if (this.closed) {
           conn.close();
           throw new ClientClosedError();
         }
-        this.conns.set(target.key, conn);
+        pool.slots[slotIdx] = conn;
+        target.cooldownUntil = 0;
         return conn;
       })
       .catch((err) => {
-        this.dialing.delete(target.key);
+        pool.dialing[slotIdx] = null;
         throw err;
       });
 
-    this.dialing.set(target.key, promise);
+    pool.dialing[slotIdx] = promise;
     return promise;
+  }
+
+  private evictConn(targetKey: string, conn: BinaryConn): void {
+    const pool = this.pools.get(targetKey);
+    if (!pool) return;
+    for (let i = 0; i < pool.slots.length; i++) {
+      if (pool.slots[i] === conn) {
+        pool.slots[i] = null;
+      }
+    }
+    conn.close();
+  }
+
+  private pickTarget(startIdx: number, offset: number): ParsedTarget {
+    const n = this.targets.length;
+    const now = Date.now();
+    for (let i = 0; i < n; i++) {
+      const cand = this.targets[(startIdx + offset + i) % n]!;
+      if (cand.cooldownUntil <= now) {
+        return cand;
+      }
+    }
+    return this.targets[(startIdx + offset) % n]!;
+  }
+
+  private markTargetFailed(target: ParsedTarget): void {
+    if (this.targets.length > 1 && this.config.endpointCooldownMs > 0) {
+      target.cooldownUntil = Date.now() + this.config.endpointCooldownMs;
+      this.httpTransport.stats.endpointsCooledDown += 1;
+    }
+  }
+
+  /**
+   * Opens a multiplexed KRP1 binary watch stream on a healthy endpoint.
+   * Throws `NotBinaryServerError` if the target does not speak KRP1.
+   */
+  async openWatch(
+    key: string,
+    options: WatchOptions,
+    sinceRev: bigint,
+    signal?: AbortSignal,
+  ): Promise<{ conn: BinaryConn; watchId: bigint; nextEvent: () => Promise<WatchEvent | null> }> {
+    if (this.closed) {
+      throw new ClientClosedError();
+    }
+    if (this.unsupported) {
+      throw new NotBinaryServerError();
+    }
+
+    const reqPayload = encodeWatchReq(
+      key,
+      Boolean(options.prefix),
+      Boolean(options.progressNotify),
+      sinceRev,
+    );
+    const timeoutMs = this.config.requestTimeoutMs;
+    const n = this.targets.length;
+    const startIdx = this.rrIdx;
+    let lastErr: unknown;
+
+    for (let attempt = 0; attempt < n; attempt++) {
+      const target = this.pickTarget(startIdx, attempt);
+      let conn: BinaryConn;
+      try {
+        conn = await this.getConn(target, timeoutMs);
+      } catch (err) {
+        if (err instanceof NotBinaryServerError) {
+          this.unsupported = true;
+          throw err;
+        }
+        if (err instanceof AuthenticationError || err instanceof ClientClosedError) {
+          throw err;
+        }
+        this.markTargetFailed(target);
+        lastErr = err;
+        continue;
+      }
+
+      const eventQueue: Array<WatchEvent | null> = [];
+      let waiter: ((ev: WatchEvent | null) => void) | null = null;
+      const pushEvent = (ev: WatchEvent | null) => {
+        if (waiter) {
+          const fn = waiter;
+          waiter = null;
+          fn(ev);
+        } else {
+          eventQueue.push(ev);
+        }
+      };
+
+      try {
+        const res = await conn.call(OP_WATCH, reqPayload, timeoutMs, signal);
+        if (res.status === STATUS_COMPACTED) {
+          throw new CompactedError();
+        }
+        if (res.status === STATUS_MAX_WATCHERS) {
+          this.markTargetFailed(target);
+          lastErr = new MaxWatchersLimitError();
+          continue;
+        }
+        if (res.status !== STATUS_OK) {
+          throw decodeBinaryStatusError(key, res.status, res.payload);
+        }
+        const watchId = decodeWatchID(res.payload);
+        conn.registerWatch(watchId, pushEvent);
+        return {
+          conn,
+          watchId,
+          nextEvent: () => {
+            if (eventQueue.length > 0) {
+              return Promise.resolve(eventQueue.shift()!);
+            }
+            return new Promise<WatchEvent | null>((resolve) => {
+              waiter = resolve;
+            });
+          },
+        };
+      } catch (err) {
+        if (
+          err instanceof CompactedError ||
+          err instanceof AuthenticationError ||
+          err instanceof ClientClosedError
+        ) {
+          throw err;
+        }
+        this.evictConn(target.key, conn);
+        this.markTargetFailed(target);
+        lastErr = err;
+      }
+    }
+
+    if (lastErr instanceof Error) {
+      throw lastErr;
+    }
+    throw new NoLeaderError();
   }
 
   async do(
@@ -750,7 +1148,7 @@ export class BinaryTransport {
         });
       }
 
-      const target = this.targets[(startIdx + attempt) % n]!;
+      const target = this.pickTarget(startIdx, attempt);
       let conn: BinaryConn;
       try {
         conn = await this.getConn(target, timeoutMs);
@@ -765,6 +1163,7 @@ export class BinaryTransport {
           this.httpTransport.stats.finalFailures += 1;
           throw err;
         }
+        this.markTargetFailed(target);
         this.rrIdx = (this.rrIdx + 1) % n;
         this.httpTransport.stats.absorbedFailures += 1;
         this.httpTransport.stats.networkDropErrors += 1;
@@ -788,7 +1187,13 @@ export class BinaryTransport {
               const port = Number(parts[parts.length - 1]);
               const host = parts.slice(0, -1).join(':');
               if (host && Number.isInteger(port) && port > 0) {
-                this.targets.push({ host, port, useTls: target.useTls, key: redir.addr });
+                this.targets.push({
+                  host,
+                  port,
+                  useTls: target.useTls,
+                  key: redir.addr,
+                  cooldownUntil: 0,
+                });
                 this.rrIdx = this.targets.length - 1;
               } else {
                 this.rrIdx = (this.rrIdx + 1) % n;
@@ -810,10 +1215,8 @@ export class BinaryTransport {
         }
         return res;
       } catch (err) {
-        if (this.conns.get(target.key) === conn) {
-          this.conns.delete(target.key);
-          conn.close();
-        }
+        this.evictConn(target.key, conn);
+        this.markTargetFailed(target);
         if (err instanceof ClientClosedError || options?.signal?.aborted) {
           this.httpTransport.stats.finalFailures += 1;
           throw err;

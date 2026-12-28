@@ -60,9 +60,9 @@ export class KeyNotFoundError extends KairoError {
  */
 export class VersionMismatchError extends KairoError {
   readonly key?: string;
-  readonly expectedVersion?: number;
+  readonly expectedVersion?: bigint | number;
 
-  constructor(key?: string, expectedVersion?: number, message?: string) {
+  constructor(key?: string, expectedVersion?: bigint | number, message?: string) {
     super(message ?? 'kairo: version mismatch', {
       code: 'VERSION_MISMATCH',
       statusCode: 409,

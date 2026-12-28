@@ -42,6 +42,9 @@ var (
 	// ErrMemoryLimitExceeded indicates that a write mutation was rejected because
 	// the cluster reached its configured memory capacity limit (HTTP 507 Insufficient Storage).
 	ErrMemoryLimitExceeded = errors.New("kairo: memory limit exceeded: quota exhausted")
+
+	// ErrKeyTooLarge indicates that a key or prefix exceeds the 65535-byte wire protocol limit.
+	ErrKeyTooLarge = errors.New("kairo: key exceeds maximum length of 65535 bytes")
 )
 
 // KeyValue represents a versioned key-value record stored in Kairo.

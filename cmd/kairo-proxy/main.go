@@ -56,6 +56,7 @@ func main() {
 	pollIntervalFlag := flag.Duration("poll-interval", 0, "Interval between cluster topology probes (default: 1s or KAIRO_PROXY_POLL_INTERVAL)")
 	authUserFlag := flag.String("auth-user", "", "Optional username for client authentication (default: KAIRO_AUTH_USER)")
 	authPasswordFlag := flag.String("auth-password", "", "Optional password for client authentication (default: KAIRO_AUTH_PASSWORD)")
+	authDirFlag := flag.String("auth-dir", "", "Optional directory to persist auth.json (omit for stateless HA proxy)")
 	logLevelFlag := flag.String("log-level", "", "Logging level: debug, info, warn, error")
 	logFormatFlag := flag.String("log-format", "", "Logging format: text, json")
 	tlsCertFlag := flag.String("tls-cert", "", "Path to proxy TLS certificate PEM file (defaults to KAIRO_TLS_CERT)")
@@ -165,19 +166,30 @@ func main() {
 		authPassword = env
 	}
 
-	proxyDataDir := os.Getenv("KAIRO_PROXY_DATA_DIR")
+	proxyDataDir := *authDirFlag
 	if proxyDataDir == "" {
-		if fi, err := os.Stat("/data"); err == nil && fi.IsDir() {
-			proxyDataDir = "/data"
-		} else {
-			proxyDataDir = "data/proxy"
-		}
+		proxyDataDir = os.Getenv("KAIRO_PROXY_DATA_DIR")
 	}
 
-	authMgr, err := auth.InitOrLoadCredentials(proxyDataDir, authUser, authPassword)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to initialize auth credentials for proxy: %v\n", err)
-		os.Exit(1)
+	var authMgr *auth.Manager
+	var err error
+	if proxyDataDir != "" {
+		authMgr, err = auth.InitOrLoadCredentials(proxyDataDir, authUser, authPassword)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to initialize auth credentials for proxy: %v\n", err)
+			os.Exit(1)
+		}
+	} else {
+		// Stateless-by-default HA proxy: no persistent volume required.
+		if authUser == "" {
+			authUser = auth.DefaultUsername
+		}
+		if authPassword == "" {
+			fmt.Fprintf(os.Stderr, "KAIRO_AUTH_PASSWORD (or -auth-password) is required for stateless proxy mode\n")
+			os.Exit(1)
+		}
+		authMgr = auth.NewStaticManager(authUser, authPassword)
+		slog.Info("proxy running in stateless auth mode (no persistent volume required)", slog.String("user", authUser))
 	}
 
 	tlsCert := *tlsCertFlag

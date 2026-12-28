@@ -6,10 +6,10 @@ export interface KeyValue {
   key: string;
   /** String payload associated with the key. */
   value: string;
-  /** Per-key mutation counter (starts at 1 and increments monotonically on every mutation). */
-  version: number;
-  /** Global monotonic Raft state machine revision at the time of modification. */
-  modRevision: number;
+  /** Per-key mutation counter (lossless 64-bit unsigned integer). */
+  version: bigint;
+  /** Global monotonic Raft state machine revision at the time of modification (lossless 64-bit). */
+  modRevision: bigint;
 }
 
 /**
@@ -18,8 +18,8 @@ export interface KeyValue {
 export interface JsonKeyValue<T> {
   key: string;
   value: T;
-  version: number;
-  modRevision: number;
+  version: bigint;
+  modRevision: bigint;
 }
 
 /**
@@ -35,8 +35,8 @@ export interface WatchEvent {
   key: string;
   value?: string;
   prevValue?: string;
-  version: number;
-  modRevision: number;
+  version: bigint;
+  modRevision: bigint;
 }
 
 /**
@@ -180,7 +180,7 @@ export interface WatchOptions {
   /** Watch all keys starting with `key` as a prefix. Default: `false`. */
   prefix?: boolean;
   /** Replay historical mutations committed strictly after this global revision. */
-  sinceRevision?: number;
+  sinceRevision?: bigint | number;
   /** Deliver periodic `PROGRESS` events advancing the known cluster revision. Default: `false`. */
   progressNotify?: boolean;
   /**
@@ -276,8 +276,8 @@ export function mapKeyValue(wire: WireKeyValue): KeyValue {
   return {
     key: wire.key,
     value: wire.value,
-    version: wire.version,
-    modRevision: wire.mod_revision,
+    version: BigInt(wire.version ?? 0),
+    modRevision: BigInt(wire.mod_revision ?? 0),
   };
 }
 
@@ -286,8 +286,8 @@ export function mapWatchEvent(wire: WireWatchEvent): WatchEvent {
   const ev: WatchEvent = {
     type: wire.type,
     key: wire.key ?? '',
-    version: wire.version ?? 0,
-    modRevision: wire.mod_revision ?? 0,
+    version: BigInt(wire.version ?? 0),
+    modRevision: BigInt(wire.mod_revision ?? 0),
   };
   if (wire.value !== undefined) {
     ev.value = wire.value;

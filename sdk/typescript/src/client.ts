@@ -223,11 +223,15 @@ export class KairoClient implements Disposable {
    */
   async compareAndSwap(
     key: string,
-    expectedVersion: number,
+    expectedVersion: bigint | number,
     newValue: string,
     options?: RequestOptions,
   ): Promise<KeyValue> {
-    if (!Number.isInteger(expectedVersion) || expectedVersion < 0) {
+    if (
+      (typeof expectedVersion === 'number' &&
+        (!Number.isInteger(expectedVersion) || expectedVersion < 0)) ||
+      (typeof expectedVersion === 'bigint' && expectedVersion < 0n)
+    ) {
       throw new BadRequestError('kairo: expectedVersion must be a non-negative integer');
     }
     return this.putInternal(key, newValue, expectedVersion, options);
@@ -281,7 +285,7 @@ export class KairoClient implements Disposable {
    * Writes multiple key-value items in a single multiplexed KRP1 `OpBatch` frame (falling back to HTTP if needed).
    */
   async batchPut(
-    items: Array<{ key: string; value: string; expectedVersion?: number }>,
+    items: Array<{ key: string; value: string; expectedVersion?: bigint | number }>,
     options?: RequestOptions,
   ): Promise<KeyValue[]> {
     if (items.length === 0) {
@@ -535,7 +539,7 @@ export class KairoClient implements Disposable {
     if (this.transport.isClosed()) {
       throw new ClientClosedError();
     }
-    return new WatchStream(this.transport, this, key, options);
+    return new WatchStream(this.transport, this, key, options, this.binaryTransport);
   }
 
   /**
@@ -560,7 +564,7 @@ export class KairoClient implements Disposable {
   private async putInternal(
     key: string,
     value: string,
-    expectedVersion?: number,
+    expectedVersion?: bigint | number,
     options?: RequestOptions,
   ): Promise<KeyValue> {
     if (!key) {
@@ -589,7 +593,7 @@ export class KairoClient implements Disposable {
 
     const payload: Record<string, unknown> = { key, value };
     if (expectedVersion !== undefined) {
-      payload.expected_version = expectedVersion;
+      payload.expected_version = Number(expectedVersion);
     }
 
     const res = await this.transport.request(

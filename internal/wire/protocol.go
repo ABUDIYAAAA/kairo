@@ -61,12 +61,22 @@ const (
 	MaxClientFrameSize   = 16 << 20 // 16 MB upper bound per KRP1 frame to prevent OOM DoS
 	MaxBatchSize         = 1000     // max sub-operations in a single OpBatch frame
 	MaxHandshakeFieldLen = 1024     // max username or password length in KRP1 handshake
+	MaxKeyBytes          = 65535    // max key/prefix/clientID byte length (uint16 wire limit)
 )
 
 var (
 	ErrFrameTooLarge = errors.New("wire: frame payload exceeds MaxClientFrameSize")
 	ErrBatchTooLarge = errors.New("wire: batch sub-operation count exceeds MaxBatchSize")
+	ErrKeyTooLarge   = errors.New("wire: key or prefix exceeds maximum length of 65535 bytes")
 )
+
+// ValidateKeyLen returns ErrKeyTooLarge if key exceeds the 65535-byte uint16 wire length limit.
+func ValidateKeyLen(key string) error {
+	if len(key) > MaxKeyBytes {
+		return ErrKeyTooLarge
+	}
+	return nil
+}
 
 const maxPooledBufSize = 64 * 1024
 

@@ -20,6 +20,12 @@ import {
   type WatchOptions,
   type WireWatchEvent,
 } from './types.js';
+import {
+  type BinaryTransport,
+  encodeWatchID,
+  NotBinaryServerError,
+  OP_UNWATCH,
+} from './wire.js';
 
 /** @internal */
 export interface WatchResyncProvider {
@@ -36,6 +42,7 @@ export interface WatchResyncProvider {
  */
 export class WatchStream implements AsyncIterable<WatchEvent>, AsyncDisposable {
   private readonly transport: HttpTransport;
+  private readonly binaryTransport: BinaryTransport | null;
   private readonly resyncProvider: WatchResyncProvider;
   private readonly key: string;
   private readonly options: WatchOptions;
@@ -49,11 +56,13 @@ export class WatchStream implements AsyncIterable<WatchEvent>, AsyncDisposable {
     resyncProvider: WatchResyncProvider,
     key: string,
     options: WatchOptions = {},
+    binaryTransport: BinaryTransport | null = null,
   ) {
     if (!key) {
       throw new BadRequestError('kairo: watch key cannot be empty');
     }
     this.transport = transport;
+    this.binaryTransport = binaryTransport;
     this.resyncProvider = resyncProvider;
     this.key = key;
     this.options = options;
@@ -88,9 +97,98 @@ export class WatchStream implements AsyncIterable<WatchEvent>, AsyncDisposable {
       this.transport.closeSignal,
     ]);
 
-    let lastSeenRev = this.options.sinceRevision ?? 0;
+    let lastSeenRev: bigint =
+      this.options.sinceRevision !== undefined ? BigInt(this.options.sinceRevision) : 0n;
 
     try {
+      // Prefer multiplexed KRP1 binary watch when available; fall back to HTTP SSE on NotBinaryServerError.
+      if (this.binaryTransport?.isAvailable()) {
+        let fallbackToHttp = false;
+        while (!signal.aborted) {
+          let opened: Awaited<ReturnType<BinaryTransport['openWatch']>>;
+          try {
+            opened = await this.binaryTransport.openWatch(this.key, this.options, lastSeenRev, signal);
+          } catch (err) {
+            if (signal.aborted) return;
+            if (err instanceof NotBinaryServerError) {
+              fallbackToHttp = true;
+              break;
+            }
+            if (err instanceof CompactedError) {
+              if (this.options.autoResync) {
+                const resynced = await this.performResync(signal, lastSeenRev);
+                lastSeenRev = resynced.lastSeenRev;
+                for (const ev of resynced.events) {
+                  if (signal.aborted) return;
+                  yield ev;
+                }
+                continue;
+              }
+              throw err;
+            }
+            if (err instanceof AuthenticationError) {
+              throw err;
+            }
+            await this.safeSleep(200, signal);
+            continue;
+          }
+
+          const { conn, watchId, nextEvent } = opened;
+          let termErr: Error | null = null;
+          const onAbort = () => {
+            conn.unregisterWatch(watchId);
+            void conn.call(OP_UNWATCH, encodeWatchID(watchId), 500).catch(() => {});
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+
+          try {
+            while (!signal.aborted) {
+              const ev = await nextEvent();
+              if (ev === null || signal.aborted) {
+                break;
+              }
+              if (ev.type === 'PROGRESS') {
+                if (ev.modRevision > lastSeenRev) lastSeenRev = ev.modRevision;
+                if (!this.options.progressNotify) continue;
+              } else if (ev.type === 'ERROR') {
+                const msg = (ev.value ?? '').toLowerCase();
+                termErr = msg.includes('compacted')
+                  ? new CompactedError()
+                  : new SlowConsumerError();
+                break;
+              } else if (ev.modRevision > lastSeenRev) {
+                lastSeenRev = ev.modRevision;
+              }
+              yield ev;
+            }
+          } finally {
+            signal.removeEventListener('abort', onAbort);
+            conn.unregisterWatch(watchId);
+            if (!conn.isClosed()) {
+              void conn.call(OP_UNWATCH, encodeWatchID(watchId), 500).catch(() => {});
+            }
+          }
+
+          if (signal.aborted) return;
+          if (termErr) {
+            if (this.options.autoResync) {
+              const resynced = await this.performResync(signal, lastSeenRev);
+              lastSeenRev = resynced.lastSeenRev;
+              for (const ev of resynced.events) {
+                if (signal.aborted) return;
+                yield ev;
+              }
+              continue;
+            }
+            throw termErr;
+          }
+          await this.safeSleep(100, signal);
+        }
+        if (!fallbackToHttp) {
+          return;
+        }
+      }
+
       while (!signal.aborted) {
         const picked = this.transport.pool.pick();
         if (!picked) {
@@ -245,8 +343,8 @@ export class WatchStream implements AsyncIterable<WatchEvent>, AsyncDisposable {
 
   private async performResync(
     signal: AbortSignal,
-    currentRev: number,
-  ): Promise<{ events: WatchEvent[]; lastSeenRev: number }> {
+    currentRev: bigint,
+  ): Promise<{ events: WatchEvent[]; lastSeenRev: bigint }> {
     let lastSeenRev = currentRev;
     const events: WatchEvent[] = [];
 

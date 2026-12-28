@@ -46,12 +46,22 @@ func decodeBinaryKV(key string, status byte, payload []byte) (*KeyValue, error) 
 	}
 }
 
+func validateKey(key string) error {
+	if key == "" {
+		return errors.New("kairo: key cannot be empty")
+	}
+	if len(key) > wire.MaxKeyBytes {
+		return ErrKeyTooLarge
+	}
+	return nil
+}
+
 // Get retrieves the current value and metadata for the specified key.
 // By default, Get performs a strictly linearizable read confirmed by a quorum of nodes
 // via Raft §8 ReadIndex. Use WithStale(true) to read directly from local node memory.
 func (c *Client) Get(ctx context.Context, key string, opts ...GetOption) (*KeyValue, error) {
-	if key == "" {
-		return nil, errors.New("kairo: key cannot be empty")
+	if err := validateKey(key); err != nil {
+		return nil, err
 	}
 
 	var options GetOptions
@@ -109,6 +119,9 @@ func (c *Client) Get(ctx context.Context, key string, opts ...GetOption) (*KeyVa
 func (c *Client) PrefixScan(ctx context.Context, prefix string, opts ...GetOption) ([]KeyValue, error) {
 	if prefix == "" {
 		return nil, errors.New("kairo: prefix cannot be empty")
+	}
+	if len(prefix) > wire.MaxKeyBytes {
+		return nil, ErrKeyTooLarge
 	}
 
 	var options GetOptions
@@ -185,8 +198,8 @@ func (c *Client) CompareAndSwap(ctx context.Context, key string, expectedVersion
 }
 
 func (c *Client) putInternal(ctx context.Context, key, value string, expectedVersion *uint64) (*KeyValue, error) {
-	if key == "" {
-		return nil, errors.New("kairo: key cannot be empty")
+	if err := validateKey(key); err != nil {
+		return nil, err
 	}
 
 	seqNum := c.writeSeq.Add(1)
@@ -246,8 +259,8 @@ func (c *Client) putInternal(ctx context.Context, key, value string, expectedVer
 
 // Delete removes the specified key from Kairo and returns its last known KeyValue metadata.
 func (c *Client) Delete(ctx context.Context, key string) (*KeyValue, error) {
-	if key == "" {
-		return nil, errors.New("kairo: key cannot be empty")
+	if err := validateKey(key); err != nil {
+		return nil, err
 	}
 
 	seqNum := c.writeSeq.Add(1)
@@ -396,8 +409,8 @@ func (c *Client) BatchGet(ctx context.Context, keys []string, opts ...GetOption)
 	if c.useBinary() {
 		reqs := make([]wire.BatchSubReq, len(keys))
 		for i, k := range keys {
-			if k == "" {
-				return nil, errors.New("kairo: key cannot be empty")
+			if err := validateKey(k); err != nil {
+				return nil, err
 			}
 			reqs[i] = wire.BatchSubReq{
 				OpCode:  wire.OpGet,
@@ -456,8 +469,8 @@ func (c *Client) BatchPut(ctx context.Context, items []BatchPutItem) ([]*KeyValu
 	if c.useBinary() {
 		reqs := make([]wire.BatchSubReq, len(items))
 		for i, it := range items {
-			if it.Key == "" {
-				return nil, errors.New("kairo: key cannot be empty")
+			if err := validateKey(it.Key); err != nil {
+				return nil, err
 			}
 			reqs[i] = wire.BatchSubReq{
 				OpCode:  wire.OpPut,

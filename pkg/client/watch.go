@@ -27,6 +27,11 @@ import (
 //   - Prefix Matching: Pass WithPrefix(true) to watch all keys matching a prefix.
 func (c *Client) Watch(ctx context.Context, key string, opts ...WatchOption) <-chan WatchResponse {
 	ch := make(chan WatchResponse, 128)
+	if len(key) > wire.MaxKeyBytes {
+		ch <- WatchResponse{Err: ErrKeyTooLarge}
+		close(ch)
+		return ch
+	}
 
 	var options WatchOptions
 	for _, opt := range opts {
@@ -103,7 +108,7 @@ func (c *Client) runBinaryWatchStream(
 
 		// Consume binary watch events until disconnect, cancellation, or error
 		streamBroken := false
-		slowConsumer := false
+		var watchTermErr error
 		for !streamBroken {
 			select {
 			case <-streamCtx.Done():
@@ -131,7 +136,11 @@ func (c *Client) runBinaryWatchStream(
 						continue
 					}
 				} else if ev.Type == WatchError {
-					slowConsumer = true
+					if strings.Contains(strings.ToLower(ev.Value), "compacted") {
+						watchTermErr = ErrCompacted
+					} else {
+						watchTermErr = ErrSlowConsumer
+					}
 					streamBroken = true
 					break
 				} else if ev.ModRevision > *lastSeenRev {
@@ -149,7 +158,7 @@ func (c *Client) runBinaryWatchStream(
 		}
 
 		bc.unregisterWatch(wid)
-		if slowConsumer {
+		if watchTermErr != nil {
 			if opts.AutoResync {
 				if resyncErr := c.resyncWatch(streamCtx, key, opts, ch, lastSeenRev); resyncErr != nil {
 					select {
@@ -161,7 +170,7 @@ func (c *Client) runBinaryWatchStream(
 				continue
 			}
 			select {
-			case ch <- WatchResponse{Err: ErrSlowConsumer}:
+			case ch <- WatchResponse{Err: watchTermErr}:
 			case <-streamCtx.Done():
 			}
 			return false

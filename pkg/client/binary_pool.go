@@ -295,6 +295,15 @@ func (bc *binConn) call(ctx context.Context, opCode byte, payload []byte, timeou
 	select {
 	case bc.writeCh <- binOutFrame{reqID: reqID, opCode: opCode, payload: payload}:
 	case <-bc.done:
+		sh.mu.Lock()
+		_, stillPending := sh.pending[reqID]
+		if stillPending {
+			delete(sh.pending, reqID)
+		}
+		sh.mu.Unlock()
+		if stillPending {
+			respChanPool.Put(ch)
+		}
 		return 0, nil, ErrClientClosed
 	case <-ctx.Done():
 		sh.mu.Lock()

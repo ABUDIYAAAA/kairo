@@ -104,7 +104,7 @@ describe.skipIf(!existsSync(KAIRO_BIN))('KairoClient KRP1 Binary Protocol (live 
       // 1. PUT + GET + stale GET
       const putRes = await cli.put('bin/k1', 'hello-krp1');
       expect(putRes.value).toBe('hello-krp1');
-      expect(putRes.version).toBe(1);
+      expect(putRes.version).toBe(1n);
 
       const getRes = await cli.get('bin/k1');
       expect(getRes.value).toBe('hello-krp1');
@@ -113,9 +113,9 @@ describe.skipIf(!existsSync(KAIRO_BIN))('KairoClient KRP1 Binary Protocol (live 
       expect(staleRes.value).toBe('hello-krp1');
 
       // 2. CAS success & conflict
-      const casOk = await cli.compareAndSwap('bin/k1', 1, 'v2');
-      expect(casOk.version).toBe(2);
-      await expect(cli.compareAndSwap('bin/k1', 1, 'v3')).rejects.toThrow(VersionMismatchError);
+      const casOk = await cli.compareAndSwap('bin/k1', 1n, 'v2');
+      expect(casOk.version).toBe(2n);
+      await expect(cli.compareAndSwap('bin/k1', 1n, 'v3')).rejects.toThrow(VersionMismatchError);
 
       // 3. OpBatch: batchPut + batchGet (including missing key -> null)
       const batchWritten = await cli.batchPut([
@@ -144,6 +144,21 @@ describe.skipIf(!existsSync(KAIRO_BIN))('KairoClient KRP1 Binary Protocol (live 
       // 6. Delete + 404
       await cli.delete('bin/k1');
       await expect(cli.get('bin/k1')).rejects.toThrow(KeyNotFoundError);
+
+      // 7. Multiplexed KRP1 binary watch (no HTTP SSE)
+      const stream = cli.watch('bin/watch/', { prefix: true });
+      const iter = stream[Symbol.asyncIterator]();
+      // Give OP_WATCH a brief moment to register before triggering a write
+      const nextEvPromise = iter.next();
+      await new Promise((r) => setTimeout(r, 50));
+      await cli.put('bin/watch/item1', 'watched-val');
+      const evRes = await nextEvPromise;
+      expect(evRes.done).toBe(false);
+      expect(evRes.value?.type).toBe('PUT');
+      expect(evRes.value?.key).toBe('bin/watch/item1');
+      expect(evRes.value?.value).toBe('watched-val');
+      expect(typeof evRes.value?.modRevision).toBe('bigint');
+      stream.close();
     } finally {
       cli.close();
     }

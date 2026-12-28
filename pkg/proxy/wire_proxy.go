@@ -284,10 +284,24 @@ func (p *upstreamConnPool) closeAll() {
 }
 
 type proxiedWatch struct {
-	node      *Node
-	uc        *upstreamWireConn
-	upWatchID uint64
+	mu         sync.Mutex
+	node       *Node
+	uc         *upstreamWireConn
+	upWatchID  uint64
+	key        string
+	prefix     bool
+	progress   bool
+	lastModRev atomic.Uint64
+	closed     atomic.Bool
 }
+
+type clientSink struct {
+	writeCh  chan wireOutFrame
+	connDone chan struct{}
+	closeFn  func()
+}
+
+const slowClientWriteTimeout = 2 * time.Second
 
 // WireProxy is a zero-decode multiplexed KRP1 binary proxy that routes client frames
 // to backend Kairo nodes using ClusterTracker's lock-free topology snapshot.
@@ -389,17 +403,26 @@ func (wp *WireProxy) ServeConn(conn net.Conn) {
 	wp.serveConn(conn)
 }
 
-func (wp *WireProxy) deliverReply(writeCh chan wireOutFrame, connDone chan struct{}, f wireOutFrame) {
+func (wp *WireProxy) deliverReply(sink *clientSink, f wireOutFrame) {
 	select {
-	case writeCh <- f:
-	case <-connDone:
+	case sink.writeCh <- f:
+		return
+	case <-sink.connDone:
+		return
 	default:
-		go func() {
-			select {
-			case writeCh <- f:
-			case <-connDone:
-			}
-		}()
+	}
+
+	// Bounded backpressure: wait up to slowClientWriteTimeout for the slow client to drain,
+	// then disconnect cleanly rather than spawning unbounded goroutines.
+	timer := time.NewTimer(slowClientWriteTimeout)
+	defer timer.Stop()
+	select {
+	case sink.writeCh <- f:
+	case <-sink.connDone:
+	case <-timer.C:
+		if sink.closeFn != nil {
+			sink.closeFn()
+		}
 	}
 }
 
@@ -412,6 +435,9 @@ func (wp *WireProxy) pickNode(opCode byte, payload []byte) (*Node, bool) {
 		}
 		return wp.tracker.PickForLinearRead(), false
 	case wire.OpScanPrefix:
+		if _, stale, err := wire.DecodeScanReqWithStale(payload); err == nil && stale {
+			return wp.tracker.PickForStaleRead(), false
+		}
 		return wp.tracker.PickForLinearRead(), false
 	case wire.OpPut, wire.OpDelete, wire.OpBatch:
 		return wp.tracker.Leader(), true
@@ -490,16 +516,39 @@ func (wp *WireProxy) serveConn(c net.Conn) {
 		}
 	}()
 
+	var closeOnce sync.Once
+	sink := &clientSink{
+		writeCh:  writeCh,
+		connDone: connDone,
+		closeFn: func() {
+			closeOnce.Do(func() {
+				_ = c.Close()
+			})
+		},
+	}
+
 	var (
 		watchSeq  atomic.Uint64
 		watchesMu sync.Mutex
 		watches   = make(map[uint64]*proxiedWatch)
 	)
 
-	cleanupWatch := func(cid uint64, pw *proxiedWatch) {
-		pw.uc.unregisterWatch(pw.upWatchID)
-		pw.node.ActiveWatches.Add(-1)
-		_ = pw.uc.sendAsync(wire.OpUnwatch, wire.EncodeWatchID(pw.upWatchID), nil)
+	cleanupWatch := func(_ uint64, pw *proxiedWatch) {
+		pw.closed.Store(true)
+		pw.mu.Lock()
+		uc := pw.uc
+		node := pw.node
+		upID := pw.upWatchID
+		pw.uc = nil
+		pw.node = nil
+		pw.mu.Unlock()
+		if uc != nil {
+			uc.unregisterWatch(upID)
+			_ = uc.sendAsync(wire.OpUnwatch, wire.EncodeWatchID(upID), nil)
+		}
+		if node != nil {
+			node.ActiveWatches.Add(-1)
+		}
 	}
 
 	for {
@@ -509,19 +558,19 @@ func (wp *WireProxy) serveConn(c net.Conn) {
 		}
 
 		if opCode == wire.OpPing {
-			wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: wire.StatusOK})
+			wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: wire.StatusOK})
 			continue
 		}
 
 		if opCode == wire.OpWatch {
-			go wp.proxyWatch(writeCh, connDone, reqID, payload, &watchSeq, &watchesMu, watches)
+			go wp.proxyWatch(sink, reqID, payload, &watchSeq, &watchesMu, watches)
 			continue
 		}
 
 		if opCode == wire.OpUnwatch {
 			cid, decErr := wire.DecodeWatchID(payload)
 			if decErr != nil {
-				wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: wire.StatusError, payload: []byte(decErr.Error())})
+				wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: wire.StatusError, payload: []byte(decErr.Error())})
 				continue
 			}
 			watchesMu.Lock()
@@ -533,13 +582,13 @@ func (wp *WireProxy) serveConn(c net.Conn) {
 			if ok {
 				cleanupWatch(cid, pw)
 			}
-			wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: wire.StatusOK})
+			wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: wire.StatusOK})
 			continue
 		}
 
 		node, isMutation := wp.pickNode(opCode, payload)
 		if node == nil {
-			go wp.forwardWithDialOrFailover(writeCh, connDone, reqID, opCode, payload, nil, isMutation)
+			go wp.forwardWithDialOrFailover(sink, reqID, opCode, payload, nil, isMutation)
 			continue
 		}
 
@@ -547,23 +596,23 @@ func (wp *WireProxy) serveConn(c net.Conn) {
 		pool := wp.getPool(node.URL.Host)
 		uc := pool.getFast()
 		if uc == nil {
-			go wp.forwardWithDialOrFailover(writeCh, connDone, reqID, opCode, payload, node, isMutation)
+			go wp.forwardWithDialOrFailover(sink, reqID, opCode, payload, node, isMutation)
 			continue
 		}
 
 		sent := uc.sendAsync(opCode, payload, func(st byte, respPayload []byte, sendErr error) {
 			if sendErr == nil && st != wire.StatusNotLeader {
-				wp.deliverReply(writeCh, connDone, wireOutFrame{
+				wp.deliverReply(sink, wireOutFrame{
 					reqID:   reqID,
 					status:  st,
 					payload: respPayload,
 				})
 				return
 			}
-			go wp.retryFailover(writeCh, connDone, reqID, opCode, payload, node.GetID(), respPayload, isMutation)
+			go wp.retryFailover(sink, reqID, opCode, payload, node.GetID(), respPayload, isMutation)
 		})
 		if !sent {
-			go wp.forwardWithDialOrFailover(writeCh, connDone, reqID, opCode, payload, node, isMutation)
+			go wp.forwardWithDialOrFailover(sink, reqID, opCode, payload, node, isMutation)
 		}
 	}
 
@@ -578,25 +627,190 @@ func (wp *WireProxy) serveConn(c net.Conn) {
 	writerWG.Wait()
 }
 
+func (wp *WireProxy) attachUpstreamWatch(
+	sink *clientSink,
+	clientWatchID uint64,
+	pw *proxiedWatch,
+	node *Node,
+	uc *upstreamWireConn,
+	upWatchID uint64,
+	watchesMu *sync.Mutex,
+	watches map[uint64]*proxiedWatch,
+) {
+	uc.registerWatch(upWatchID, func(evPayload []byte, closed bool) {
+		if closed {
+			if pw.closed.Load() {
+				return
+			}
+			pw.mu.Lock()
+			if pw.node == node {
+				node.ActiveWatches.Add(-1)
+				pw.node = nil
+				pw.uc = nil
+			}
+			pw.mu.Unlock()
+			// Transparently fail over to another healthy node using lastModRev instead of dropping the client's watch.
+			go wp.failoverWatch(sink, clientWatchID, pw, node.GetID(), watchesMu, watches)
+			return
+		}
+		if wev, decErr := wire.DecodeWatchEvent(evPayload); decErr == nil {
+			for {
+				cur := pw.lastModRev.Load()
+				if wev.ModRevision <= cur || pw.lastModRev.CompareAndSwap(cur, wev.ModRevision) {
+					break
+				}
+			}
+		}
+		// Rewrite the leading 8-byte watchID from upstream ID to client ID
+		rewritten := make([]byte, len(evPayload))
+		copy(rewritten, evPayload)
+		binary.LittleEndian.PutUint64(rewritten[:8], clientWatchID)
+		wp.deliverReply(sink, wireOutFrame{reqID: 0, status: wire.StatusWatchEvent, payload: rewritten})
+	})
+}
+
+func (wp *WireProxy) failoverWatch(
+	sink *clientSink,
+	clientWatchID uint64,
+	pw *proxiedWatch,
+	failedNodeID int,
+	watchesMu *sync.Mutex,
+	watches map[uint64]*proxiedWatch,
+) {
+	const maxWatchFailoverAttempts = 5
+	for attempt := 0; attempt < maxWatchFailoverAttempts; attempt++ {
+		select {
+		case <-sink.connDone:
+			return
+		default:
+		}
+		if pw.closed.Load() {
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		wp.tracker.Refresh(ctx)
+		cancel()
+
+		node := wp.tracker.PickForWatch()
+		if node != nil && node.GetID() == failedNodeID {
+			if leader := wp.tracker.Leader(); leader != nil && leader.GetID() != failedNodeID {
+				node = leader
+			}
+		}
+		if node == nil {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+
+		pool := wp.getPool(node.URL.Host)
+		uc, err := pool.getOrDial(wp.user, wp.pass, wp.dialTimeout, wp.upstreamTLS)
+		if err != nil {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+
+		resubPayload := wire.EncodeWatchReq(pw.key, pw.prefix, pw.progress, pw.lastModRev.Load())
+		respCh := make(chan struct {
+			st      byte
+			payload []byte
+			err     error
+		}, 1)
+		if !uc.sendAsync(wire.OpWatch, resubPayload, func(st byte, p []byte, e error) {
+			respCh <- struct {
+				st      byte
+				payload []byte
+				err     error
+			}{st: st, payload: p, err: e}
+		}) {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+
+		select {
+		case <-sink.connDone:
+			return
+		case res := <-respCh:
+			if res.err != nil {
+				time.Sleep(100 * time.Millisecond)
+				continue
+			}
+			if res.st == wire.StatusCompacted {
+				watchesMu.Lock()
+				delete(watches, clientWatchID)
+				watchesMu.Unlock()
+				pw.closed.Store(true)
+				errPayload := wire.EncodeWatchEvent(wire.WireWatchEvent{
+					WatchID:   clientWatchID,
+					EventType: wire.WatchEventError,
+					Value:     "requested revision has been compacted",
+				})
+				wp.deliverReply(sink, wireOutFrame{reqID: 0, status: wire.StatusWatchEvent, payload: errPayload})
+				return
+			}
+			if res.st != wire.StatusOK {
+				time.Sleep(100 * time.Millisecond)
+				continue
+			}
+			upWatchID, decErr := wire.DecodeWatchID(res.payload)
+			if decErr != nil {
+				time.Sleep(100 * time.Millisecond)
+				continue
+			}
+
+			if pw.closed.Load() {
+				_ = uc.sendAsync(wire.OpUnwatch, wire.EncodeWatchID(upWatchID), nil)
+				return
+			}
+			pw.mu.Lock()
+			pw.node = node
+			pw.uc = uc
+			pw.upWatchID = upWatchID
+			node.ActiveWatches.Add(1)
+			pw.mu.Unlock()
+
+			wp.attachUpstreamWatch(sink, clientWatchID, pw, node, uc, upWatchID, watchesMu, watches)
+			return
+		}
+	}
+
+	// All failover attempts exhausted: notify client and clean up.
+	watchesMu.Lock()
+	delete(watches, clientWatchID)
+	watchesMu.Unlock()
+	pw.closed.Store(true)
+	errPayload := wire.EncodeWatchEvent(wire.WireWatchEvent{
+		WatchID:   clientWatchID,
+		EventType: wire.WatchEventError,
+		Value:     "upstream watch failed after failover attempts",
+	})
+	wp.deliverReply(sink, wireOutFrame{reqID: 0, status: wire.StatusWatchEvent, payload: errPayload})
+}
+
 func (wp *WireProxy) proxyWatch(
-	writeCh chan wireOutFrame,
-	connDone chan struct{},
+	sink *clientSink,
 	reqID uint64,
 	payload []byte,
 	watchSeq *atomic.Uint64,
 	watchesMu *sync.Mutex,
 	watches map[uint64]*proxiedWatch,
 ) {
+	wKey, wPrefix, wProgress, wSinceRev, decReqErr := wire.DecodeWatchReq(payload)
+	if decReqErr != nil {
+		wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: wire.StatusError, payload: []byte(decReqErr.Error())})
+		return
+	}
+
 	node := wp.tracker.PickForWatch()
 	if node == nil {
-		wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: wire.StatusNotLeader})
+		wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: wire.StatusNotLeader})
 		return
 	}
 	node.TotalRequests.Add(1)
 	pool := wp.getPool(node.URL.Host)
 	uc, err := pool.getOrDial(wp.user, wp.pass, wp.dialTimeout, wp.upstreamTLS)
 	if err != nil {
-		wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: wire.StatusError, payload: []byte(err.Error())})
+		wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: wire.StatusError, payload: []byte(err.Error())})
 		return
 	}
 
@@ -615,32 +829,41 @@ func (wp *WireProxy) proxyWatch(
 		}{st: st, payload: p, err: e}
 	})
 	if !sent {
-		wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: wire.StatusError, payload: []byte("upstream watch send failed")})
+		wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: wire.StatusError, payload: []byte("upstream watch send failed")})
 		return
 	}
 
 	select {
-	case <-connDone:
+	case <-sink.connDone:
 		return
 	case res := <-respCh:
 		if res.err != nil {
-			wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: wire.StatusError, payload: []byte(res.err.Error())})
+			wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: wire.StatusError, payload: []byte(res.err.Error())})
 			return
 		}
 		if res.st != wire.StatusOK {
-			wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: res.st, payload: res.payload})
+			wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: res.st, payload: res.payload})
 			return
 		}
 		upWatchID, decErr := wire.DecodeWatchID(res.payload)
 		if decErr != nil {
-			wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: wire.StatusError, payload: []byte(decErr.Error())})
+			wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: wire.StatusError, payload: []byte(decErr.Error())})
 			return
 		}
 
-		pw := &proxiedWatch{node: node, uc: uc, upWatchID: upWatchID}
+		pw := &proxiedWatch{
+			node:      node,
+			uc:        uc,
+			upWatchID: upWatchID,
+			key:       wKey,
+			prefix:    wPrefix,
+			progress:  wProgress,
+		}
+		pw.lastModRev.Store(wSinceRev)
+
 		watchesMu.Lock()
 		select {
-		case <-connDone:
+		case <-sink.connDone:
 			watchesMu.Unlock()
 			_ = uc.sendAsync(wire.OpUnwatch, wire.EncodeWatchID(upWatchID), nil)
 			return
@@ -650,35 +873,13 @@ func (wp *WireProxy) proxyWatch(
 		}
 		watchesMu.Unlock()
 
-		uc.registerWatch(upWatchID, func(evPayload []byte, closed bool) {
-			if closed {
-				watchesMu.Lock()
-				if _, exists := watches[clientWatchID]; exists {
-					delete(watches, clientWatchID)
-					node.ActiveWatches.Add(-1)
-				}
-				watchesMu.Unlock()
-				errPayload := wire.EncodeWatchEvent(wire.WireWatchEvent{
-					WatchID:   clientWatchID,
-					EventType: wire.WatchEventError,
-				})
-				wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: 0, status: wire.StatusWatchEvent, payload: errPayload})
-				return
-			}
-			// Rewrite the leading 8-byte watchID from upstream ID to client ID
-			rewritten := make([]byte, len(evPayload))
-			copy(rewritten, evPayload)
-			binary.LittleEndian.PutUint64(rewritten[:8], clientWatchID)
-			wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: 0, status: wire.StatusWatchEvent, payload: rewritten})
-		})
-
-		wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: wire.StatusOK, payload: wire.EncodeWatchID(clientWatchID)})
+		wp.attachUpstreamWatch(sink, clientWatchID, pw, node, uc, upWatchID, watchesMu, watches)
+		wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: wire.StatusOK, payload: wire.EncodeWatchID(clientWatchID)})
 	}
 }
 
 func (wp *WireProxy) forwardWithDialOrFailover(
-	writeCh chan wireOutFrame,
-	connDone chan struct{},
+	sink *clientSink,
 	reqID uint64,
 	opCode byte,
 	payload []byte,
@@ -691,7 +892,7 @@ func (wp *WireProxy) forwardWithDialOrFailover(
 		cancel()
 		node, _ = wp.pickNode(opCode, payload)
 		if node == nil {
-			wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: wire.StatusNotLeader})
+			wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: wire.StatusNotLeader})
 			return
 		}
 		node.TotalRequests.Add(1)
@@ -700,25 +901,24 @@ func (wp *WireProxy) forwardWithDialOrFailover(
 	pool := wp.getPool(node.URL.Host)
 	uc, err := pool.getOrDial(wp.user, wp.pass, wp.dialTimeout, wp.upstreamTLS)
 	if err != nil {
-		wp.retryFailover(writeCh, connDone, reqID, opCode, payload, node.GetID(), nil, isMutation)
+		wp.retryFailover(sink, reqID, opCode, payload, node.GetID(), nil, isMutation)
 		return
 	}
 
 	sent := uc.sendAsync(opCode, payload, func(st byte, respPayload []byte, sendErr error) {
 		if sendErr == nil && st != wire.StatusNotLeader {
-			wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: st, payload: respPayload})
+			wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: st, payload: respPayload})
 			return
 		}
-		go wp.retryFailover(writeCh, connDone, reqID, opCode, payload, node.GetID(), respPayload, isMutation)
+		go wp.retryFailover(sink, reqID, opCode, payload, node.GetID(), respPayload, isMutation)
 	})
 	if !sent {
-		wp.retryFailover(writeCh, connDone, reqID, opCode, payload, node.GetID(), nil, isMutation)
+		wp.retryFailover(sink, reqID, opCode, payload, node.GetID(), nil, isMutation)
 	}
 }
 
 func (wp *WireProxy) retryFailover(
-	writeCh chan wireOutFrame,
-	connDone chan struct{},
+	sink *clientSink,
 	reqID uint64,
 	opCode byte,
 	payload []byte,
@@ -727,7 +927,7 @@ func (wp *WireProxy) retryFailover(
 	isMutation bool,
 ) {
 	select {
-	case <-connDone:
+	case <-sink.connDone:
 		return
 	default:
 	}
@@ -755,7 +955,7 @@ func (wp *WireProxy) retryFailover(
 		}
 	}
 	if target == nil {
-		wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: wire.StatusNotLeader})
+		wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: wire.StatusNotLeader})
 		return
 	}
 
@@ -769,19 +969,19 @@ func (wp *WireProxy) retryFailover(
 	pool := wp.getPool(target.URL.Host)
 	uc, err := pool.getOrDial(wp.user, wp.pass, wp.dialTimeout, wp.upstreamTLS)
 	if err != nil {
-		wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: wire.StatusNotLeader})
+		wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: wire.StatusNotLeader})
 		return
 	}
 
 	sent := uc.sendAsync(opCode, payload, func(st byte, respPayload []byte, sendErr error) {
 		if sendErr != nil {
-			wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: wire.StatusNotLeader})
+			wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: wire.StatusNotLeader})
 			return
 		}
-		wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: st, payload: respPayload})
+		wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: st, payload: respPayload})
 	})
 	if !sent {
-		wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: wire.StatusNotLeader})
+		wp.deliverReply(sink, wireOutFrame{reqID: reqID, status: wire.StatusNotLeader})
 	}
 }
 
