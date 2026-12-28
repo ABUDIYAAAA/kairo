@@ -19,6 +19,7 @@ var (
 	ErrNodeExists         = errors.New("raft: node already exists in cluster")
 	ErrNodeNotFound       = errors.New("raft: node not found")
 	ErrLearnerNotCaughtUp = errors.New("raft: learner is not caught up yet")
+	ErrTransferringLeader = errors.New("raft: leadership transfer in progress")
 )
 
 // Raft is a pure, deterministic finite state machine implementing the Raft protocol.
@@ -50,11 +51,12 @@ type Raft struct {
 	lastApplied uint64
 
 	// Volatile state on leaders
-	nextIndex  map[int]uint64
-	matchIndex map[int]uint64
-	inflight   map[int]int  // Pipelined in-flight AppendEntries count per peer
-	probing    map[int]bool // True while probing a peer's matchIndex (disables optimistic pipelining)
-	votes      map[int]bool
+	nextIndex      map[int]uint64
+	matchIndex     map[int]uint64
+	inflight       map[int]int  // Pipelined in-flight AppendEntries count per peer
+	probing        map[int]bool // True while probing a peer's matchIndex (disables optimistic pipelining)
+	votes          map[int]bool
+	leadTransferee int // Non-zero while transferring leadership to target voter (Raft §3.10)
 
 	// Batching & pipelining state
 	deferBroadcast   bool
@@ -394,9 +396,8 @@ func (r *Raft) Step(m Message) error {
 	// Leader stickiness / lease protection (Ongaro Thesis §9.6):
 	// Reject MsgVote BEFORE updating currentTerm or stepping down if we are the active
 	// leader or have heard from a valid leader within minElectionTimeout.
-	// This prevents a partitioned node with a higher term from disrupting the leader
-	// or breaking leader-lease linearizability.
-	if m.Type == MsgVote && (r.role == state.Leader || (r.lead != storage.NoVote && r.electionElapsed < r.minElectionTimeout)) {
+	// Exception: m.Force == true (Raft §3.10 MsgTimeoutNow leadership transfer).
+	if m.Type == MsgVote && !m.Force && (r.role == state.Leader || (r.lead != storage.NoVote && r.electionElapsed < r.minElectionTimeout)) {
 		r.send(Message{To: m.From, From: r.id, Type: MsgVoteResp, Term: r.currentTerm, Reject: true, ReqID: m.ReqID})
 		return nil
 	}
@@ -435,6 +436,9 @@ func (r *Raft) Step(m Message) error {
 		// Client proposal (Raft §5.3)
 		if r.role != state.Leader {
 			return ErrNotLeader
+		}
+		if r.leadTransferee != 0 {
+			return ErrTransferringLeader
 		}
 		if len(m.Entries) > 0 {
 			for _, entry := range m.Entries {
@@ -495,10 +499,8 @@ func (r *Raft) Step(m Message) error {
 		}
 
 	case MsgVote:
-		// Leader stickiness check (Ongaro Thesis §9.6):
-		// If we are the leader, or if we have heard from a leader within minElectionTimeout,
-		// ignore/reject the vote request to preserve the active leader.
-		if r.role == state.Leader || (r.lead != storage.NoVote && r.electionElapsed < r.minElectionTimeout) {
+		// Leader stickiness check (Ongaro Thesis §9.6), bypassed on MsgTimeoutNow Force votes:
+		if !m.Force && (r.role == state.Leader || (r.lead != storage.NoVote && r.electionElapsed < r.minElectionTimeout)) {
 			r.send(Message{To: m.From, From: r.id, Type: MsgVoteResp, Term: r.currentTerm, Reject: true, ReqID: m.ReqID})
 			return nil
 		}
@@ -737,6 +739,11 @@ func (r *Raft) Step(m Message) error {
 				if r.nextIndex[m.From] <= r.lastIndex() {
 					r.sendAppendTo(m.From)
 				}
+
+				// Complete pending Raft §3.10 leadership transfer once target is caught up
+				if r.leadTransferee == m.From && r.matchIndex[m.From] >= r.lastIndex() {
+					r.send(Message{To: m.From, From: r.id, Type: MsgTimeoutNow, Term: r.currentTerm})
+				}
 			}
 
 			// Re-evaluate quorum lease start AFTER maybeCommit so committing the leader's
@@ -852,6 +859,38 @@ func (r *Raft) Step(m Message) error {
 			r.nextIndex[m.From] = r.snapshotIndex + 1
 			r.maybeCommit()
 		}
+
+	case MsgTransferLeader:
+		// Graceful leadership transfer (Raft §3.10)
+		if r.role != state.Leader {
+			return ErrNotLeader
+		}
+		target := m.From
+		if target == 0 {
+			// Auto-select the voter with the highest matchIndex
+			var bestMatch uint64
+			for _, v := range r.VoterPeers() {
+				if target == 0 || r.matchIndex[v] >= bestMatch {
+					target = v
+					bestMatch = r.matchIndex[v]
+				}
+			}
+		}
+		if target == 0 || target == r.id || !r.voters[target] {
+			return ErrNodeNotFound
+		}
+		r.leadTransferee = target
+		if r.matchIndex[target] >= r.lastIndex() {
+			r.send(Message{To: target, From: r.id, Type: MsgTimeoutNow, Term: r.currentTerm})
+		} else {
+			r.sendAppendTo(target)
+		}
+
+	case MsgTimeoutNow:
+		// Immediate forced election bypassing Pre-Vote and leader stickiness (Raft §3.10)
+		if r.isVoter(r.id) && r.role != state.Leader {
+			r.campaignElectionWithForce(true)
+		}
 	}
 
 	return nil
@@ -921,6 +960,10 @@ func (r *Raft) campaignPreVote() {
 }
 
 func (r *Raft) campaignElection() {
+	r.campaignElectionWithForce(false)
+}
+
+func (r *Raft) campaignElectionWithForce(force bool) {
 	r.becomeCandidate()
 	voterPeers := r.VoterPeers()
 	if len(voterPeers) == 0 {
@@ -937,6 +980,7 @@ func (r *Raft) campaignElection() {
 			Term:    r.currentTerm,
 			LogTerm: lastTerm,
 			Index:   lastIdx,
+			Force:   force,
 		})
 	}
 }
@@ -1048,6 +1092,7 @@ func (r *Raft) becomeFollower(term uint64, lead int) {
 	r.currentTerm = term
 	r.votedFor = storage.NoVote
 	r.lead = lead
+	r.leadTransferee = 0
 	r.unstableHardState = &storage.HardState{CurrentTerm: r.currentTerm, VotedFor: r.votedFor}
 	r.resetReadBatch()
 	clear(r.leaseAckAt)
@@ -1089,6 +1134,7 @@ func (r *Raft) quorumLeaseStart() int64 {
 func (r *Raft) becomeLeader() {
 	r.role = state.Leader
 	r.lead = r.id
+	r.leadTransferee = 0
 
 	lastIdx := r.lastIndex()
 	for _, peer := range r.AllPeers() {

@@ -29,6 +29,10 @@ const (
 	// ReadIndex protocol messages (Raft §8, Ongaro §6.4)
 	MsgReadIndex
 	MsgReadIndexResp
+
+	// Graceful leadership transfer messages (Raft §3.10)
+	MsgTransferLeader
+	MsgTimeoutNow
 )
 
 func (t MessageType) String() string {
@@ -59,6 +63,10 @@ func (t MessageType) String() string {
 		return "MsgReadIndex"
 	case MsgReadIndexResp:
 		return "MsgReadIndexResp"
+	case MsgTransferLeader:
+		return "MsgTransferLeader"
+	case MsgTimeoutNow:
+		return "MsgTimeoutNow"
 	default:
 		return fmt.Sprintf("MessageType(%d)", t)
 	}
@@ -83,7 +91,8 @@ type Message struct {
 	Commit   uint64             `json:"commit"`
 	Snapshot *Snapshot          `json:"snapshot,omitempty"`
 	Reject   bool               `json:"reject"`
-	ReqID    uint64             `json:"-"` // Local RPC correlation ID echoed onto response messages
+	Force    bool               `json:"force,omitempty"` // Bypasses leader stickiness (Raft §3.10 MsgTimeoutNow)
+	ReqID    uint64             `json:"-"`               // Local RPC correlation ID echoed onto response messages
 	SentAt   int64              `json:"-"` // Local monotonic send timestamp (ns) for Leader Lease validation
 }
 

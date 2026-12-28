@@ -56,6 +56,15 @@ type linearizableScanKVService interface {
 	ExecuteOrForwardLinearizableScanPrefix(prefix string) (map[string]state.Item, uint64, error)
 }
 
+type leaseAndOpsService interface {
+	ExecuteOrForwardPutWithOptions(clientID string, seqNum uint64, key, value string, expectedVersion *uint64, ttlMs int64, leaseID uint64) (state.Item, error)
+	ExecuteOrForwardLeaseGrant(ttlMs int64) (state.LeaseInfo, error)
+	ExecuteOrForwardLeaseKeepAlive(leaseID uint64) (state.LeaseInfo, error)
+	ExecuteOrForwardLeaseRevoke(leaseID uint64) error
+	ExecuteOrForwardTransferLeader(targetID int) error
+	HotBackup() ([]byte, error)
+}
+
 // KVService defines the narrow KV and watch surface required by HTTP endpoints.
 type KVService interface {
 	Get(key string) (state.Item, error)
@@ -368,6 +377,8 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			Key             string  `json:"key"`
 			Value           string  `json:"value"`
 			ExpectedVersion *uint64 `json:"expected_version,omitempty"`
+			TTLMs           int64   `json:"ttl_ms,omitempty"`
+			LeaseID         uint64  `json:"lease_id,omitempty"`
 		}
 		if tooLarge, err := decodeBoundedJSON(w, r, &req); tooLarge {
 			writeCodedError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
@@ -389,7 +400,14 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			item state.Item
 			err  error
 		)
-		if clientID != "" && seqNum > 0 {
+		if (req.TTLMs > 0 || req.LeaseID > 0) {
+			if ls, ok := rs.(leaseAndOpsService); ok {
+				item, err = ls.ExecuteOrForwardPutWithOptions(clientID, seqNum, req.Key, req.Value, req.ExpectedVersion, req.TTLMs, req.LeaseID)
+			} else {
+				writeError(w, http.StatusNotImplemented, "TTL/lease unsupported")
+				return
+			}
+		} else if clientID != "" && seqNum > 0 {
 			if db, ok := rs.(clientDedupKVService); ok {
 				item, err = db.ExecuteOrForwardPutWithClient(clientID, seqNum, req.Key, req.Value, req.ExpectedVersion)
 			} else {
@@ -471,6 +489,151 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	})
+
+	mux.HandleFunc("/backup", func(w http.ResponseWriter, r *http.Request) {
+		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanAdmin() {
+			writeForbidden(w, r, "backup", r.URL.Path)
+			return
+		}
+		ls, ok := rs.(leaseAndOpsService)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, "hot backup unsupported")
+			return
+		}
+		raw, err := ls.HotBackup()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+	})
+
+	mux.HandleFunc("/lease/grant", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		var req struct {
+			TTLMs int64 `json:"ttl_ms"`
+		}
+		if tooLarge, err := decodeBoundedJSON(w, r, &req); tooLarge {
+			writeCodedError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
+			return
+		} else if err != nil || req.TTLMs <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid JSON, ttl_ms > 0 required")
+			return
+		}
+		ls, ok := rs.(leaseAndOpsService)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, "leases unsupported")
+			return
+		}
+		info, err := ls.ExecuteOrForwardLeaseGrant(req.TTLMs)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, info)
+	})
+
+	mux.HandleFunc("/lease/keepalive", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		var req struct {
+			LeaseID uint64 `json:"lease_id"`
+		}
+		if tooLarge, err := decodeBoundedJSON(w, r, &req); tooLarge {
+			writeCodedError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
+			return
+		} else if err != nil || req.LeaseID == 0 {
+			writeError(w, http.StatusBadRequest, "invalid JSON, lease_id required")
+			return
+		}
+		ls, ok := rs.(leaseAndOpsService)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, "leases unsupported")
+			return
+		}
+		info, err := ls.ExecuteOrForwardLeaseKeepAlive(req.LeaseID)
+		if err != nil {
+			if errors.Is(err, state.ErrLeaseNotFound) {
+				writeCodedError(w, http.StatusNotFound, "LEASE_NOT_FOUND", err.Error())
+				return
+			}
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, info)
+	})
+
+	mux.HandleFunc("/lease/revoke", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		var req struct {
+			LeaseID uint64 `json:"lease_id"`
+		}
+		if tooLarge, err := decodeBoundedJSON(w, r, &req); tooLarge {
+			writeCodedError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
+			return
+		} else if err != nil || req.LeaseID == 0 {
+			writeError(w, http.StatusBadRequest, "invalid JSON, lease_id required")
+			return
+		}
+		ls, ok := rs.(leaseAndOpsService)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, "leases unsupported")
+			return
+		}
+		if err := ls.ExecuteOrForwardLeaseRevoke(req.LeaseID); err != nil {
+			if errors.Is(err, state.ErrLeaseNotFound) {
+				writeCodedError(w, http.StatusNotFound, "LEASE_NOT_FOUND", err.Error())
+				return
+			}
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "revoked", "lease_id": req.LeaseID})
+	})
+
+	mux.HandleFunc("/cluster/transfer-leader", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanAdmin() {
+			writeForbidden(w, r, "transfer_leader", r.URL.Path)
+			return
+		}
+		var req struct {
+			TargetID int `json:"target_id"`
+		}
+		if r.ContentLength > 0 {
+			if tooLarge, err := decodeBoundedJSON(w, r, &req); tooLarge {
+				writeCodedError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
+				return
+			} else if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid JSON")
+				return
+			}
+		}
+		ls, ok := rs.(leaseAndOpsService)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, "leadership transfer unsupported")
+			return
+		}
+		if err := ls.ExecuteOrForwardTransferLeader(req.TargetID); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "transferring", "target_id": req.TargetID})
 	})
 
 	mux.HandleFunc("/watch", func(w http.ResponseWriter, r *http.Request) {

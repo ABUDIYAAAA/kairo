@@ -132,9 +132,14 @@ func encodeRequestVoteArgs(a *RequestVoteArgs) []byte {
 	binary.LittleEndian.PutUint64(buf[8:16], uint64(int64(a.CandidateId)))
 	binary.LittleEndian.PutUint64(buf[16:24], a.LastLogIndex)
 	binary.LittleEndian.PutUint64(buf[24:32], a.LastLogTerm)
+	var flags byte
 	if a.PreVote {
-		buf[32] = 1
+		flags |= 1 << 0
 	}
+	if a.Force {
+		flags |= 1 << 1
+	}
+	buf[32] = flags
 	return buf[:]
 }
 
@@ -146,7 +151,8 @@ func decodeRequestVoteArgs(b []byte, a *RequestVoteArgs) error {
 	a.CandidateId = int(int64(binary.LittleEndian.Uint64(b[8:16])))
 	a.LastLogIndex = binary.LittleEndian.Uint64(b[16:24])
 	a.LastLogTerm = binary.LittleEndian.Uint64(b[24:32])
-	a.PreVote = b[32] != 0
+	a.PreVote = b[32]&(1<<0) != 0
+	a.Force = b[32]&(1<<1) != 0
 	return nil
 }
 
@@ -372,6 +378,10 @@ func encodeClientForwardArgs(a *ClientForwardArgs) []byte {
 	if len(batchBytes) > 0 {
 		flags |= 4
 	}
+	hasTTLOrLease := a.TTLMs != 0 || a.LeaseID != 0
+	if hasTTLOrLease {
+		flags |= 8
+	}
 
 	size := 1 + 4 + len(a.Op) + 4 + len(a.Key) + 4 + len(a.Value) + 4 + len(a.ClientID) + 8
 	if a.ExpectedVersion != nil {
@@ -382,6 +392,9 @@ func encodeClientForwardArgs(a *ClientForwardArgs) []byte {
 	}
 	if len(batchBytes) > 0 {
 		size += 4 + len(batchBytes)
+	}
+	if hasTTLOrLease {
+		size += 16
 	}
 
 	buf := make([]byte, size)
@@ -410,7 +423,13 @@ func encodeClientForwardArgs(a *ClientForwardArgs) []byte {
 	if len(batchBytes) > 0 {
 		binary.LittleEndian.PutUint32(buf[pos:pos+4], uint32(len(batchBytes)))
 		pos += 4
-		copy(buf[pos:], batchBytes)
+		copy(buf[pos:pos+len(batchBytes)], batchBytes)
+		pos += len(batchBytes)
+	}
+	if hasTTLOrLease {
+		binary.LittleEndian.PutUint64(buf[pos:pos+8], uint64(a.TTLMs))
+		pos += 8
+		binary.LittleEndian.PutUint64(buf[pos:pos+8], a.LeaseID)
 	}
 	return buf
 }
@@ -477,6 +496,14 @@ func decodeClientForwardArgs(b []byte, a *ClientForwardArgs) error {
 		if err := json.Unmarshal(b[pos:pos+bLen], &a.BatchOps); err != nil {
 			return err
 		}
+		pos += bLen
+	}
+	if flags&8 != 0 {
+		if pos+16 > len(b) {
+			return errors.New("truncated ClientForwardArgs ttl/lease")
+		}
+		a.TTLMs = int64(binary.LittleEndian.Uint64(b[pos : pos+8]))
+		a.LeaseID = binary.LittleEndian.Uint64(b[pos+8 : pos+16])
 	}
 	return nil
 }
@@ -490,7 +517,7 @@ func encodeClientForwardReply(r *ClientForwardReply) []byte {
 	if len(r.BatchItems) > 0 {
 		batchBytes, _ = json.Marshal(r.BatchItems)
 	}
-	size := 1 + 4 + len(r.Item.Value) + 8 + 8 + 4 + len(r.Status) + 4 + len(r.Error) + 8 + 4 + len(csBytes) + 4 + len(batchBytes)
+	size := 1 + 4 + len(r.Item.Value) + 8 + 8 + 4 + len(r.Status) + 4 + len(r.Error) + 8 + 4 + len(csBytes) + 4 + len(batchBytes) + 16
 	buf := make([]byte, size)
 	pos := 0
 	buf[pos] = byte(r.ErrorCode)
@@ -510,7 +537,11 @@ func encodeClientForwardReply(r *ClientForwardReply) []byte {
 	pos += len(csBytes)
 	binary.LittleEndian.PutUint32(buf[pos:pos+4], uint32(len(batchBytes)))
 	pos += 4
-	copy(buf[pos:], batchBytes)
+	copy(buf[pos:pos+len(batchBytes)], batchBytes)
+	pos += len(batchBytes)
+	binary.LittleEndian.PutUint64(buf[pos:pos+8], r.Item.LeaseID)
+	pos += 8
+	binary.LittleEndian.PutUint64(buf[pos:pos+8], uint64(r.Item.ExpiresAt))
 	return buf
 }
 
@@ -561,7 +592,12 @@ func decodeClientForwardReply(b []byte, r *ClientForwardReply) error {
 				return errors.New("truncated ClientForwardReply batchItems")
 			}
 			_ = json.Unmarshal(b[pos:pos+bLen], &r.BatchItems)
+			pos += bLen
 		}
+	}
+	if pos+16 <= len(b) {
+		r.Item.LeaseID = binary.LittleEndian.Uint64(b[pos : pos+8])
+		r.Item.ExpiresAt = int64(binary.LittleEndian.Uint64(b[pos+8 : pos+16]))
 	}
 	return nil
 }

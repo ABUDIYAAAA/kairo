@@ -21,7 +21,9 @@ import {
   type GetOptions,
   type JsonKeyValue,
   type KeyValue,
+  type LeaseInfo,
   mapKeyValue,
+  type PutOptions,
   type RequestOptions,
   type UpdateOptions,
   type WatchOptions,
@@ -207,9 +209,79 @@ export class KairoClient implements Disposable {
 
   /**
    * Unconditionally creates or replaces `key` with `value` via Raft consensus.
+   * Pass `{ ttlMs }` or `{ leaseId }` for expiring keys or distributed locks.
    */
-  async put(key: string, value: string, options?: RequestOptions): Promise<KeyValue> {
+  async put(key: string, value: string, options?: PutOptions): Promise<KeyValue> {
     return this.putInternal(key, value, undefined, options);
+  }
+
+  /**
+   * Grants a new distributed lease with TTL in milliseconds (`POST /lease/grant`).
+   */
+  async grantLease(ttlMs: number, options?: RequestOptions): Promise<LeaseInfo> {
+    if (!Number.isInteger(ttlMs) || ttlMs <= 0) {
+      throw new BadRequestError('kairo: lease ttlMs must be a positive integer');
+    }
+    const res = await this.transport.request(
+      'POST',
+      '/lease/grant',
+      JSON.stringify({ ttl_ms: ttlMs }),
+      options,
+    );
+    if (res.status !== 200) {
+      throw new KairoError(
+        `kairo: grantLease failed with status ${res.status}: ${extractErrorMessage(res.bodyText)}`,
+        { statusCode: res.status },
+      );
+    }
+    const parsed = JSON.parse(res.bodyText) as { lease_id: number; ttl_ms: number; expires_at: number };
+    return {
+      leaseId: BigInt(parsed.lease_id),
+      ttlMs: parsed.ttl_ms,
+      expiresAt: BigInt(parsed.expires_at),
+    };
+  }
+
+  /**
+   * Refreshes an active distributed lease (`POST /lease/keepalive`).
+   */
+  async keepAliveLease(leaseId: bigint | number, options?: RequestOptions): Promise<LeaseInfo> {
+    const res = await this.transport.request(
+      'POST',
+      '/lease/keepalive',
+      JSON.stringify({ lease_id: Number(leaseId) }),
+      options,
+    );
+    if (res.status !== 200) {
+      throw new KairoError(
+        `kairo: keepAliveLease failed with status ${res.status}: ${extractErrorMessage(res.bodyText)}`,
+        { statusCode: res.status },
+      );
+    }
+    const parsed = JSON.parse(res.bodyText) as { lease_id: number; ttl_ms: number; expires_at: number };
+    return {
+      leaseId: BigInt(parsed.lease_id),
+      ttlMs: parsed.ttl_ms,
+      expiresAt: BigInt(parsed.expires_at),
+    };
+  }
+
+  /**
+   * Revokes a distributed lease and deletes all attached keys (`POST /lease/revoke`).
+   */
+  async revokeLease(leaseId: bigint | number, options?: RequestOptions): Promise<void> {
+    const res = await this.transport.request(
+      'POST',
+      '/lease/revoke',
+      JSON.stringify({ lease_id: Number(leaseId) }),
+      options,
+    );
+    if (res.status !== 200) {
+      throw new KairoError(
+        `kairo: revokeLease failed with status ${res.status}: ${extractErrorMessage(res.bodyText)}`,
+        { statusCode: res.status },
+      );
+    }
   }
 
   /**
@@ -565,15 +637,16 @@ export class KairoClient implements Disposable {
     key: string,
     value: string,
     expectedVersion?: bigint | number,
-    options?: RequestOptions,
+    options?: PutOptions,
   ): Promise<KeyValue> {
     if (!key) {
       throw new BadRequestError('kairo: key cannot be empty');
     }
 
     const seqNum = this.nextWriteSeq();
+    const hasTtlOrLease = Boolean(options?.ttlMs) || options?.leaseId !== undefined;
 
-    if (this.binaryTransport?.isAvailable()) {
+    if (this.binaryTransport?.isAvailable() && !hasTtlOrLease) {
       try {
         const res = await this.binaryTransport.do(
           OP_PUT,
@@ -594,6 +667,12 @@ export class KairoClient implements Disposable {
     const payload: Record<string, unknown> = { key, value };
     if (expectedVersion !== undefined) {
       payload.expected_version = Number(expectedVersion);
+    }
+    if (options?.ttlMs !== undefined && options.ttlMs > 0) {
+      payload.ttl_ms = options.ttlMs;
+    }
+    if (options?.leaseId !== undefined) {
+      payload.lease_id = Number(options.leaseId);
     }
 
     const res = await this.transport.request(

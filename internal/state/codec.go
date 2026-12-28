@@ -10,14 +10,18 @@ const (
 	binCmdMagic    byte = 0xCA
 	binSnapMagicV2 byte = 0xCC
 
-	cmdOpPut    byte = 1
-	cmdOpGet    byte = 2
-	cmdOpDelete byte = 3
-	cmdOpBatch  byte = 4
+	cmdOpPut            byte = 1
+	cmdOpGet            byte = 2
+	cmdOpDelete         byte = 3
+	cmdOpBatch          byte = 4
+	cmdOpLeaseGrant     byte = 5
+	cmdOpLeaseKeepAlive byte = 6
+	cmdOpLeaseRevoke    byte = 7
 
 	cmdFlagClientID        byte = 1 << 4
 	cmdFlagExpectedVersion byte = 1 << 5
 	cmdFlagSeqNum          byte = 1 << 6
+	cmdFlagExpiryOrLease   byte = 1 << 7
 )
 
 // AppendCommand encodes cmd in compact binary format into buf and returns the extended slice.
@@ -32,6 +36,12 @@ func AppendCommand(buf []byte, cmd *Command) []byte {
 		opByte = cmdOpDelete
 	case OpBatch:
 		opByte = cmdOpBatch
+	case OpLeaseGrant:
+		opByte = cmdOpLeaseGrant
+	case OpLeaseKeepAlive:
+		opByte = cmdOpLeaseKeepAlive
+	case OpLeaseRevoke:
+		opByte = cmdOpLeaseRevoke
 	}
 	if cmd.ClientID != "" {
 		opByte |= cmdFlagClientID
@@ -42,8 +52,25 @@ func AppendCommand(buf []byte, cmd *Command) []byte {
 	if cmd.ExpectedVersion != nil {
 		opByte |= cmdFlagExpectedVersion
 	}
+	if cmd.ExpiresAt != 0 || cmd.LeaseID != 0 {
+		opByte |= cmdFlagExpiryOrLease
+	}
 
 	buf = append(buf, binCmdMagic, opByte)
+
+	if cmd.Op == OpLeaseGrant || cmd.Op == OpLeaseKeepAlive || cmd.Op == OpLeaseRevoke {
+		if cmd.ClientID != "" {
+			buf = binary.AppendUvarint(buf, uint64(len(cmd.ClientID)))
+			buf = append(buf, cmd.ClientID...)
+		}
+		if cmd.SequenceNum != 0 {
+			buf = binary.LittleEndian.AppendUint64(buf, cmd.SequenceNum)
+		}
+		buf = binary.LittleEndian.AppendUint64(buf, cmd.LeaseID)
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(cmd.TTLMs))
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(cmd.ExpiresAt))
+		return buf
+	}
 
 	if cmd.Op == OpBatch {
 		if cmd.ClientID != "" {
@@ -79,6 +106,10 @@ func AppendCommand(buf []byte, cmd *Command) []byte {
 
 	if cmd.ExpectedVersion != nil {
 		buf = binary.LittleEndian.AppendUint64(buf, *cmd.ExpectedVersion)
+	}
+	if cmd.ExpiresAt != 0 || cmd.LeaseID != 0 {
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(cmd.ExpiresAt))
+		buf = binary.LittleEndian.AppendUint64(buf, cmd.LeaseID)
 	}
 
 	return buf
@@ -120,11 +151,47 @@ func DecodeCommand(data []byte, out *Command) error {
 		out.Op = OpDelete
 	case cmdOpBatch:
 		out.Op = OpBatch
+	case cmdOpLeaseGrant:
+		out.Op = OpLeaseGrant
+	case cmdOpLeaseKeepAlive:
+		out.Op = OpLeaseKeepAlive
+	case cmdOpLeaseRevoke:
+		out.Op = OpLeaseRevoke
 	default:
 		return fmt.Errorf("%w: unknown op code %d", ErrInvalidCommand, opCode)
 	}
 
 	pos := 2
+
+	if opCode == cmdOpLeaseGrant || opCode == cmdOpLeaseKeepAlive || opCode == cmdOpLeaseRevoke {
+		if opAndFlags&cmdFlagClientID != 0 {
+			cidLen, n := binary.Uvarint(data[pos:])
+			if n <= 0 || pos+n+int(cidLen) > len(data) {
+				return fmt.Errorf("%w: invalid lease client id", ErrInvalidCommand)
+			}
+			pos += n
+			out.ClientID = string(data[pos : pos+int(cidLen)])
+			pos += int(cidLen)
+		} else {
+			out.ClientID = ""
+		}
+		if opAndFlags&cmdFlagSeqNum != 0 {
+			if pos+8 > len(data) {
+				return fmt.Errorf("%w: truncated lease sequence num", ErrInvalidCommand)
+			}
+			out.SequenceNum = binary.LittleEndian.Uint64(data[pos : pos+8])
+			pos += 8
+		} else {
+			out.SequenceNum = 0
+		}
+		if pos+24 > len(data) {
+			return fmt.Errorf("%w: truncated lease command payload", ErrInvalidCommand)
+		}
+		out.LeaseID = binary.LittleEndian.Uint64(data[pos : pos+8])
+		out.TTLMs = int64(binary.LittleEndian.Uint64(data[pos+8 : pos+16]))
+		out.ExpiresAt = int64(binary.LittleEndian.Uint64(data[pos+16 : pos+24]))
+		return nil
+	}
 
 	if opCode == cmdOpBatch {
 		out.Key = ""
@@ -218,8 +285,20 @@ func DecodeCommand(data []byte, out *Command) error {
 		}
 		ev := binary.LittleEndian.Uint64(data[pos : pos+8])
 		out.ExpectedVersion = &ev
+		pos += 8
 	} else {
 		out.ExpectedVersion = nil
+	}
+
+	if opAndFlags&cmdFlagExpiryOrLease != 0 {
+		if pos+16 > len(data) {
+			return fmt.Errorf("%w: truncated expiry/lease metadata", ErrInvalidCommand)
+		}
+		out.ExpiresAt = int64(binary.LittleEndian.Uint64(data[pos : pos+8]))
+		out.LeaseID = binary.LittleEndian.Uint64(data[pos+8 : pos+16])
+	} else {
+		out.ExpiresAt = 0
+		out.LeaseID = 0
 	}
 
 	return nil
@@ -252,6 +331,28 @@ func EncodeSnapshot(snap *SnapshotState) []byte {
 		buf = append(buf, sess.Result.Item.Value...)
 		buf = binary.LittleEndian.AppendUint64(buf, sess.Result.Item.Version)
 		buf = binary.LittleEndian.AppendUint64(buf, sess.Result.Item.ModRevision)
+	}
+
+	// Optional trailing TTL/Lease section (omitted when zero leases & zero expiring keys for compactness)
+	var expEntries []int
+	for i, e := range snap.Entries {
+		if e.Item.ExpiresAt != 0 || e.Item.LeaseID != 0 {
+			expEntries = append(expEntries, i)
+		}
+	}
+	if len(snap.Leases) > 0 || len(expEntries) > 0 {
+		buf = binary.AppendUvarint(buf, uint64(len(snap.Leases)))
+		for _, li := range snap.Leases {
+			buf = binary.LittleEndian.AppendUint64(buf, li.ID)
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(li.TTLMs))
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(li.ExpiresAt))
+		}
+		buf = binary.AppendUvarint(buf, uint64(len(expEntries)))
+		for _, idx := range expEntries {
+			buf = binary.AppendUvarint(buf, uint64(idx))
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(snap.Entries[idx].Item.ExpiresAt))
+			buf = binary.LittleEndian.AppendUint64(buf, snap.Entries[idx].Item.LeaseID)
+		}
 	}
 	return buf
 }
@@ -349,6 +450,42 @@ func DecodeSnapshot(data []byte) (*SnapshotState, error) {
 		})
 	}
 
+	var leases []LeaseInfo
+	if pos < len(data) {
+		leaseCount, n := binary.Uvarint(data[pos:])
+		if n <= 0 {
+			return nil, fmt.Errorf("invalid binary snapshot lease count")
+		}
+		pos += n
+		leases = make([]LeaseInfo, 0, leaseCount)
+		for i := uint64(0); i < leaseCount; i++ {
+			if pos+24 > len(data) {
+				return nil, fmt.Errorf("truncated binary snapshot lease entry")
+			}
+			id := binary.LittleEndian.Uint64(data[pos : pos+8])
+			ttlMs := int64(binary.LittleEndian.Uint64(data[pos+8 : pos+16]))
+			expAt := int64(binary.LittleEndian.Uint64(data[pos+16 : pos+24]))
+			pos += 24
+			leases = append(leases, LeaseInfo{ID: id, TTLMs: ttlMs, ExpiresAt: expAt})
+		}
+
+		expCount, n := binary.Uvarint(data[pos:])
+		if n <= 0 {
+			return nil, fmt.Errorf("invalid binary snapshot expiry metadata count")
+		}
+		pos += n
+		for i := uint64(0); i < expCount; i++ {
+			idx, n := binary.Uvarint(data[pos:])
+			if n <= 0 || int(idx) >= len(entries) || pos+n+16 > len(data) {
+				return nil, fmt.Errorf("truncated binary snapshot expiry entry")
+			}
+			pos += n
+			entries[idx].Item.ExpiresAt = int64(binary.LittleEndian.Uint64(data[pos : pos+8]))
+			entries[idx].Item.LeaseID = binary.LittleEndian.Uint64(data[pos+8 : pos+16])
+			pos += 16
+		}
+	}
+
 	if pos != len(data) {
 		return nil, fmt.Errorf("trailing bytes in binary snapshot (%d remaining)", len(data)-pos)
 	}
@@ -357,5 +494,6 @@ func DecodeSnapshot(data []byte) (*SnapshotState, error) {
 		Entries:      entries,
 		Revision:     rev,
 		SessionOrder: sessions,
+		Leases:       leases,
 	}, nil
 }

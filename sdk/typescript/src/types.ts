@@ -164,6 +164,25 @@ export interface GetOptions extends RequestOptions {
 }
 
 /**
+ * Options for `put()` supporting standalone per-key TTL and distributed leases.
+ */
+export interface PutOptions extends RequestOptions {
+  /** Optional standalone key expiration duration in milliseconds. */
+  ttlMs?: number;
+  /** Optional distributed lease ID to attach to this key. */
+  leaseId?: bigint | number;
+}
+
+/**
+ * Metadata describing an active distributed lease.
+ */
+export interface LeaseInfo {
+  leaseId: bigint;
+  ttlMs: number;
+  expiresAt: bigint;
+}
+
+/**
  * Options for optimistic concurrency control (`update()` and `updateJson()`).
  */
 export interface UpdateOptions extends RequestOptions {

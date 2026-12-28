@@ -3,6 +3,7 @@ package state
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,9 @@ var (
 
 	// ErrUnsupportedSnapshotFormat indicates a snapshot payload does not match the v2 binary format.
 	ErrUnsupportedSnapshotFormat = errors.New("unsupported or legacy snapshot format")
+
+	// ErrLeaseNotFound indicates the referenced distributed lease does not exist or has expired.
+	ErrLeaseNotFound = errors.New("lease not found")
 )
 
 const (
@@ -89,11 +93,25 @@ func ParseBytes(s string) (int64, error) {
 	return intVal * multiplier, nil
 }
 
-// Item represents a stored value with versioning metadata.
+// Item represents a stored value with versioning and optional TTL/Lease metadata.
 type Item struct {
 	Value       string `json:"value"`
-	Version     uint64 `json:"version"`      // Per-key mutation count (1 on creation, increments on each Put)
-	ModRevision uint64 `json:"mod_revision"` // Global monotonic state machine revision at mutation time
+	Version     uint64 `json:"version"`              // Per-key mutation count (1 on creation, increments on each Put)
+	ModRevision uint64 `json:"mod_revision"`         // Global monotonic state machine revision at mutation time
+	ExpiresAt   int64  `json:"expires_at,omitempty"` // Optional Unix ms expiration timestamp (0 = never expires)
+	LeaseID     uint64 `json:"lease_id,omitempty"`   // Optional attached distributed lease ID (0 = none)
+}
+
+// LeaseInfo describes an active distributed lease.
+type LeaseInfo struct {
+	ID        uint64 `json:"lease_id"`
+	TTLMs     int64  `json:"ttl_ms"`
+	ExpiresAt int64  `json:"expires_at"`
+}
+
+type leaseRecord struct {
+	info LeaseInfo
+	keys map[string]struct{}
 }
 
 // ClientResult stores the result of the last command executed by a client,
@@ -107,10 +125,13 @@ type ClientResult struct {
 type OpType string
 
 const (
-	OpPut    OpType = "PUT"
-	OpGet    OpType = "GET"
-	OpDelete OpType = "DELETE"
-	OpBatch  OpType = "BATCH"
+	OpPut            OpType = "PUT"
+	OpGet            OpType = "GET"
+	OpDelete         OpType = "DELETE"
+	OpBatch          OpType = "BATCH"
+	OpLeaseGrant     OpType = "LEASE_GRANT"
+	OpLeaseKeepAlive OpType = "LEASE_KEEPALIVE"
+	OpLeaseRevoke    OpType = "LEASE_REVOKE"
 )
 
 // Command represents a state machine operation encoded into Raft log entries.
@@ -121,6 +142,9 @@ type Command struct {
 	ClientID        string    `json:"client_id,omitempty"`
 	SequenceNum     uint64    `json:"sequence_num,omitempty"`
 	ExpectedVersion *uint64   `json:"expected_version,omitempty"`
+	ExpiresAt       int64     `json:"expires_at,omitempty"`
+	LeaseID         uint64    `json:"lease_id,omitempty"`
+	TTLMs           int64     `json:"ttl_ms,omitempty"`
 	BatchOps        []Command `json:"batch_ops,omitempty"`
 }
 
@@ -137,11 +161,12 @@ type SnapshotSessionEntry struct {
 }
 
 // SnapshotState captures the full point-in-time state for log compaction,
-// preserving exact LRU eviction order and client session order across replicas.
+// preserving exact LRU eviction order, client session order, and active leases.
 type SnapshotState struct {
 	Entries      []SnapshotKVEntry
 	Revision     uint64
 	SessionOrder []SnapshotSessionEntry
+	Leases       []LeaseInfo
 }
 
 type kvShard struct {
@@ -189,6 +214,10 @@ type KVStore struct {
 	indexMu  sync.RWMutex
 	keyIndex *radixTree[struct{}]
 
+	// Distributed leases and standalone per-key TTL tracking (guarded by writeMu)
+	leases  map[uint64]*leaseRecord
+	ttlKeys map[string]int64 // key -> ExpiresAt (Unix ms)
+
 	// Real-time key/prefix subscription dispatcher
 	hubMu sync.RWMutex
 	hub   *WatcherHub
@@ -226,6 +255,8 @@ func NewKVStore() *KVStore {
 		clientSessions: make(map[string]*sessionEntry),
 		lruMap:         make(map[string]*lruNode),
 		keyIndex:       newRadixTree[struct{}](),
+		leases:         make(map[uint64]*leaseRecord),
+		ttlKeys:        make(map[string]int64),
 		hub:            NewWatcherHub(DefaultWatcherHistoryCapacity),
 	}
 	s.evictionPolicy.Store(evictPolicyCodeReject)
@@ -434,6 +465,16 @@ func (s *KVStore) Put(key, value string) Item {
 }
 
 func (s *KVStore) putLocked(key, value string) (Item, error) {
+	return s.putWithExpiryLocked(key, value, 0, 0)
+}
+
+func (s *KVStore) putWithExpiryLocked(key, value string, expiresAt int64, leaseID uint64) (Item, error) {
+	if leaseID != 0 {
+		if _, ok := s.leases[leaseID]; !ok {
+			return Item{}, ErrLeaseNotFound
+		}
+	}
+
 	sh := &s.shards[shardIndex(key)]
 	sh.mu.RLock()
 	existing, exists := sh.data[key]
@@ -479,6 +520,13 @@ func (s *KVStore) putLocked(key, value string) (Item, error) {
 				s.keyIndex.Delete(victimKey)
 				s.indexMu.Unlock()
 
+				delete(s.ttlKeys, victimKey)
+				if evicted.LeaseID != 0 {
+					if lr, ok := s.leases[evicted.LeaseID]; ok {
+						delete(lr.keys, victimKey)
+					}
+				}
+
 				s.usedMemoryBytes.Add(-itemSize(victimKey, evicted.Value))
 				evictRev := s.revision.Add(1)
 
@@ -509,6 +557,25 @@ func (s *KVStore) putLocked(key, value string) (Item, error) {
 		Value:       value,
 		Version:     newVersion,
 		ModRevision: newRev,
+		ExpiresAt:   expiresAt,
+		LeaseID:     leaseID,
+	}
+
+	// Detach from any previous lease if overwriting
+	if exists && existing.LeaseID != 0 && existing.LeaseID != leaseID {
+		if oldLease, ok := s.leases[existing.LeaseID]; ok {
+			delete(oldLease.keys, key)
+		}
+	}
+	if leaseID != 0 {
+		if lr, ok := s.leases[leaseID]; ok {
+			lr.keys[key] = struct{}{}
+		}
+	}
+	if expiresAt > 0 {
+		s.ttlKeys[key] = expiresAt
+	} else {
+		delete(s.ttlKeys, key)
 	}
 
 	sh.mu.Lock()
@@ -546,6 +613,11 @@ func (s *KVStore) PutWithClient(clientID string, seqNum uint64, key, value strin
 
 // PutWithClientAndVersion executes a Put with Raft §8 client deduplication and optional atomic CAS.
 func (s *KVStore) PutWithClientAndVersion(clientID string, seqNum uint64, key, value string, expectedVersion *uint64) (Item, error) {
+	return s.PutFull(clientID, seqNum, key, value, expectedVersion, 0, 0)
+}
+
+// PutFull executes a Put with optional client deduplication, CAS, standalone TTL (expiresAt), and distributed leaseID.
+func (s *KVStore) PutFull(clientID string, seqNum uint64, key, value string, expectedVersion *uint64, expiresAt int64, leaseID uint64) (Item, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -571,7 +643,7 @@ func (s *KVStore) PutWithClientAndVersion(clientID string, seqNum uint64, key, v
 		}
 	}
 
-	item, err := s.putLocked(key, value)
+	item, err := s.putWithExpiryLocked(key, value, expiresAt, leaseID)
 	if err != nil {
 		return Item{}, err
 	}
@@ -584,6 +656,90 @@ func (s *KVStore) PutWithClientAndVersion(clientID string, seqNum uint64, key, v
 	}
 
 	return item, nil
+}
+
+// GrantLease deterministically registers a distributed lease in the state machine.
+func (s *KVStore) GrantLease(id uint64, ttlMs, expiresAt int64) (LeaseInfo, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	info := LeaseInfo{ID: id, TTLMs: ttlMs, ExpiresAt: expiresAt}
+	s.leases[id] = &leaseRecord{
+		info: info,
+		keys: make(map[string]struct{}),
+	}
+	return info, nil
+}
+
+// KeepAliveLease refreshes an active lease's expiration timestamp.
+func (s *KVStore) KeepAliveLease(id uint64, newExpiresAt int64) (LeaseInfo, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	lr, ok := s.leases[id]
+	if !ok {
+		return LeaseInfo{}, ErrLeaseNotFound
+	}
+	lr.info.ExpiresAt = newExpiresAt
+	return lr.info, nil
+}
+
+// RevokeLease removes a lease and deterministically deletes all attached keys in sorted order.
+func (s *KVStore) RevokeLease(id uint64) (int, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	lr, ok := s.leases[id]
+	if !ok {
+		return 0, ErrLeaseNotFound
+	}
+	delete(s.leases, id)
+
+	keys := make([]string, 0, len(lr.keys))
+	for k := range lr.keys {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	deleted := 0
+	for _, k := range keys {
+		if _, err := s.deleteLocked(k); err == nil {
+			deleted++
+		}
+	}
+	return deleted, nil
+}
+
+// LeaseTTL returns the LeaseInfo for leaseID if active.
+func (s *KVStore) LeaseTTL(id uint64) (LeaseInfo, bool) {
+	s.writeMu.RLock()
+	defer s.writeMu.RUnlock()
+	lr, ok := s.leases[id]
+	if !ok {
+		return LeaseInfo{}, false
+	}
+	return lr.info, true
+}
+
+// ExpiredKeysAndLeases returns standalone TTL keys and leases whose ExpiresAt <= nowMs.
+// Called periodically by the Raft leader to propose deterministic expiration commands.
+func (s *KVStore) ExpiredKeysAndLeases(nowMs int64) (expiredKeys []string, expiredLeases []uint64) {
+	s.writeMu.RLock()
+	defer s.writeMu.RUnlock()
+
+	for k, exp := range s.ttlKeys {
+		if exp > 0 && exp <= nowMs {
+			expiredKeys = append(expiredKeys, k)
+		}
+	}
+	for id, lr := range s.leases {
+		if lr.info.ExpiresAt > 0 && lr.info.ExpiresAt <= nowMs {
+			expiredLeases = append(expiredLeases, id)
+		}
+	}
+	sort.Strings(expiredKeys)
+	sort.Slice(expiredLeases, func(i, j int) bool { return expiredLeases[i] < expiredLeases[j] })
+	return expiredKeys, expiredLeases
 }
 
 // Revision returns the current global revision of the store (lock-free).
@@ -612,6 +768,13 @@ func (s *KVStore) deleteLocked(key string) (Item, error) {
 	s.indexMu.Lock()
 	s.keyIndex.Delete(key)
 	s.indexMu.Unlock()
+
+	delete(s.ttlKeys, key)
+	if existing.LeaseID != 0 {
+		if lr, ok := s.leases[existing.LeaseID]; ok {
+			delete(lr.keys, key)
+		}
+	}
 
 	s.lruDeleteLocked(key)
 
@@ -808,7 +971,7 @@ func (s *KVStore) ApplyWithMetaAndBatch(cmdBytes []byte) (Item, []Item, string, 
 
 	switch cmd.Op {
 	case OpPut:
-		item, err := s.PutWithClientAndVersion(cmd.ClientID, cmd.SequenceNum, cmd.Key, cmd.Value, cmd.ExpectedVersion)
+		item, err := s.PutFull(cmd.ClientID, cmd.SequenceNum, cmd.Key, cmd.Value, cmd.ExpectedVersion, cmd.ExpiresAt, cmd.LeaseID)
 		return item, nil, cmd.ClientID, cmd.SequenceNum, err
 
 	case OpGet:
@@ -822,6 +985,18 @@ func (s *KVStore) ApplyWithMetaAndBatch(cmdBytes []byte) (Item, []Item, string, 
 	case OpBatch:
 		items, err := s.ApplyBatch(cmd.BatchOps)
 		return Item{}, items, cmd.ClientID, cmd.SequenceNum, err
+
+	case OpLeaseGrant:
+		info, err := s.GrantLease(cmd.LeaseID, cmd.TTLMs, cmd.ExpiresAt)
+		return Item{LeaseID: info.ID, ExpiresAt: info.ExpiresAt, ModRevision: s.revision.Load()}, nil, cmd.ClientID, cmd.SequenceNum, err
+
+	case OpLeaseKeepAlive:
+		info, err := s.KeepAliveLease(cmd.LeaseID, cmd.ExpiresAt)
+		return Item{LeaseID: info.ID, ExpiresAt: info.ExpiresAt, ModRevision: s.revision.Load()}, nil, cmd.ClientID, cmd.SequenceNum, err
+
+	case OpLeaseRevoke:
+		_, err := s.RevokeLease(cmd.LeaseID)
+		return Item{LeaseID: cmd.LeaseID, ModRevision: s.revision.Load()}, nil, cmd.ClientID, cmd.SequenceNum, err
 
 	default:
 		return Item{}, nil, cmd.ClientID, cmd.SequenceNum, fmt.Errorf("unknown operation type: %s", cmd.Op)
@@ -853,10 +1028,17 @@ func (s *KVStore) CaptureSnapshotState() *SnapshotState {
 		})
 	}
 
+	leases := make([]LeaseInfo, 0, len(s.leases))
+	for _, lr := range s.leases {
+		leases = append(leases, lr.info)
+	}
+	sort.Slice(leases, func(i, j int) bool { return leases[i].ID < leases[j].ID })
+
 	return &SnapshotState{
 		Entries:      entries,
 		Revision:     s.revision.Load(),
 		SessionOrder: sessions,
+		Leases:       leases,
 	}
 }
 
@@ -892,6 +1074,15 @@ func (s *KVStore) Restore(data []byte) error {
 	s.lruHead = nil
 	s.lruTail = nil
 
+	s.leases = make(map[uint64]*leaseRecord, len(snap.Leases))
+	for _, li := range snap.Leases {
+		s.leases[li.ID] = &leaseRecord{
+			info: li,
+			keys: make(map[string]struct{}),
+		}
+	}
+	s.ttlKeys = make(map[string]int64)
+
 	var used int64
 	s.indexMu.Lock()
 	for _, entry := range snap.Entries {
@@ -901,6 +1092,14 @@ func (s *KVStore) Restore(data []byte) error {
 		sh.mu.Unlock()
 		s.keyIndex.Insert(entry.Key, struct{}{})
 		s.lruTouchLocked(entry.Key)
+		if entry.Item.ExpiresAt > 0 {
+			s.ttlKeys[entry.Key] = entry.Item.ExpiresAt
+		}
+		if entry.Item.LeaseID != 0 {
+			if lr, ok := s.leases[entry.Item.LeaseID]; ok {
+				lr.keys[entry.Key] = struct{}{}
+			}
+		}
 		used += itemSize(entry.Key, entry.Item.Value)
 	}
 	s.indexMu.Unlock()

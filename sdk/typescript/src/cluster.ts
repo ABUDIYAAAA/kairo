@@ -312,6 +312,26 @@ export class ClusterClient {
 
   /**
    * Subscribes to real-time cluster topology and membership events (`GET /cluster/events`).
+  /**
+   * Initiates a graceful Raft §3.10 leadership transfer (`POST /cluster/transfer-leader`).
+   */
+  async transferLeader(targetId = 0, options?: RequestOptions): Promise<void> {
+    const res = await this.transport.request(
+      'POST',
+      '/cluster/transfer-leader',
+      JSON.stringify({ target_id: targetId }),
+      options,
+    );
+    if (res.status !== 200) {
+      throw new KairoError(
+        `kairo: transferLeader failed with status ${res.status}: ${extractErrorMessage(res.bodyText)}`,
+        { statusCode: res.status },
+      );
+    }
+  }
+
+  /**
+   * Subscribes to real-time cluster topology events (`GET /cluster/events`).
    */
   events(options?: ClusterEventsOptions): ClusterEventStream {
     return new ClusterEventStream(this.transport, options);

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 )
 
@@ -155,4 +156,33 @@ func (cc *ClusterClient) Snapshot(ctx context.Context) error {
 		return fmt.Errorf("kairo: snapshot failed with status %d: %s", code, extractErrorMessage(body))
 	}
 	return nil
+}
+
+// TransferLeader initiates a graceful Raft §3.10 leadership transfer (POST /cluster/transfer-leader).
+// Pass targetID == 0 to automatically transfer to the most caught-up voter.
+func (cc *ClusterClient) TransferLeader(ctx context.Context, targetID int) error {
+	reqBytes, err := json.Marshal(map[string]any{"target_id": targetID})
+	if err != nil {
+		return err
+	}
+	body, code, err := cc.c.doRequest(ctx, http.MethodPost, "/cluster/transfer-leader", reqBytes)
+	if err != nil {
+		return err
+	}
+	if code != http.StatusOK {
+		return fmt.Errorf("kairo: transferLeader failed with status %d: %s", code, extractErrorMessage(body))
+	}
+	return nil
+}
+
+// Backup downloads a live CRC32C-checksummed v2 hot backup snapshot (GET /backup) into w.
+func (cc *ClusterClient) Backup(ctx context.Context, w io.Writer) (int, error) {
+	body, code, err := cc.c.doRequest(ctx, http.MethodGet, "/backup", nil)
+	if err != nil {
+		return 0, err
+	}
+	if code != http.StatusOK {
+		return 0, fmt.Errorf("kairo: backup failed with status %d: %s", code, extractErrorMessage(body))
+	}
+	return w.Write(body)
 }

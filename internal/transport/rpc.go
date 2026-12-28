@@ -12,6 +12,7 @@ type RequestVoteArgs struct {
 	LastLogIndex uint64 // index of candidate's last log entry (§5.4)
 	LastLogTerm  uint64 // term of candidate's last log entry (§5.4)
 	PreVote      bool   // true if this is a speculative Pre-Vote (Ongaro §9.6)
+	Force        bool   // true if triggered by MsgTimeoutNow leadership transfer (Raft §3.10)
 }
 
 // RequestVoteReply is the response to a RequestVote RPC (Raft Paper, Figure 2).
@@ -57,12 +58,14 @@ type InstallSnapshotReply struct {
 
 // ClientForwardArgs wraps client operations forwarded transparently from followers to the cluster leader.
 type ClientForwardArgs struct {
-	Op              string // "PUT", "GET", "DELETE", "BATCH", "CONF_CHANGE"
+	Op              string // "PUT", "GET", "DELETE", "BATCH", "CONF_CHANGE", "LEASE_GRANT", "LEASE_KEEPALIVE", "LEASE_REVOKE", "TIMEOUT_NOW"
 	Key             string
 	Value           string
 	ClientID        string
 	SeqNum          uint64
 	ExpectedVersion *uint64
+	TTLMs           int64
+	LeaseID         uint64
 	ConfChange      *storage.ConfChange
 	BatchOps        []state.Command
 }
@@ -84,6 +87,7 @@ const (
 	FwdErrNodeExists         ForwardErrorCode = 9
 	FwdErrNodeNotFound       ForwardErrorCode = 10
 	FwdErrLearnerNotCaughtUp ForwardErrorCode = 11
+	FwdErrLeaseNotFound      ForwardErrorCode = 12
 )
 
 // ClientForwardReply contains the leader's response to a forwarded client operation.

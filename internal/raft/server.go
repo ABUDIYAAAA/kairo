@@ -147,6 +147,7 @@ type RaftServer struct {
 
 	lastSnapshotIndex atomic.Uint64
 	lastApplied       atomic.Uint64
+	leaseSeq          atomic.Uint64
 	snapshotting      atomic.Bool
 	compactMu         sync.Mutex
 	snapRecv          snapshotReceiver
@@ -339,13 +340,15 @@ func NewRaftServer(cfg ServerConfig) (*RaftServer, error) {
 	}
 	s.lastSnapshotIndex.Store(snapIdx)
 	s.lastApplied.Store(snapIdx)
+	s.leaseSeq.Store(uint64(time.Now().UnixNano()))
 
 	s.directory = newClusterDirectory(cfg.ID, cfg.Addr, cfg.ClientAddr, allPeers, allClientPeers, node, tr, stopCh, &s.wg)
 	s.router = newClientRouter(s)
 
-	s.wg.Add(2)
+	s.wg.Add(3)
 	go s.applyWorker()
 	go s.run()
+	go s.expirationSweeper()
 
 	return s, nil
 }
@@ -799,6 +802,7 @@ func (s *RaftServer) RequestVote(args *transport.RequestVoteArgs, reply *transpo
 		Term:    args.Term,
 		Index:   args.LastLogIndex,
 		LogTerm: args.LastLogTerm,
+		Force:   args.Force,
 		ReqID:   reqID,
 	}
 
@@ -1075,6 +1079,16 @@ func (s *RaftServer) BatchWrite(ops []state.Command) ([]state.Item, error) {
 
 // PutWithClientAndVersion submits a deduplicated (Raft §8) key-value write through consensus.
 func (s *RaftServer) PutWithClientAndVersion(clientID string, seqNum uint64, key, value string, expectedVersion *uint64) (state.Item, error) {
+	return s.PutFull(clientID, seqNum, key, value, expectedVersion, 0, 0)
+}
+
+// PutFull submits a write with optional dedup, CAS, TTL (ttlMs > 0), and distributed leaseID.
+// The leader deterministically stamps ExpiresAt before proposing to the Raft log.
+func (s *RaftServer) PutFull(clientID string, seqNum uint64, key, value string, expectedVersion *uint64, ttlMs int64, leaseID uint64) (state.Item, error) {
+	var expiresAt int64
+	if ttlMs > 0 {
+		expiresAt = time.Now().UnixMilli() + ttlMs
+	}
 	return s.Propose(state.Command{
 		Op:              state.OpPut,
 		Key:             key,
@@ -1082,7 +1096,106 @@ func (s *RaftServer) PutWithClientAndVersion(clientID string, seqNum uint64, key
 		ClientID:        clientID,
 		SequenceNum:     seqNum,
 		ExpectedVersion: expectedVersion,
+		ExpiresAt:       expiresAt,
+		LeaseID:         leaseID,
 	})
+}
+
+// GrantLease creates a new distributed lease with the specified TTL in milliseconds.
+func (s *RaftServer) GrantLease(ttlMs int64) (state.LeaseInfo, error) {
+	if ttlMs <= 0 {
+		return state.LeaseInfo{}, fmt.Errorf("lease ttl_ms must be > 0")
+	}
+	id := s.leaseSeq.Add(1)
+	expiresAt := time.Now().UnixMilli() + ttlMs
+	item, err := s.Propose(state.Command{
+		Op:        state.OpLeaseGrant,
+		LeaseID:   id,
+		TTLMs:     ttlMs,
+		ExpiresAt: expiresAt,
+	})
+	if err != nil {
+		return state.LeaseInfo{}, err
+	}
+	return state.LeaseInfo{ID: item.LeaseID, TTLMs: ttlMs, ExpiresAt: item.ExpiresAt}, nil
+}
+
+// KeepAliveLease refreshes an active distributed lease's expiration timestamp.
+func (s *RaftServer) KeepAliveLease(leaseID uint64) (state.LeaseInfo, error) {
+	info, ok := s.kv.LeaseTTL(leaseID)
+	if !ok {
+		return state.LeaseInfo{}, state.ErrLeaseNotFound
+	}
+	newExpiresAt := time.Now().UnixMilli() + info.TTLMs
+	item, err := s.Propose(state.Command{
+		Op:        state.OpLeaseKeepAlive,
+		LeaseID:   leaseID,
+		ExpiresAt: newExpiresAt,
+	})
+	if err != nil {
+		return state.LeaseInfo{}, err
+	}
+	return state.LeaseInfo{ID: item.LeaseID, TTLMs: info.TTLMs, ExpiresAt: item.ExpiresAt}, nil
+}
+
+// RevokeLease revokes a distributed lease and deterministically deletes all attached keys.
+func (s *RaftServer) RevokeLease(leaseID uint64) error {
+	_, err := s.Propose(state.Command{
+		Op:      state.OpLeaseRevoke,
+		LeaseID: leaseID,
+	})
+	return err
+}
+
+// TransferLeader initiates a graceful Raft §3.10 MsgTimeoutNow leadership transfer to targetID
+// (or the most caught-up voter if targetID == 0).
+func (s *RaftServer) TransferLeader(targetID int) error {
+	if s.Role() != state.Leader {
+		return ErrNotLeader
+	}
+	return s.node.Step(Message{
+		Type: MsgTransferLeader,
+		From: targetID,
+		To:   s.id,
+	})
+}
+
+// HotBackup captures a consistent point-in-time snapshot without stopping the cluster
+// and returns it wrapped in the CRC32C-checksummed KSNP v2 envelope.
+func (s *RaftServer) HotBackup() ([]byte, error) {
+	snapState := s.kv.CaptureSnapshotState()
+	payload := state.EncodeSnapshot(snapState)
+	return storage.EncodeSnapshotFile(payload), nil
+}
+
+// expirationSweeper runs on the Raft leader every 200ms and proposes deterministic
+// OpLeaseRevoke / OpDelete commands for expired leases and standalone TTL keys.
+func (s *RaftServer) expirationSweeper() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-ticker.C:
+			if s.Role() != state.Leader {
+				continue
+			}
+			expiredKeys, expiredLeases := s.kv.ExpiredKeysAndLeases(time.Now().UnixMilli())
+			for _, lid := range expiredLeases {
+				_ = s.RevokeLease(lid)
+			}
+			if len(expiredKeys) > 0 {
+				ops := make([]state.Command, len(expiredKeys))
+				for i, k := range expiredKeys {
+					ops[i] = state.Command{Op: state.OpDelete, Key: k}
+				}
+				_, _ = s.BatchWrite(ops)
+			}
+		}
+	}
 }
 
 // PutWithVersion submits a key-value write operation through Raft consensus with optional atomic CAS.
@@ -1296,6 +1409,31 @@ func (s *RaftServer) ProposeConfChange(ctx context.Context, cc storage.ConfChang
 // ClientForward handles forwarded operations from follower nodes to the leader.
 func (s *RaftServer) ClientForward(args *transport.ClientForwardArgs, reply *transport.ClientForwardReply) error {
 	return s.router.HandleClientForward(args, reply)
+}
+
+// ExecuteOrForwardPutWithOptions executes a PUT with optional dedup, CAS, TTL, and lease.
+func (s *RaftServer) ExecuteOrForwardPutWithOptions(clientID string, seqNum uint64, key, value string, expectedVersion *uint64, ttlMs int64, leaseID uint64) (state.Item, error) {
+	return s.router.ExecuteOrForwardPutWithOptions(clientID, seqNum, key, value, expectedVersion, ttlMs, leaseID)
+}
+
+// ExecuteOrForwardLeaseGrant grants a lease on the leader or forwards from a follower.
+func (s *RaftServer) ExecuteOrForwardLeaseGrant(ttlMs int64) (state.LeaseInfo, error) {
+	return s.router.ExecuteOrForwardLeaseGrant(ttlMs)
+}
+
+// ExecuteOrForwardLeaseKeepAlive refreshes a lease on the leader or forwards from a follower.
+func (s *RaftServer) ExecuteOrForwardLeaseKeepAlive(leaseID uint64) (state.LeaseInfo, error) {
+	return s.router.ExecuteOrForwardLeaseKeepAlive(leaseID)
+}
+
+// ExecuteOrForwardLeaseRevoke revokes a lease on the leader or forwards from a follower.
+func (s *RaftServer) ExecuteOrForwardLeaseRevoke(leaseID uint64) error {
+	return s.router.ExecuteOrForwardLeaseRevoke(leaseID)
+}
+
+// ExecuteOrForwardTransferLeader initiates graceful leadership transfer on the leader (or forwards).
+func (s *RaftServer) ExecuteOrForwardTransferLeader(targetID int) error {
+	return s.router.ExecuteOrForwardTransferLeader(targetID)
 }
 
 // ExecuteOrForwardPutWithClient executes a deduplicated PUT if leader, or forwards to leader if follower.

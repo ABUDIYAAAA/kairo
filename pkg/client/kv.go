@@ -19,6 +19,8 @@ type putRequestPayload struct {
 	Key             string  `json:"key"`
 	Value           string  `json:"value"`
 	ExpectedVersion *uint64 `json:"expected_version,omitempty"`
+	TTLMs           int64   `json:"ttl_ms,omitempty"`
+	LeaseID         uint64  `json:"lease_id,omitempty"`
 }
 
 type deleteRequestPayload struct {
@@ -182,8 +184,13 @@ func (c *Client) PrefixScan(ctx context.Context, prefix string, opts ...GetOptio
 }
 
 // Put updates or creates a key-value record unconditionally, returning the resulting KeyValue.
-func (c *Client) Put(ctx context.Context, key, value string) (*KeyValue, error) {
-	return c.putInternal(ctx, key, value, nil)
+// Optional WithTTL / WithLease options can be passed for expiring keys or distributed locks.
+func (c *Client) Put(ctx context.Context, key, value string, opts ...PutOption) (*KeyValue, error) {
+	var options PutOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	return c.putWithOptions(ctx, key, value, nil, options.TTL.Milliseconds(), options.LeaseID)
 }
 
 // CompareAndSwap conditionally sets a key's value only if its current version matches expectedVersion.
@@ -198,13 +205,17 @@ func (c *Client) CompareAndSwap(ctx context.Context, key string, expectedVersion
 }
 
 func (c *Client) putInternal(ctx context.Context, key, value string, expectedVersion *uint64) (*KeyValue, error) {
+	return c.putWithOptions(ctx, key, value, expectedVersion, 0, 0)
+}
+
+func (c *Client) putWithOptions(ctx context.Context, key, value string, expectedVersion *uint64, ttlMs int64, leaseID uint64) (*KeyValue, error) {
 	if err := validateKey(key); err != nil {
 		return nil, err
 	}
 
 	seqNum := c.writeSeq.Add(1)
 
-	if c.useBinary() {
+	if c.useBinary() && ttlMs == 0 && leaseID == 0 {
 		st, resp, err := c.binPool.do(ctx, wire.OpPut, wire.EncodePutReqWithClient(key, value, expectedVersion, c.clientID, seqNum))
 		if err == nil {
 			return decodeBinaryKV(key, st, resp)
@@ -218,6 +229,8 @@ func (c *Client) putInternal(ctx context.Context, key, value string, expectedVer
 		Key:             key,
 		Value:           value,
 		ExpectedVersion: expectedVersion,
+		TTLMs:           ttlMs,
+		LeaseID:         leaseID,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("kairo: failed to encode Put request: %w", err)

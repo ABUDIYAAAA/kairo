@@ -45,6 +45,8 @@ func encodeForwardError(err error) transport.ForwardErrorCode {
 		return transport.FwdErrNodeNotFound
 	case errors.Is(err, ErrLearnerNotCaughtUp):
 		return transport.FwdErrLearnerNotCaughtUp
+	case errors.Is(err, state.ErrLeaseNotFound):
+		return transport.FwdErrLeaseNotFound
 	default:
 		return transport.FwdErrUnknown
 	}
@@ -77,6 +79,8 @@ func decodeForwardError(code transport.ForwardErrorCode, msg string) error {
 		return ErrNodeNotFound
 	case transport.FwdErrLearnerNotCaughtUp:
 		return ErrLearnerNotCaughtUp
+	case transport.FwdErrLeaseNotFound:
+		return state.ErrLeaseNotFound
 	default:
 		if msg == "" {
 			return errors.New("forwarded operation failed")
@@ -95,6 +99,19 @@ func setReplyError(reply *transport.ClientForwardReply, err error) {
 // so the typed ErrorCode survives the RPC framing seam intact.
 func (r *ClientRouter) HandleClientForward(args *transport.ClientForwardArgs, reply *transport.ClientForwardReply) error {
 	s := r.server
+
+	// Raft §3.10 MsgTimeoutNow is sent by the current leader TO a follower target.
+	if args.Op == "TIMEOUT_NOW" {
+		_ = s.node.Step(Message{
+			Type: MsgTimeoutNow,
+			From: s.Leader(),
+			To:   s.id,
+			Term: args.SeqNum,
+		})
+		reply.Status = "ok"
+		return nil
+	}
+
 	if s.Role() != state.Leader {
 		setReplyError(reply, ErrNotLeader)
 		return nil
@@ -102,20 +119,49 @@ func (r *ClientRouter) HandleClientForward(args *transport.ClientForwardArgs, re
 
 	switch args.Op {
 	case "PUT":
-		item, err := s.Propose(state.Command{
-			Op:              state.OpPut,
-			Key:             args.Key,
-			Value:           args.Value,
-			ClientID:        args.ClientID,
-			SequenceNum:     args.SeqNum,
-			ExpectedVersion: args.ExpectedVersion,
-		})
+		item, err := s.PutFull(args.ClientID, args.SeqNum, args.Key, args.Value, args.ExpectedVersion, args.TTLMs, args.LeaseID)
 		if err != nil {
 			setReplyError(reply, err)
 			return nil
 		}
 		reply.Item = item
 		reply.Status = "ok"
+		return nil
+
+	case "LEASE_GRANT":
+		info, err := s.GrantLease(args.TTLMs)
+		if err != nil {
+			setReplyError(reply, err)
+			return nil
+		}
+		reply.Item = state.Item{LeaseID: info.ID, ExpiresAt: info.ExpiresAt}
+		reply.Status = "ok"
+		return nil
+
+	case "LEASE_KEEPALIVE":
+		info, err := s.KeepAliveLease(args.LeaseID)
+		if err != nil {
+			setReplyError(reply, err)
+			return nil
+		}
+		reply.Item = state.Item{LeaseID: info.ID, ExpiresAt: info.ExpiresAt}
+		reply.Status = "ok"
+		return nil
+
+	case "LEASE_REVOKE":
+		if err := s.RevokeLease(args.LeaseID); err != nil {
+			setReplyError(reply, err)
+			return nil
+		}
+		reply.Status = "revoked"
+		return nil
+
+	case "TRANSFER_LEADER":
+		if err := s.TransferLeader(int(args.SeqNum)); err != nil {
+			setReplyError(reply, err)
+			return nil
+		}
+		reply.Status = "transferring"
 		return nil
 
 	case "DELETE":
@@ -193,11 +239,11 @@ func (r *ClientRouter) forwardToLeader(args transport.ClientForwardArgs) (transp
 	return reply, nil
 }
 
-// ExecuteOrForwardPutWithClient executes a deduplicated PUT if leader, or forwards to the cluster leader if follower.
-func (r *ClientRouter) ExecuteOrForwardPutWithClient(clientID string, seqNum uint64, key, value string, expectedVersion *uint64) (state.Item, error) {
+// ExecuteOrForwardPutWithOptions executes a PUT with optional dedup, CAS, TTL, and lease.
+func (r *ClientRouter) ExecuteOrForwardPutWithOptions(clientID string, seqNum uint64, key, value string, expectedVersion *uint64, ttlMs int64, leaseID uint64) (state.Item, error) {
 	s := r.server
 	if s.Role() == state.Leader {
-		return s.PutWithClientAndVersion(clientID, seqNum, key, value, expectedVersion)
+		return s.PutFull(clientID, seqNum, key, value, expectedVersion, ttlMs, leaseID)
 	}
 
 	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
@@ -207,6 +253,8 @@ func (r *ClientRouter) ExecuteOrForwardPutWithClient(clientID string, seqNum uin
 		ClientID:        clientID,
 		SeqNum:          seqNum,
 		ExpectedVersion: expectedVersion,
+		TTLMs:           ttlMs,
+		LeaseID:         leaseID,
 	})
 	if err != nil {
 		return state.Item{}, err
@@ -215,6 +263,83 @@ func (r *ClientRouter) ExecuteOrForwardPutWithClient(clientID string, seqNum uin
 		return state.Item{}, decodeForwardError(reply.ErrorCode, reply.Error)
 	}
 	return reply.Item, nil
+}
+
+// ExecuteOrForwardPutWithClient executes a deduplicated PUT if leader, or forwards to the cluster leader if follower.
+func (r *ClientRouter) ExecuteOrForwardPutWithClient(clientID string, seqNum uint64, key, value string, expectedVersion *uint64) (state.Item, error) {
+	return r.ExecuteOrForwardPutWithOptions(clientID, seqNum, key, value, expectedVersion, 0, 0)
+}
+
+func (r *ClientRouter) ExecuteOrForwardLeaseGrant(ttlMs int64) (state.LeaseInfo, error) {
+	s := r.server
+	if s.Role() == state.Leader {
+		return s.GrantLease(ttlMs)
+	}
+	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
+		Op:    "LEASE_GRANT",
+		TTLMs: ttlMs,
+	})
+	if err != nil {
+		return state.LeaseInfo{}, err
+	}
+	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
+		return state.LeaseInfo{}, decodeForwardError(reply.ErrorCode, reply.Error)
+	}
+	return state.LeaseInfo{ID: reply.Item.LeaseID, TTLMs: ttlMs, ExpiresAt: reply.Item.ExpiresAt}, nil
+}
+
+func (r *ClientRouter) ExecuteOrForwardLeaseKeepAlive(leaseID uint64) (state.LeaseInfo, error) {
+	s := r.server
+	if s.Role() == state.Leader {
+		return s.KeepAliveLease(leaseID)
+	}
+	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
+		Op:      "LEASE_KEEPALIVE",
+		LeaseID: leaseID,
+	})
+	if err != nil {
+		return state.LeaseInfo{}, err
+	}
+	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
+		return state.LeaseInfo{}, decodeForwardError(reply.ErrorCode, reply.Error)
+	}
+	return state.LeaseInfo{ID: reply.Item.LeaseID, ExpiresAt: reply.Item.ExpiresAt}, nil
+}
+
+func (r *ClientRouter) ExecuteOrForwardLeaseRevoke(leaseID uint64) error {
+	s := r.server
+	if s.Role() == state.Leader {
+		return s.RevokeLease(leaseID)
+	}
+	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
+		Op:      "LEASE_REVOKE",
+		LeaseID: leaseID,
+	})
+	if err != nil {
+		return err
+	}
+	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
+		return decodeForwardError(reply.ErrorCode, reply.Error)
+	}
+	return nil
+}
+
+func (r *ClientRouter) ExecuteOrForwardTransferLeader(targetID int) error {
+	s := r.server
+	if s.Role() == state.Leader {
+		return s.TransferLeader(targetID)
+	}
+	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
+		Op:     "TRANSFER_LEADER",
+		SeqNum: uint64(targetID),
+	})
+	if err != nil {
+		return err
+	}
+	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
+		return decodeForwardError(reply.ErrorCode, reply.Error)
+	}
+	return nil
 }
 
 // ExecuteOrForwardPut executes a PUT if leader, or transparently forwards to the cluster leader if follower.

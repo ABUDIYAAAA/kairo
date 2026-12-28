@@ -766,6 +766,16 @@ const (
 	snapshotEnvelopeHeader         = 12 // [4B magic][4B version][4B crc32c]
 )
 
+// EncodeSnapshotFile wraps a v2 snapshot payload in the CRC32C-checksummed KSNP envelope.
+func EncodeSnapshotFile(payload []byte) []byte {
+	return encodeChecksummedFile(snapshotDataMagic, payload)
+}
+
+// DecodeSnapshotFile verifies the KSNP magic, version 2, and CRC32C checksum, returning the inner payload.
+func DecodeSnapshotFile(raw []byte) ([]byte, error) {
+	return decodeChecksummedFile(snapshotDataMagic, raw)
+}
+
 func encodeChecksummedFile(magic [4]byte, payload []byte) []byte {
 	buf := make([]byte, snapshotEnvelopeHeader+len(payload))
 	copy(buf[0:4], magic[:])

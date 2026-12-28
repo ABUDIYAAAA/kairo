@@ -511,6 +511,7 @@ func (d *ClusterDirectory) sendRPC(m Message, addr string) {
 			LastLogIndex: m.Index,
 			LastLogTerm:  m.LogTerm,
 			PreVote:      m.Type == MsgPreVote,
+			Force:        m.Force,
 		}
 		var reply transport.RequestVoteReply
 		if err := d.transport.RequestVote(addr, &args, &reply); err == nil {
@@ -632,5 +633,12 @@ func (d *ClusterDirectory) sendRPC(m Message, addr string) {
 			To:   m.From,
 			Term: reply.Term,
 		})
+
+	case MsgTimeoutNow:
+		var reply transport.ClientForwardReply
+		_ = d.transport.ClientForward(addr, &transport.ClientForwardArgs{
+			Op:     "TIMEOUT_NOW",
+			SeqNum: m.Term,
+		}, &reply)
 	}
 }
