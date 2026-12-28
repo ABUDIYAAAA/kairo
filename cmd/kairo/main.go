@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"github.com/ABUDIYAAAA/kairo/internal/auth"
 	"github.com/ABUDIYAAAA/kairo/internal/raft"
 	"github.com/ABUDIYAAAA/kairo/internal/storage"
+	"github.com/ABUDIYAAAA/kairo/internal/tlsutil"
 	"github.com/ABUDIYAAAA/kairo/internal/transport"
 	"github.com/ABUDIYAAAA/kairo/internal/wire"
 )
@@ -73,13 +75,15 @@ func setupLogger(levelStr, formatStr string) {
 	slog.SetDefault(logger)
 }
 
-func startClientServer(addr string, backend *raft.RaftServer, authMgr *auth.Manager) (*http.Server, *wire.Server) {
+func startClientServer(addr string, backend *raft.RaftServer, authMgr *auth.Manager, tlsCfg *tls.Config) (*http.Server, *wire.Server) {
 	wireSrv := wire.NewHandlerServer(backend, authMgr)
 	server := &http.Server{
 		Addr:              addr,
 		Handler:           api.NewHandler(backend, authMgr),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	ln, err := net.Listen("tcp", addr)
@@ -87,7 +91,7 @@ func startClientServer(addr string, backend *raft.RaftServer, authMgr *auth.Mana
 		slog.Error("client server failed to listen", "addr", addr, "error", err)
 		return server, wireSrv
 	}
-	muxLn := wire.NewMuxListener(ln, wireSrv.ServeConn)
+	muxLn := wire.NewMuxListenerWithTLS(ln, tlsCfg, wireSrv.ServeConn)
 
 	go func() {
 		if err := server.Serve(muxLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -122,6 +126,14 @@ func main() {
 	preVote := flag.Bool("pre-vote", true, "Enable Pre-Vote protocol (Ongaro §9.6) to prevent election disruptions")
 	maxMemory := flag.String("max-memory", "", "Maximum memory capacity limit before eviction/rejection (e.g. 512MB, 1GB; 0 or empty for unlimited)")
 	evictionPolicy := flag.String("eviction-policy", "", "Eviction policy when max-memory is reached: 'reject' (default) or 'lru'")
+	clusterSecret := flag.String("cluster-secret", "", "Shared secret for Raft :8000 peer authentication (required; defaults to KAIRO_CLUSTER_SECRET)")
+	tlsCert := flag.String("tls-cert", "", "Path to client TLS certificate PEM file (defaults to KAIRO_TLS_CERT)")
+	tlsKey := flag.String("tls-key", "", "Path to client TLS private key PEM file (defaults to KAIRO_TLS_KEY)")
+	tlsCA := flag.String("tls-ca", "", "Path to client TLS CA PEM file for mTLS (defaults to KAIRO_TLS_CA)")
+	tlsClientAuth := flag.Bool("tls-client-auth", false, "Require client TLS certificates (mTLS; defaults to KAIRO_TLS_CLIENT_AUTH)")
+	peerTLSCert := flag.String("peer-tls-cert", "", "Path to Raft peer mTLS certificate PEM file (defaults to KAIRO_PEER_TLS_CERT)")
+	peerTLSKey := flag.String("peer-tls-key", "", "Path to Raft peer mTLS private key PEM file (defaults to KAIRO_PEER_TLS_KEY)")
+	peerTLSCA := flag.String("peer-tls-ca", "", "Path to Raft peer mTLS CA PEM file (defaults to KAIRO_PEER_TLS_CA)")
 
 	flag.Parse()
 
@@ -140,10 +152,45 @@ func main() {
 		PreVote:        *preVote,
 		MaxMemory:      *maxMemory,
 		EvictionPolicy: *evictionPolicy,
+		ClusterSecret:  *clusterSecret,
+		TLSCert:        *tlsCert,
+		TLSKey:         *tlsKey,
+		TLSCA:          *tlsCA,
+		TLSClientAuth:  *tlsClientAuth,
+		PeerTLSCert:    *peerTLSCert,
+		PeerTLSKey:     *peerTLSKey,
+		PeerTLSCA:      *peerTLSCA,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to resolve configuration: %v\n", err)
 		os.Exit(1)
+	}
+
+	if cfg.ClusterSecret == "" {
+		fmt.Fprintln(os.Stderr, "error: KAIRO_CLUSTER_SECRET (or -cluster-secret) is required to authenticate internal Raft RPCs")
+		os.Exit(1)
+	}
+
+	var clientTLS, peerServerTLS, peerClientTLS *tls.Config
+	if cfg.TLSCert != "" || cfg.TLSKey != "" {
+		clientTLS, err = tlsutil.BuildServerTLS(cfg.TLSCert, cfg.TLSKey, cfg.TLSCA, cfg.TLSClientAuth)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "invalid client TLS configuration: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	if cfg.PeerTLSCert != "" || cfg.PeerTLSKey != "" {
+		requirePeerCert := cfg.PeerTLSCA != ""
+		peerServerTLS, err = tlsutil.BuildServerTLS(cfg.PeerTLSCert, cfg.PeerTLSKey, cfg.PeerTLSCA, requirePeerCert)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "invalid peer server TLS configuration: %v\n", err)
+			os.Exit(1)
+		}
+		peerClientTLS, err = tlsutil.BuildClientTLS(cfg.PeerTLSCA, cfg.PeerTLSCert, cfg.PeerTLSKey, "", false)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "invalid peer client TLS configuration: %v\n", err)
+			os.Exit(1)
+		}
 	}
 
 	setupLogger(cfg.LogLevel, cfg.LogFormat)
@@ -172,6 +219,12 @@ func main() {
 	fatalCh := make(chan error, 1)
 
 	// 3. Initialize RaftServer (coordinates I/O around pure Raft FSM via Ready batches)
+	peerClient := transport.NewClientWithOptions(150*time.Millisecond, transport.Options{
+		ClusterSecret: cfg.ClusterSecret,
+		TLSConfig:     peerClientTLS,
+	})
+	defer peerClient.Close()
+
 	serverCfg := raft.ServerConfig{
 		ID:             cfg.NodeID,
 		Addr:           cfg.Addr,
@@ -179,6 +232,7 @@ func main() {
 		Peers:          cfg.Peers,
 		ClientPeers:    cfg.ClientPeers,
 		Storage:        store,
+		Transport:      peerClient,
 		DisablePreVote: !cfg.PreVote,
 		MaxMemoryBytes: cfg.MaxMemoryBytes,
 		EvictionPolicy: cfg.EvictionPolicy,
@@ -197,20 +251,23 @@ func main() {
 	}
 	defer rServer.Stop()
 
-	// 4. Start internal RPC server
-	srv, err := transport.NewServer(cfg.Addr, rServer)
+	// 4. Start authenticated internal Raft RPC server (KRT1 HMAC-SHA256 + optional mTLS 1.3)
+	srv, err := transport.NewServerWithOptions(cfg.Addr, rServer, transport.Options{
+		ClusterSecret: cfg.ClusterSecret,
+		TLSConfig:     peerServerTLS,
+	})
 	if err != nil {
 		slog.Error("failed to start transport server", "addr", cfg.Addr, "error", err)
 		os.Exit(1)
 	}
 	defer srv.Close()
 
-	// 5. Initialize persistent authentication (volume purge required to reset)
+	// 5. Initialize persistent Argon2id authentication (hard-fails if KAIRO_AUTH_PASSWORD is unset on first boot)
 	authUser := os.Getenv("KAIRO_AUTH_USER")
 	authPass := os.Getenv("KAIRO_AUTH_PASSWORD")
 	authMgr, err := auth.InitOrLoadCredentials(cfg.DataDir, authUser, authPass)
 	if err != nil {
-		slog.Error("failed to initialize auth credentials", "error", err)
+		fmt.Fprintf(os.Stderr, "failed to initialize auth credentials: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -221,7 +278,7 @@ func main() {
 
 	// 6. Start HTTP & Binary TCP client servers for linearizable KV operations
 	if cfg.BinaryAddr != "" {
-		binSrv, binErr := wire.NewServer(cfg.BinaryAddr, rServer, authMgr)
+		binSrv, binErr := wire.NewServerWithTLS(cfg.BinaryAddr, rServer, authMgr, clientTLS)
 		if binErr != nil {
 			slog.Warn("failed to start binary client server", "addr", cfg.BinaryAddr, "error", binErr)
 		} else {
@@ -230,7 +287,7 @@ func main() {
 		}
 	}
 
-	httpSrv, muxWireSrv := startClientServer(cfg.ClientAddr, rServer, authMgr)
+	httpSrv, muxWireSrv := startClientServer(cfg.ClientAddr, rServer, authMgr, clientTLS)
 	defer func() {
 		_ = muxWireSrv.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -241,7 +298,20 @@ func main() {
 	slog.Info("node initialized and running",
 		slog.Int("node_id", cfg.NodeID),
 		slog.String("client_api", cfg.ClientAddr),
+		slog.Bool("client_tls", clientTLS != nil),
+		slog.Bool("peer_mtls", peerServerTLS != nil),
 	)
+
+	// Support hot credential reload via SIGHUP
+	hupCh := make(chan os.Signal, 1)
+	signal.Notify(hupCh, syscall.SIGHUP)
+	go func() {
+		for range hupCh {
+			if err := authMgr.Reload(); err != nil {
+				slog.Error("failed to reload auth.json on SIGHUP", "error", err)
+			}
+		}
+	}()
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)

@@ -2,12 +2,14 @@ package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"time"
 
+	"github.com/ABUDIYAAAA/kairo/internal/auth"
 	"github.com/ABUDIYAAAA/kairo/internal/wire"
 )
 
@@ -18,14 +20,18 @@ type Config struct {
 	PollInterval time.Duration
 	AuthUser     string
 	AuthPassword string
+	AuthManager  *auth.Manager
+	ServerTLS    *tls.Config
+	UpstreamTLS  *tls.Config
 }
 
 // Server is the top-level Kairo proxy instance.
-// It multiplexes Kairo's binary KRP1 protocol and HTTP/1.1 on ListenAddr.
+// It multiplexes Kairo's binary KRP1 protocol and HTTP/1.1 on ListenAddr (optionally over TLS 1.3).
 type Server struct {
 	tracker   *ClusterTracker
 	httpSrv   *http.Server
 	wireProxy *WireProxy
+	serverTLS *tls.Config
 	muxLn     *wire.MuxListener
 }
 
@@ -35,17 +41,34 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, errors.New("at least one cluster seed endpoint is required")
 	}
 
+	if cfg.UpstreamTLS != nil {
+		upstreamTransport.TLSClientConfig = cfg.UpstreamTLS
+	}
+
 	tracker, err := NewClusterTracker(cfg.Endpoints, cfg.PollInterval, cfg.AuthUser, cfg.AuthPassword)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create cluster tracker: %w", err)
 	}
+	if cfg.UpstreamTLS != nil {
+		tracker.httpClient.Transport = upstreamTransport
+		tracker.sseClient.Transport = upstreamTransport
+	}
 
 	router := NewRouter(tracker, cfg.AuthUser, cfg.AuthPassword)
+	if cfg.AuthManager != nil {
+		router.authMgr = cfg.AuthManager
+	}
 	wireProxy := NewWireProxy(tracker, cfg.AuthUser, cfg.AuthPassword)
+	if cfg.AuthManager != nil {
+		wireProxy.authMgr = cfg.AuthManager
+	}
+	wireProxy.upstreamTLS = cfg.UpstreamTLS
 
 	httpSrv := &http.Server{
-		Addr:    cfg.ListenAddr,
-		Handler: router,
+		Addr:              cfg.ListenAddr,
+		Handler:           router,
+		ReadHeaderTimeout: 5 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 		// Note: We don't set a hard WriteTimeout because /watch endpoints are persistent SSE streams
 	}
 
@@ -53,6 +76,7 @@ func NewServer(cfg Config) (*Server, error) {
 		tracker:   tracker,
 		httpSrv:   httpSrv,
 		wireProxy: wireProxy,
+		serverTLS: cfg.ServerTLS,
 	}, nil
 }
 
@@ -64,7 +88,7 @@ func (s *Server) Start() error {
 	if err != nil {
 		return err
 	}
-	s.muxLn = wire.NewMuxListener(ln, s.wireProxy.ServeConn)
+	s.muxLn = wire.NewMuxListenerWithTLS(ln, s.serverTLS, s.wireProxy.ServeConn)
 	return s.httpSrv.Serve(s.muxLn)
 }
 

@@ -323,14 +323,14 @@ func runContainerChaosHarness(
 	fmt.Printf("[*] Generating client traffic against Docker containers for %v...\n", duration)
 
 	var (
-		totalAttempts    atomic.Uint64
-		successfulOps    atomic.Uint64
-		failedOps        atomic.Uint64
-		errNoLeader      atomic.Uint64
-		errNodeCrashed   atomic.Uint64
-		errNetworkDrop   atomic.Uint64
-		errOCCConflict   atomic.Uint64
-		errOther         atomic.Uint64
+		totalAttempts  atomic.Uint64
+		successfulOps  atomic.Uint64
+		failedOps      atomic.Uint64
+		errNoLeader    atomic.Uint64
+		errNodeCrashed atomic.Uint64
+		errNetworkDrop atomic.Uint64
+		errOCCConflict atomic.Uint64
+		errOther       atomic.Uint64
 
 		putsCompleted    atomic.Uint64
 		linearGetsDone   atomic.Uint64

@@ -66,9 +66,17 @@ describe.skipIf(!existsSync(KAIRO_BIN))('KairoClient KRP1 Binary Protocol (live 
         `-client-addr=127.0.0.1:${clientPort}`,
         `-binary-addr=127.0.0.1:${binPort}`,
         `-data-dir=${dataDir}`,
+        '-cluster-secret=test-cluster-secret',
         '-log-level=error',
       ],
-      { stdio: 'ignore' },
+      {
+        stdio: 'ignore',
+        env: {
+          ...process.env,
+          KAIRO_AUTH_USER: 'kairo',
+          KAIRO_AUTH_PASSWORD: 'kairo-secret',
+        },
+      },
     );
 
     await waitForReady(clientPort);

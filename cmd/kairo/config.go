@@ -30,6 +30,14 @@ type Config struct {
 	ClientTemplate      string
 	MaxMemoryBytes      int64
 	EvictionPolicy      string
+	ClusterSecret       string
+	TLSCert             string
+	TLSKey              string
+	TLSCA               string
+	TLSClientAuth       bool
+	PeerTLSCert         string
+	PeerTLSKey          string
+	PeerTLSCA           string
 }
 
 // ConfigFlags contains raw command-line flag inputs.
@@ -47,6 +55,14 @@ type ConfigFlags struct {
 	PeerTemplate   string
 	MaxMemory      string
 	EvictionPolicy string
+	ClusterSecret  string
+	TLSCert        string
+	TLSKey         string
+	TLSCA          string
+	TLSClientAuth  bool
+	PeerTLSCert    string
+	PeerTLSKey     string
+	PeerTLSCA      string
 }
 
 // detectIDFromHostname attempts to parse a trailing number from the hostname (e.g. "kairo-1" -> 1, "node_2" -> 2).
@@ -241,5 +257,31 @@ func ResolveConfig(flags ConfigFlags) (Config, error) {
 	}
 	cfg.EvictionPolicy = evictionPolicy
 
+	// 11. Cluster Secret & TLS configuration
+	cfg.ClusterSecret = strings.TrimSpace(flags.ClusterSecret)
+	if cfg.ClusterSecret == "" {
+		cfg.ClusterSecret = strings.TrimSpace(os.Getenv("KAIRO_CLUSTER_SECRET"))
+	}
+	cfg.TLSCert = firstNonEmpty(flags.TLSCert, os.Getenv("KAIRO_TLS_CERT"))
+	cfg.TLSKey = firstNonEmpty(flags.TLSKey, os.Getenv("KAIRO_TLS_KEY"))
+	cfg.TLSCA = firstNonEmpty(flags.TLSCA, os.Getenv("KAIRO_TLS_CA"))
+	if env := os.Getenv("KAIRO_TLS_CLIENT_AUTH"); env != "" {
+		if b, err := strconv.ParseBool(env); err == nil {
+			cfg.TLSClientAuth = b
+		}
+	} else {
+		cfg.TLSClientAuth = flags.TLSClientAuth
+	}
+	cfg.PeerTLSCert = firstNonEmpty(flags.PeerTLSCert, os.Getenv("KAIRO_PEER_TLS_CERT"))
+	cfg.PeerTLSKey = firstNonEmpty(flags.PeerTLSKey, os.Getenv("KAIRO_PEER_TLS_KEY"))
+	cfg.PeerTLSCA = firstNonEmpty(flags.PeerTLSCA, os.Getenv("KAIRO_PEER_TLS_CA"))
+
 	return cfg, nil
+}
+
+func firstNonEmpty(a, b string) string {
+	if s := strings.TrimSpace(a); s != "" {
+		return s
+	}
+	return strings.TrimSpace(b)
 }

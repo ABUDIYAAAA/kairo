@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
@@ -15,6 +16,35 @@ import (
 	"github.com/ABUDIYAAAA/kairo/internal/state"
 	"github.com/ABUDIYAAAA/kairo/internal/storage"
 )
+
+const maxHTTPBodyBytes = 16 << 20 // 16 MB upper bound on HTTP JSON request bodies
+
+func decodeBoundedJSON(w http.ResponseWriter, r *http.Request, dst any) (tooLarge bool, err error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxHTTPBodyBytes)
+	err = json.NewDecoder(r.Body).Decode(dst)
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			return true, err
+		}
+	}
+	return false, err
+}
+
+func writeForbidden(w http.ResponseWriter, r *http.Request, action, target string) {
+	u := auth.UserFromContext(r.Context())
+	uname := ""
+	if u != nil {
+		uname = u.Username
+	}
+	slog.Warn("audit: authorization denied",
+		slog.String("username", uname),
+		slog.String("action", action),
+		slog.String("target", target),
+		slog.String("path", r.URL.Path),
+	)
+	writeCodedError(w, http.StatusForbidden, "FORBIDDEN", fmt.Sprintf("forbidden: %s not permitted", action))
+}
 
 // KVService defines the narrow KV and watch surface required by HTTP endpoints.
 type KVService interface {
@@ -118,6 +148,13 @@ func writeDomainError(w http.ResponseWriter, err error) {
 // NewHandler creates an http.Handler that routes client requests to a NodeBackend.
 // Authentication is always enabled and mandatory for all operational endpoints.
 func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
+	var mgr *auth.Manager
+	if len(authMgr) > 0 && authMgr[0] != nil {
+		mgr = authMgr[0]
+	} else {
+		mgr = auth.NewStaticManager(auth.DefaultUsername, auth.DefaultPassword)
+	}
+
 	mux := http.NewServeMux()
 
 	healthHandler := func(w http.ResponseWriter, r *http.Request) {
@@ -146,7 +183,7 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
   </head>
   <body>
     <script id="api-reference" data-url="/openapi.yaml"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.25.66" integrity="sha384-EqAIu1RpTJhOBHT0SCUmFWFzUH83zoitbAVL+5L+6LXHK3nKMIKxzAbQ30sYGNfs" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   </body>
 </html>`
 		_, _ = w.Write([]byte(scalarHTML))
@@ -185,6 +222,10 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 	})
 
 	mux.HandleFunc("/cluster/events", func(w http.ResponseWriter, r *http.Request) {
+		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanAdmin() {
+			writeForbidden(w, r, "cluster_events", r.URL.Path)
+			return
+		}
 		flusher, ok := w.(http.Flusher)
 		if !ok {
 			writeError(w, http.StatusInternalServerError, "streaming unsupported")
@@ -239,11 +280,19 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			writeError(w, http.StatusBadRequest, "key required")
 			return
 		}
+		u := auth.UserFromContext(r.Context())
+		if u != nil && !u.CanRead(key) {
+			writeForbidden(w, r, "read", key)
+			return
+		}
 
 		if r.URL.Query().Get("prefix") == "true" {
 			items := rs.ScanPrefix(key)
 			var kvs []map[string]any
 			for k, item := range items {
+				if u != nil && !u.CanRead(k) {
+					continue
+				}
 				kvs = append(kvs, map[string]any{
 					"key":          k,
 					"value":        item.Value,
@@ -290,8 +339,15 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			Value           string  `json:"value"`
 			ExpectedVersion *uint64 `json:"expected_version,omitempty"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Key == "" {
+		if tooLarge, err := decodeBoundedJSON(w, r, &req); tooLarge {
+			writeCodedError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
+			return
+		} else if err != nil || req.Key == "" {
 			writeError(w, http.StatusBadRequest, "invalid JSON, key required")
+			return
+		}
+		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanWrite(req.Key) {
+			writeForbidden(w, r, "write", req.Key)
 			return
 		}
 		item, err := rs.ExecuteOrForwardPut(req.Key, req.Value, req.ExpectedVersion)
@@ -316,8 +372,15 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		var req struct {
 			Key string `json:"key"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Key == "" {
+		if tooLarge, err := decodeBoundedJSON(w, r, &req); tooLarge {
+			writeCodedError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
+			return
+		} else if err != nil || req.Key == "" {
 			writeError(w, http.StatusBadRequest, "invalid JSON, key required")
+			return
+		}
+		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanWrite(req.Key) {
+			writeForbidden(w, r, "delete", req.Key)
 			return
 		}
 		item, err := rs.ExecuteOrForwardDelete(req.Key)
@@ -335,6 +398,10 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 	})
 
 	mux.HandleFunc("/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanAdmin() {
+			writeForbidden(w, r, "snapshot", r.URL.Path)
+			return
+		}
 		if err := rs.Snapshot(); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -346,6 +413,10 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		key := r.URL.Query().Get("key")
 		if key == "" {
 			writeError(w, http.StatusBadRequest, "missing key query param")
+			return
+		}
+		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanRead(key) {
+			writeForbidden(w, r, "watch", key)
 			return
 		}
 
@@ -458,12 +529,19 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
+		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanAdmin() {
+			writeForbidden(w, r, "member_add", r.URL.Path)
+			return
+		}
 		var req struct {
 			ID         int    `json:"id"`
 			Addr       string `json:"addr"`
 			ClientAddr string `json:"client_addr,omitempty"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID <= 0 || req.Addr == "" {
+		if tooLarge, err := decodeBoundedJSON(w, r, &req); tooLarge {
+			writeCodedError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
+			return
+		} else if err != nil || req.ID <= 0 || req.Addr == "" {
 			writeError(w, http.StatusBadRequest, "valid positive id and addr required")
 			return
 		}
@@ -491,10 +569,17 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
+		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanAdmin() {
+			writeForbidden(w, r, "member_promote", r.URL.Path)
+			return
+		}
 		var req struct {
 			ID int `json:"id"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID <= 0 {
+		if tooLarge, err := decodeBoundedJSON(w, r, &req); tooLarge {
+			writeCodedError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
+			return
+		} else if err != nil || req.ID <= 0 {
 			writeError(w, http.StatusBadRequest, "valid positive id required")
 			return
 		}
@@ -520,10 +605,17 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
+		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanAdmin() {
+			writeForbidden(w, r, "member_remove", r.URL.Path)
+			return
+		}
 		var req struct {
 			ID int `json:"id"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID <= 0 {
+		if tooLarge, err := decodeBoundedJSON(w, r, &req); tooLarge {
+			writeCodedError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
+			return
+		} else if err != nil || req.ID <= 0 {
 			writeError(w, http.StatusBadRequest, "valid positive id required")
 			return
 		}
@@ -544,12 +636,91 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		})
 	})
 
-	var mgr *auth.Manager
-	if len(authMgr) > 0 && authMgr[0] != nil {
-		mgr = authMgr[0]
-	} else {
-		mgr = auth.NewStaticManager(auth.DefaultUsername, auth.DefaultPassword)
-	}
+	mux.HandleFunc("/auth/users", func(w http.ResponseWriter, r *http.Request) {
+		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanAdmin() {
+			writeForbidden(w, r, "auth_users", r.URL.Path)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, map[string]any{"users": mgr.ListUsers()})
+		case http.MethodPost:
+			var req struct {
+				Username string    `json:"username"`
+				Password string    `json:"password"`
+				Role     auth.Role `json:"role"`
+				Prefixes []string  `json:"prefixes,omitempty"`
+			}
+			if tooLarge, err := decodeBoundedJSON(w, r, &req); tooLarge {
+				writeCodedError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
+				return
+			} else if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid JSON")
+				return
+			}
+			if err := mgr.UpsertUser(req.Username, req.Password, req.Role, req.Prefixes); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "username": req.Username, "role": req.Role})
+		case http.MethodDelete:
+			var req struct {
+				Username string `json:"username"`
+			}
+			if tooLarge, err := decodeBoundedJSON(w, r, &req); tooLarge {
+				writeCodedError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
+				return
+			} else if err != nil || req.Username == "" {
+				writeError(w, http.StatusBadRequest, "username required")
+				return
+			}
+			if err := mgr.DeleteUser(req.Username); err != nil {
+				if errors.Is(err, auth.ErrUserNotFound) {
+					writeError(w, http.StatusNotFound, err.Error())
+					return
+				}
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "username": req.Username})
+		default:
+			writeError(w, http.StatusMethodNotAllowed, "GET, POST, or DELETE required")
+		}
+	})
+
+	mux.HandleFunc("/auth/rotate", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanAdmin() {
+			writeForbidden(w, r, "auth_rotate", r.URL.Path)
+			return
+		}
+		var req struct {
+			Username    string `json:"username"`
+			NewPassword string `json:"new_password"`
+		}
+		if tooLarge, err := decodeBoundedJSON(w, r, &req); tooLarge {
+			writeCodedError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
+			return
+		} else if err != nil || req.NewPassword == "" {
+			writeError(w, http.StatusBadRequest, "new_password required")
+			return
+		}
+		if req.Username == "" {
+			req.Username = mgr.Username()
+		}
+		if err := mgr.RotatePassword(req.Username, req.NewPassword); err != nil {
+			if errors.Is(err, auth.ErrUserNotFound) {
+				writeError(w, http.StatusNotFound, err.Error())
+				return
+			}
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "rotated", "username": req.Username})
+	})
 
 	metadataMiddleware := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if rs != nil {

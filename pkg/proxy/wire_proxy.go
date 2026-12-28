@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -19,6 +20,8 @@ const (
 	wireWriteChanCap    = 4096
 	wireConnsPerBackend = 4
 	wirePendingShards   = 16
+	wireHandshakeTO     = 5 * time.Second
+	wireMaxClientConns  = 10000
 )
 
 type wireOutFrame struct {
@@ -51,8 +54,15 @@ type upstreamWireConn struct {
 	watches map[uint64]func(payload []byte, closed bool)
 }
 
-func dialUpstreamWireConn(addr, user, pass string, timeout time.Duration) (*upstreamWireConn, error) {
-	conn, err := net.DialTimeout("tcp", addr, timeout)
+func dialUpstreamWireConn(addr, user, pass string, timeout time.Duration, tlsCfg *tls.Config) (*upstreamWireConn, error) {
+	var conn net.Conn
+	var err error
+	if tlsCfg != nil {
+		d := &net.Dialer{Timeout: timeout}
+		conn, err = tls.DialWithDialer(d, "tcp", addr, tlsCfg)
+	} else {
+		conn, err = net.DialTimeout("tcp", addr, timeout)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -247,7 +257,7 @@ func (p *upstreamConnPool) getFast() *upstreamWireConn {
 	return nil
 }
 
-func (p *upstreamConnPool) getOrDial(user, pass string, timeout time.Duration) (*upstreamWireConn, error) {
+func (p *upstreamConnPool) getOrDial(user, pass string, timeout time.Duration, tlsCfg *tls.Config) (*upstreamWireConn, error) {
 	idx := int(p.rr.Add(1) % wireConnsPerBackend)
 	if c := p.slots[idx].Load(); c != nil && !c.closed.Load() {
 		return c, nil
@@ -257,7 +267,7 @@ func (p *upstreamConnPool) getOrDial(user, pass string, timeout time.Duration) (
 	if c := p.slots[idx].Load(); c != nil && !c.closed.Load() {
 		return c, nil
 	}
-	c, err := dialUpstreamWireConn(p.addr, user, pass, timeout)
+	c, err := dialUpstreamWireConn(p.addr, user, pass, timeout, tlsCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -287,6 +297,7 @@ type WireProxy struct {
 	user        string
 	pass        string
 	dialTimeout time.Duration
+	upstreamTLS *tls.Config
 
 	upMu      sync.RWMutex
 	upstreams map[string]*upstreamConnPool
@@ -358,6 +369,11 @@ func (wp *WireProxy) ServeConn(conn net.Conn) {
 		return
 	default:
 	}
+	if len(wp.conns) >= wireMaxClientConns {
+		wp.connMu.Unlock()
+		_ = conn.Close()
+		return
+	}
 	wp.conns[conn] = struct{}{}
 	wp.connMu.Unlock()
 
@@ -405,14 +421,24 @@ func (wp *WireProxy) pickNode(opCode byte, payload []byte) (*Node, bool) {
 }
 
 func (wp *WireProxy) serveConn(c net.Conn) {
+	remoteAddr := ""
+	if c.RemoteAddr() != nil {
+		remoteAddr = c.RemoteAddr().String()
+	}
+	if wp.authMgr.IsRateLimited(remoteAddr) {
+		return
+	}
+
 	br := bufio.NewReaderSize(c, wireTCPBufSize)
 	bw := bufio.NewWriterSize(c, wireTCPBufSize)
 
+	_ = c.SetDeadline(time.Now().Add(wireHandshakeTO))
 	user, pass, err := wire.ReadHandshake(br)
 	if err != nil {
 		return
 	}
-	if !wp.authMgr.Verify(user, pass) {
+	if _, ok := wp.authMgr.VerifyUser(user, pass); !ok {
+		wp.authMgr.RecordAuthFailure(remoteAddr, "proxy-krp1", user)
 		_ = wire.WriteHandshakeReply(bw, wire.StatusUnauthorized, 0)
 		_ = bw.Flush()
 		return
@@ -427,6 +453,7 @@ func (wp *WireProxy) serveConn(c net.Conn) {
 	if err := bw.Flush(); err != nil {
 		return
 	}
+	_ = c.SetDeadline(time.Time{})
 
 	writeCh := make(chan wireOutFrame, wireWriteChanCap)
 	connDone := make(chan struct{})
@@ -567,7 +594,7 @@ func (wp *WireProxy) proxyWatch(
 	}
 	node.TotalRequests.Add(1)
 	pool := wp.getPool(node.URL.Host)
-	uc, err := pool.getOrDial(wp.user, wp.pass, wp.dialTimeout)
+	uc, err := pool.getOrDial(wp.user, wp.pass, wp.dialTimeout, wp.upstreamTLS)
 	if err != nil {
 		wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: wire.StatusError, payload: []byte(err.Error())})
 		return
@@ -671,7 +698,7 @@ func (wp *WireProxy) forwardWithDialOrFailover(
 	}
 
 	pool := wp.getPool(node.URL.Host)
-	uc, err := pool.getOrDial(wp.user, wp.pass, wp.dialTimeout)
+	uc, err := pool.getOrDial(wp.user, wp.pass, wp.dialTimeout, wp.upstreamTLS)
 	if err != nil {
 		wp.retryFailover(writeCh, connDone, reqID, opCode, payload, node.GetID(), nil, isMutation)
 		return
@@ -740,7 +767,7 @@ func (wp *WireProxy) retryFailover(
 
 	target.TotalRequests.Add(1)
 	pool := wp.getPool(target.URL.Host)
-	uc, err := pool.getOrDial(wp.user, wp.pass, wp.dialTimeout)
+	uc, err := pool.getOrDial(wp.user, wp.pass, wp.dialTimeout, wp.upstreamTLS)
 	if err != nil {
 		wp.deliverReply(writeCh, connDone, wireOutFrame{reqID: reqID, status: wire.StatusNotLeader})
 		return

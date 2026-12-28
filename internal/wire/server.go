@@ -3,6 +3,7 @@ package wire
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -16,8 +17,11 @@ import (
 )
 
 const (
-	tcpBufSize   = 256 * 1024
-	writeChanCap = 4096
+	tcpBufSize         = 256 * 1024
+	writeChanCap       = 4096
+	defaultHandshakeTO = 5 * time.Second
+	defaultMaxConns    = 10000
+	defaultMaxInflight = 1024
 )
 
 type outFrame struct {
@@ -25,10 +29,10 @@ type outFrame struct {
 	status  byte
 	payload []byte
 	// Zero-alloc fast path for StatusOK item responses (avoids EncodeItemResp allocation)
-	hasItem     bool
-	itemVal     string
-	itemVer     uint64
-	itemModRev  uint64
+	hasItem    bool
+	itemVal    string
+	itemVer    uint64
+	itemModRev uint64
 }
 
 type watchBackend interface {
@@ -51,19 +55,27 @@ type KVBackend interface {
 	ExecuteOrForwardDelete(key string) (state.Item, error)
 }
 
-// Server serves Kairo's multiplexed, pipelined binary client protocol over TCP.
+// Server serves Kairo's multiplexed, pipelined binary client protocol over TCP (optionally TLS 1.3).
 type Server struct {
-	mu       sync.Mutex
-	listener net.Listener
-	rs       KVBackend
-	authMgr  *auth.Manager
-	conns    map[net.Conn]struct{}
-	quit     chan struct{}
-	wg       sync.WaitGroup
+	mu          sync.Mutex
+	listener    net.Listener
+	rs          KVBackend
+	authMgr     *auth.Manager
+	handshakeTO time.Duration
+	maxConns    int
+	maxInflight int
+	conns       map[net.Conn]struct{}
+	quit        chan struct{}
+	wg          sync.WaitGroup
 }
 
 // NewServer starts a multiplexed binary client TCP server bound to addr.
 func NewServer(addr string, rs KVBackend, authMgr *auth.Manager) (*Server, error) {
+	return NewServerWithTLS(addr, rs, authMgr, nil)
+}
+
+// NewServerWithTLS starts a multiplexed binary client TCP server (optionally wrapped in TLS 1.3).
+func NewServerWithTLS(addr string, rs KVBackend, authMgr *auth.Manager, tlsCfg *tls.Config) (*Server, error) {
 	if authMgr == nil {
 		authMgr = auth.NewStaticManager(auth.DefaultUsername, auth.DefaultPassword)
 	}
@@ -71,12 +83,18 @@ func NewServer(addr string, rs KVBackend, authMgr *auth.Manager) (*Server, error
 	if err != nil {
 		return nil, fmt.Errorf("wire: failed to listen on %s: %w", addr, err)
 	}
+	if tlsCfg != nil {
+		ln = tls.NewListener(ln, tlsCfg)
+	}
 	s := &Server{
-		listener: ln,
-		rs:       rs,
-		authMgr:  authMgr,
-		conns:    make(map[net.Conn]struct{}),
-		quit:     make(chan struct{}),
+		listener:    ln,
+		rs:          rs,
+		authMgr:     authMgr,
+		handshakeTO: defaultHandshakeTO,
+		maxConns:    defaultMaxConns,
+		maxInflight: defaultMaxInflight,
+		conns:       make(map[net.Conn]struct{}),
+		quit:        make(chan struct{}),
 	}
 	s.wg.Add(1)
 	go s.serve()
@@ -90,27 +108,27 @@ func NewHandlerServer(rs KVBackend, authMgr *auth.Manager) *Server {
 		authMgr = auth.NewStaticManager(auth.DefaultUsername, auth.DefaultPassword)
 	}
 	return &Server{
-		rs:      rs,
-		authMgr: authMgr,
-		conns:   make(map[net.Conn]struct{}),
-		quit:    make(chan struct{}),
+		rs:          rs,
+		authMgr:     authMgr,
+		handshakeTO: defaultHandshakeTO,
+		maxConns:    defaultMaxConns,
+		maxInflight: defaultMaxInflight,
+		conns:       make(map[net.Conn]struct{}),
+		quit:        make(chan struct{}),
 	}
 }
 
 // ServeConn serves a single binary client connection (e.g. dispatched by MuxListener).
 func (s *Server) ServeConn(conn net.Conn) {
-	select {
-	case <-s.quit:
+	if !s.tryTrackConn(conn) {
 		_ = conn.Close()
 		return
-	default:
 	}
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 		_ = tc.SetReadBuffer(tcpBufSize)
 		_ = tc.SetWriteBuffer(tcpBufSize)
 	}
-	s.trackConn(conn, true)
 	s.wg.Add(1)
 	defer s.wg.Done()
 	defer func() {
@@ -145,7 +163,10 @@ func (s *Server) serve() {
 			_ = tc.SetReadBuffer(tcpBufSize)
 			_ = tc.SetWriteBuffer(tcpBufSize)
 		}
-		s.trackConn(conn, true)
+		if !s.tryTrackConn(conn) {
+			_ = conn.Close()
+			continue
+		}
 		s.wg.Add(1)
 		go func(c net.Conn) {
 			defer s.wg.Done()
@@ -159,15 +180,26 @@ func (s *Server) serve() {
 }
 
 func (s *Server) serveConn(c net.Conn) {
+	remoteAddr := ""
+	if c.RemoteAddr() != nil {
+		remoteAddr = c.RemoteAddr().String()
+	}
+	if s.authMgr.IsRateLimited(remoteAddr) {
+		return
+	}
+
 	br := bufio.NewReaderSize(c, tcpBufSize)
 	bw := bufio.NewWriterSize(c, tcpBufSize)
 
-	// 1. Once-per-connection authentication handshake
+	// 1. Once-per-connection authentication handshake under strict deadline (blocks slowloris)
+	_ = c.SetDeadline(time.Now().Add(s.handshakeTO))
 	user, pass, err := ReadHandshake(br)
 	if err != nil {
 		return
 	}
-	if !s.authMgr.Verify(user, pass) {
+	principal, ok := s.authMgr.VerifyUser(user, pass)
+	if !ok {
+		s.authMgr.RecordAuthFailure(remoteAddr, "krp1", user)
 		_ = WriteHandshakeReply(bw, StatusUnauthorized, 0)
 		_ = bw.Flush()
 		return
@@ -182,6 +214,7 @@ func (s *Server) serveConn(c net.Conn) {
 	if err := bw.Flush(); err != nil {
 		return
 	}
+	_ = c.SetDeadline(time.Time{})
 
 	writeCh := make(chan outFrame, writeChanCap)
 	connDone := make(chan struct{})
@@ -227,11 +260,12 @@ func (s *Server) serveConn(c net.Conn) {
 	}()
 
 	var (
-		watchSeq   atomic.Uint64
-		watchesMu  sync.Mutex
-		watches    = make(map[uint64]context.CancelFunc)
-		handlerWG  sync.WaitGroup
-		scratch    = make([]byte, 0, 512)
+		watchSeq  atomic.Uint64
+		watchesMu sync.Mutex
+		watches   = make(map[uint64]context.CancelFunc)
+		handlerWG sync.WaitGroup
+		sem       = make(chan struct{}, s.maxInflight)
+		scratch   = make([]byte, 0, 512)
 	)
 
 	stopAllWatches := func() {
@@ -263,6 +297,13 @@ func (s *Server) serveConn(c net.Conn) {
 			if decErr != nil {
 				select {
 				case writeCh <- outFrame{reqID: reqID, status: StatusError, payload: []byte(decErr.Error())}:
+				case <-connDone:
+				}
+				continue
+			}
+			if !principal.CanRead(key) {
+				select {
+				case writeCh <- outFrame{reqID: reqID, status: StatusUnauthorized, payload: []byte("forbidden: read not permitted for key")}:
 				case <-connDone:
 				}
 				continue
@@ -308,10 +349,18 @@ func (s *Server) serveConn(c net.Conn) {
 		}
 
 		if opCode == OpWatch {
+			select {
+			case sem <- struct{}{}:
+			case <-connDone:
+				break
+			}
 			handlerWG.Add(1)
 			go func(id uint64, data []byte) {
-				defer handlerWG.Done()
-				s.handleWatch(id, data, writeCh, connDone, &watchSeq, &watchesMu, watches)
+				defer func() {
+					<-sem
+					handlerWG.Done()
+				}()
+				s.handleWatch(principal, id, data, writeCh, connDone, &watchSeq, &watchesMu, watches)
 			}(reqID, dataCopy)
 			continue
 		}
@@ -337,10 +386,18 @@ func (s *Server) serveConn(c net.Conn) {
 			continue
 		}
 
+		select {
+		case sem <- struct{}{}:
+		case <-connDone:
+			break
+		}
 		handlerWG.Add(1)
 		go func(id uint64, op byte, data []byte) {
-			defer handlerWG.Done()
-			st, respPayload := s.dispatch(op, data)
+			defer func() {
+				<-sem
+				handlerWG.Done()
+			}()
+			st, respPayload := s.dispatch(principal, op, data)
 			select {
 			case writeCh <- outFrame{reqID: id, status: st, payload: respPayload}:
 			case <-connDone:
@@ -368,6 +425,7 @@ func watchEventTypeToWire(t state.WatchEventType) byte {
 }
 
 func (s *Server) handleWatch(
+	principal *auth.User,
 	reqID uint64,
 	data []byte,
 	writeCh chan outFrame,
@@ -388,6 +446,13 @@ func (s *Server) handleWatch(
 	if err != nil {
 		select {
 		case writeCh <- outFrame{reqID: reqID, status: StatusError, payload: []byte(err.Error())}:
+		case <-connDone:
+		}
+		return
+	}
+	if !principal.CanRead(key) {
+		select {
+		case writeCh <- outFrame{reqID: reqID, status: StatusUnauthorized, payload: []byte("forbidden: watch not permitted for key")}:
 		case <-connDone:
 		}
 		return
@@ -536,7 +601,7 @@ func (s *Server) encodeItemOrErr(item state.Item, err error) (byte, []byte) {
 	}
 }
 
-func (s *Server) dispatch(opCode byte, data []byte) (byte, []byte) {
+func (s *Server) dispatch(principal *auth.User, opCode byte, data []byte) (byte, []byte) {
 	if s.rs == nil {
 		return StatusError, []byte("raft server unavailable")
 	}
@@ -545,6 +610,9 @@ func (s *Server) dispatch(opCode byte, data []byte) (byte, []byte) {
 		key, stale, err := DecodeGetReq(data)
 		if err != nil {
 			return StatusError, []byte(err.Error())
+		}
+		if !principal.CanRead(key) {
+			return StatusUnauthorized, []byte("forbidden: read not permitted for key")
 		}
 		var item state.Item
 		if stale {
@@ -559,6 +627,9 @@ func (s *Server) dispatch(opCode byte, data []byte) (byte, []byte) {
 		if err != nil {
 			return StatusError, []byte(err.Error())
 		}
+		if !principal.CanWrite(key) {
+			return StatusUnauthorized, []byte("forbidden: write not permitted for key")
+		}
 		item, err := s.rs.ExecuteOrForwardPut(key, val, expVer)
 		return s.encodeItemOrErr(item, err)
 
@@ -567,6 +638,9 @@ func (s *Server) dispatch(opCode byte, data []byte) (byte, []byte) {
 		if err != nil {
 			return StatusError, []byte(err.Error())
 		}
+		if !principal.CanWrite(key) {
+			return StatusUnauthorized, []byte("forbidden: delete not permitted for key")
+		}
 		item, err := s.rs.ExecuteOrForwardDelete(key)
 		return s.encodeItemOrErr(item, err)
 
@@ -574,6 +648,9 @@ func (s *Server) dispatch(opCode byte, data []byte) (byte, []byte) {
 		prefix, err := DecodeScanReq(data)
 		if err != nil {
 			return StatusError, []byte(err.Error())
+		}
+		if !principal.CanRead(prefix) {
+			return StatusUnauthorized, []byte("forbidden: scan not permitted for prefix")
 		}
 		scanner, ok := s.rs.(interface {
 			ScanPrefix(prefix string) map[string]state.Item
@@ -584,6 +661,9 @@ func (s *Server) dispatch(opCode byte, data []byte) (byte, []byte) {
 		items := scanner.ScanPrefix(prefix)
 		entries := make([]ScanEntry, 0, len(items))
 		for k, it := range items {
+			if !principal.CanRead(k) {
+				continue
+			}
 			entries = append(entries, ScanEntry{
 				Key:         k,
 				Value:       it.Value,
@@ -600,14 +680,20 @@ func (s *Server) dispatch(opCode byte, data []byte) (byte, []byte) {
 		}
 		resps := make([]BatchSubResp, len(reqs))
 		if canParallelizeBatch(reqs) {
-			// Fan out independent write sub-ops concurrently so Raft group-commits them in a single WAL fsync
-			// while preserving exact response ordering by index.
+			// Fan out independent write sub-ops concurrently (bounded by batchSem) so Raft group-commits
+			// them in a single WAL fsync while preserving exact response ordering by index.
+			const maxBatchParallel = 64
+			batchSem := make(chan struct{}, maxBatchParallel)
 			var wg sync.WaitGroup
 			wg.Add(len(reqs))
 			for i, r := range reqs {
+				batchSem <- struct{}{}
 				go func(idx int, sub BatchSubReq) {
-					defer wg.Done()
-					st, respPayload := s.dispatch(sub.OpCode, sub.Payload)
+					defer func() {
+						<-batchSem
+						wg.Done()
+					}()
+					st, respPayload := s.dispatch(principal, sub.OpCode, sub.Payload)
 					resps[idx] = BatchSubResp{Status: st, Payload: respPayload}
 				}(i, r)
 			}
@@ -619,7 +705,7 @@ func (s *Server) dispatch(opCode byte, data []byte) (byte, []byte) {
 				resps[i] = BatchSubResp{Status: StatusError, Payload: []byte("nested batch/watch unsupported")}
 				continue
 			}
-			st, respPayload := s.dispatch(r.OpCode, r.Payload)
+			st, respPayload := s.dispatch(principal, r.OpCode, r.Payload)
 			resps[i] = BatchSubResp{Status: st, Payload: respPayload}
 		}
 		return StatusOK, EncodeBatchResp(resps)
@@ -656,6 +742,21 @@ func canParallelizeBatch(reqs []BatchSubReq) bool {
 		}
 		seen[key] = struct{}{}
 	}
+	return true
+}
+
+func (s *Server) tryTrackConn(c net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case <-s.quit:
+		return false
+	default:
+	}
+	if len(s.conns) >= s.maxConns {
+		return false
+	}
+	s.conns[c] = struct{}{}
 	return true
 }
 

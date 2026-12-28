@@ -3,6 +3,7 @@ package client
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -90,9 +91,16 @@ type binConn struct {
 	watches map[uint64]chan wire.WireWatchEvent
 }
 
-func dialBinConn(ctx context.Context, addr, user, pass string, timeout time.Duration) (*binConn, error) {
+func dialBinConn(ctx context.Context, addr, user, pass string, timeout time.Duration, tlsCfg *tls.Config) (*binConn, error) {
 	d := net.Dialer{Timeout: timeout}
-	conn, err := d.DialContext(ctx, "tcp", addr)
+	var conn net.Conn
+	var err error
+	if tlsCfg != nil {
+		td := &tls.Dialer{NetDialer: &d, Config: tlsCfg}
+		conn, err = td.DialContext(ctx, "tcp", addr)
+	} else {
+		conn, err = d.DialContext(ctx, "tcp", addr)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -353,6 +361,7 @@ type binaryPool struct {
 	retryBackoff      time.Duration
 	stats             *clientStats
 	allowHTTPFallback bool
+	tlsConfig         *tls.Config
 	unsupported       atomic.Bool
 	idx               atomic.Uint64
 	closed            atomic.Bool
@@ -366,6 +375,7 @@ func newBinaryPool(
 	retryBackoff time.Duration,
 	stats *clientStats,
 	allowHTTPFallback bool,
+	tlsCfg *tls.Config,
 ) *binaryPool {
 	if retryAttempts <= 0 {
 		retryAttempts = 1
@@ -388,6 +398,7 @@ func newBinaryPool(
 		retryBackoff:      retryBackoff,
 		stats:             stats,
 		allowHTTPFallback: allowHTTPFallback,
+		tlsConfig:         tlsCfg,
 	}
 }
 
@@ -439,7 +450,7 @@ func (p *binaryPool) getConn(ctx context.Context, g *endpointBinGroup) (*binConn
 	if bc := g.slots[slot].Load(); bc != nil && !bc.closed.Load() {
 		return bc, slot, nil
 	}
-	bc, err := dialBinConn(ctx, g.addr, p.user, p.pass, p.dialTO)
+	bc, err := dialBinConn(ctx, g.addr, p.user, p.pass, p.dialTO, p.tlsConfig)
 	if err != nil {
 		return nil, -1, err
 	}

@@ -32,8 +32,8 @@ type AppendEntriesArgs struct {
 
 // AppendEntriesReply is the response to an AppendEntries RPC (Raft Paper, Figure 2).
 type AppendEntriesReply struct {
-	Term    uint64 // currentTerm, for leader to update itself
-	Success bool   // true if follower contained entry matching prevLogIndex and prevLogTerm
+	Term       uint64 // currentTerm, for leader to update itself
+	Success    bool   // true if follower contained entry matching prevLogIndex and prevLogTerm
 	MatchIndex uint64 // index of last matching entry on success or conflict hint
 }
 

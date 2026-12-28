@@ -19,12 +19,12 @@ import (
 
 // ChaosMonkey repeatedly injects random disruptions into the 5-node cluster.
 type ChaosMonkey struct {
-	h            *ClusterHarness
-	stopCh       chan struct{}
-	wg           sync.WaitGroup
-	eventsCount  uint64
-	actionLog    []string
-	logMu        sync.Mutex
+	h           *ClusterHarness
+	stopCh      chan struct{}
+	wg          sync.WaitGroup
+	eventsCount uint64
+	actionLog   []string
+	logMu       sync.Mutex
 }
 
 func NewChaosMonkey(h *ClusterHarness) *ChaosMonkey {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ABUDIYAAAA/kairo/internal/auth"
+	"github.com/ABUDIYAAAA/kairo/internal/tlsutil"
 	"github.com/ABUDIYAAAA/kairo/pkg/proxy"
 )
 
@@ -56,6 +58,11 @@ func main() {
 	authPasswordFlag := flag.String("auth-password", "", "Optional password for client authentication (default: KAIRO_AUTH_PASSWORD)")
 	logLevelFlag := flag.String("log-level", "", "Logging level: debug, info, warn, error")
 	logFormatFlag := flag.String("log-format", "", "Logging format: text, json")
+	tlsCertFlag := flag.String("tls-cert", "", "Path to proxy TLS certificate PEM file (defaults to KAIRO_TLS_CERT)")
+	tlsKeyFlag := flag.String("tls-key", "", "Path to proxy TLS private key PEM file (defaults to KAIRO_TLS_KEY)")
+	tlsCAFlag := flag.String("tls-ca", "", "Path to proxy TLS CA PEM file (defaults to KAIRO_TLS_CA)")
+	tlsClientAuthFlag := flag.Bool("tls-client-auth", false, "Require client TLS certs on proxy (defaults to KAIRO_TLS_CLIENT_AUTH)")
+	upstreamTLSCAFlag := flag.String("upstream-tls-ca", "", "Path to CA PEM file for proxy-to-node TLS (defaults to KAIRO_UPSTREAM_TLS_CA)")
 
 	flag.Parse()
 
@@ -169,8 +176,47 @@ func main() {
 
 	authMgr, err := auth.InitOrLoadCredentials(proxyDataDir, authUser, authPassword)
 	if err != nil {
-		slog.Error("failed to initialize auth credentials for proxy", "error", err)
+		fmt.Fprintf(os.Stderr, "failed to initialize auth credentials for proxy: %v\n", err)
 		os.Exit(1)
+	}
+
+	tlsCert := *tlsCertFlag
+	if tlsCert == "" {
+		tlsCert = os.Getenv("KAIRO_TLS_CERT")
+	}
+	tlsKey := *tlsKeyFlag
+	if tlsKey == "" {
+		tlsKey = os.Getenv("KAIRO_TLS_KEY")
+	}
+	tlsCA := *tlsCAFlag
+	if tlsCA == "" {
+		tlsCA = os.Getenv("KAIRO_TLS_CA")
+	}
+	tlsClientAuth := *tlsClientAuthFlag
+	if env := os.Getenv("KAIRO_TLS_CLIENT_AUTH"); env != "" {
+		if b, err := strconv.ParseBool(env); err == nil {
+			tlsClientAuth = b
+		}
+	}
+	upstreamCA := *upstreamTLSCAFlag
+	if upstreamCA == "" {
+		upstreamCA = os.Getenv("KAIRO_UPSTREAM_TLS_CA")
+	}
+
+	var serverTLS, upstreamTLS *tls.Config
+	if tlsCert != "" || tlsKey != "" {
+		serverTLS, err = tlsutil.BuildServerTLS(tlsCert, tlsKey, tlsCA, tlsClientAuth)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "invalid proxy TLS configuration: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	if upstreamCA != "" {
+		upstreamTLS, err = tlsutil.BuildClientTLS(upstreamCA, "", "", "", false)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "invalid upstream TLS configuration: %v\n", err)
+			os.Exit(1)
+		}
 	}
 
 	cfg := proxy.Config{
@@ -179,6 +225,9 @@ func main() {
 		PollInterval: pollInterval,
 		AuthUser:     authMgr.Username(),
 		AuthPassword: authMgr.Password(),
+		AuthManager:  authMgr,
+		ServerTLS:    serverTLS,
+		UpstreamTLS:  upstreamTLS,
 	}
 
 	srv, err := proxy.NewServer(cfg)
@@ -186,6 +235,16 @@ func main() {
 		slog.Error("failed to create proxy server", "error", err)
 		os.Exit(1)
 	}
+
+	hupCh := make(chan os.Signal, 1)
+	signal.Notify(hupCh, syscall.SIGHUP)
+	go func() {
+		for range hupCh {
+			if err := authMgr.Reload(); err != nil {
+				slog.Error("failed to reload proxy auth.json on SIGHUP", "error", err)
+			}
+		}
+	}()
 
 	slog.Info("starting Kairo Cluster Proxy",
 		"listen", cfg.ListenAddr,

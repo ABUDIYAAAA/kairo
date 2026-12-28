@@ -35,6 +35,7 @@ export const STATUS_WATCH_EVENT = 9;
 const GET_FLAG_STALE = 1 << 0;
 const PUT_FLAG_EXPECTED_VERSION = 1 << 0;
 const FRAME_HEADER_SIZE = 13;
+const MAX_CLIENT_FRAME_SIZE = 16 * 1024 * 1024; // 16 MB DoS bound
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -289,7 +290,21 @@ interface NetModule {
   createConnection(options: { host: string; port: number }): NetSocket;
 }
 
+interface TlsModule {
+  connect(options: {
+    host: string;
+    port: number;
+    servername?: string;
+    ca?: string;
+    cert?: string;
+    key?: string;
+    rejectUnauthorized?: boolean;
+    minVersion?: string;
+  }): NetSocket;
+}
+
 let cachedNetMod: NetModule | null | undefined;
+let cachedTlsMod: TlsModule | null | undefined;
 
 async function loadNodeNet(): Promise<NetModule | null> {
   if (cachedNetMod !== undefined) {
@@ -303,6 +318,20 @@ async function loadNodeNet(): Promise<NetModule | null> {
     cachedNetMod = null;
   }
   return cachedNetMod;
+}
+
+async function loadNodeTls(): Promise<TlsModule | null> {
+  if (cachedTlsMod !== undefined) {
+    return cachedTlsMod;
+  }
+  try {
+    const modName = 'node:tls';
+    const mod = (await import(/* @vite-ignore */ modName)) as unknown as TlsModule;
+    cachedTlsMod = typeof mod?.connect === 'function' ? mod : null;
+  } catch {
+    cachedTlsMod = null;
+  }
+  return cachedTlsMod;
 }
 
 function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
@@ -345,6 +374,14 @@ class BinaryConn {
     while (this.buf.length >= FRAME_HEADER_SIZE) {
       const view = new DataView(this.buf.buffer, this.buf.byteOffset, this.buf.byteLength);
       const pLen = view.getUint32(0, true);
+      if (pLen > MAX_CLIENT_FRAME_SIZE) {
+        this.closeWithError(
+          new KairoError('kairo: binary frame payload exceeds maximum allowed size', {
+            code: 'NETWORK_ERROR',
+          }),
+        );
+        return;
+      }
       const total = FRAME_HEADER_SIZE + pLen;
       if (this.buf.length < total) {
         return;
@@ -450,17 +487,37 @@ class BinaryConn {
 async function dialBinaryConn(
   host: string,
   port: number,
+  useTls: boolean,
+  tlsOpts: ResolvedConfig['tls'],
   user: string,
   pass: string,
   timeoutMs: number,
 ): Promise<BinaryConn> {
-  const net = await loadNodeNet();
-  if (!net) {
-    throw new NotBinaryServerError();
+  let socket: NetSocket;
+  if (useTls) {
+    const tlsMod = await loadNodeTls();
+    if (!tlsMod) {
+      throw new NotBinaryServerError();
+    }
+    socket = tlsMod.connect({
+      host,
+      port,
+      servername: host,
+      ca: tlsOpts?.ca,
+      cert: tlsOpts?.cert,
+      key: tlsOpts?.key,
+      rejectUnauthorized: tlsOpts?.rejectUnauthorized ?? true,
+      minVersion: 'TLSv1.3',
+    });
+  } else {
+    const net = await loadNodeNet();
+    if (!net) {
+      throw new NotBinaryServerError();
+    }
+    socket = net.createConnection({ host, port });
   }
 
   return new Promise<BinaryConn>((resolve, reject) => {
-    const socket = net.createConnection({ host, port });
     let settled = false;
     let buf: Uint8Array = new Uint8Array(0);
 
@@ -518,11 +575,12 @@ async function dialBinaryConn(
 interface ParsedTarget {
   host: string;
   port: number;
+  useTls: boolean;
   key: string;
 }
 
 /**
- * Multiplexed KRP1 binary TCP transport for Node.js runtimes.
+ * Multiplexed KRP1 binary TCP (optionally TLS 1.3) transport for Node.js runtimes.
  * Transparently falls back to HttpTransport if the target server does not speak KRP1.
  * @internal
  */
@@ -544,12 +602,13 @@ export class BinaryTransport {
     for (const ep of config.endpoints) {
       try {
         const u = new URL(ep);
-        if (u.protocol !== 'http:' || !u.hostname) {
+        if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) {
           this.unsupported = true;
           break;
         }
-        const port = u.port ? Number(u.port) : 80;
-        this.targets.push({ host: u.hostname, port, key: `${u.hostname}:${port}` });
+        const useTls = u.protocol === 'https:';
+        const port = u.port ? Number(u.port) : useTls ? 443 : 80;
+        this.targets.push({ host: u.hostname, port, useTls, key: `${u.hostname}:${port}` });
       } catch {
         this.unsupported = true;
         break;
@@ -586,6 +645,8 @@ export class BinaryTransport {
     const promise = dialBinaryConn(
       target.host,
       target.port,
+      target.useTls,
+      this.config.tls,
       this.config.username,
       this.config.password,
       timeoutMs,
@@ -681,7 +742,7 @@ export class BinaryTransport {
               const port = Number(parts[parts.length - 1]);
               const host = parts.slice(0, -1).join(':');
               if (host && Number.isInteger(port) && port > 0) {
-                this.targets.push({ host, port, key: redir.addr });
+                this.targets.push({ host, port, useTls: target.useTls, key: redir.addr });
                 this.rrIdx = this.targets.length - 1;
               } else {
                 this.rrIdx = (this.rrIdx + 1) % n;

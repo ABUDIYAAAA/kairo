@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -70,6 +71,7 @@ func New(cfg Config) (*Client, error) {
 		DisableKeepAlives:     false,
 		DisableCompression:    true,
 		ForceAttemptHTTP2:     false,
+		TLSClientConfig:       cfg.TLSConfig,
 	}
 
 	var epPool *endpointPool
@@ -96,10 +98,15 @@ func New(cfg Config) (*Client, error) {
 			cfg.RetryBackoff,
 			&c.stats,
 			false,
+			cfg.TLSConfig,
 		)
 	} else if !cfg.ForceHTTP && len(cfg.Endpoints) > 0 {
-		binAddrs := extractBinaryAddrs(cfg.Endpoints)
+		binAddrs, isTLS := extractBinaryAddrs(cfg.Endpoints)
 		if len(binAddrs) > 0 {
+			tlsCfg := cfg.TLSConfig
+			if isTLS && tlsCfg == nil {
+				tlsCfg = &tls.Config{MinVersion: tls.VersionTLS13}
+			}
 			c.binPool = newBinaryPool(
 				binAddrs,
 				cfg.Username,
@@ -110,22 +117,33 @@ func New(cfg Config) (*Client, error) {
 				cfg.RetryBackoff,
 				&c.stats,
 				true,
+				tlsCfg,
 			)
 		}
 	}
 	return c, nil
 }
 
-func extractBinaryAddrs(endpoints []string) []string {
+func extractBinaryAddrs(endpoints []string) ([]string, bool) {
 	addrs := make([]string, 0, len(endpoints))
+	hasTLS := false
+	hasPlain := false
 	for _, ep := range endpoints {
 		u, err := url.Parse(ep)
-		if err != nil || u.Host == "" || u.Scheme == "https" {
-			return nil
+		if err != nil || u.Host == "" {
+			return nil, false
+		}
+		if u.Scheme == "https" {
+			hasTLS = true
+		} else {
+			hasPlain = true
 		}
 		addrs = append(addrs, u.Host)
 	}
-	return addrs
+	if hasTLS && hasPlain {
+		return nil, false
+	}
+	return addrs, hasTLS
 }
 
 func (c *Client) useBinary() bool {

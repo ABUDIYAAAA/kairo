@@ -1,6 +1,9 @@
 package transport
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -17,7 +20,68 @@ const (
 	msgClientForward   byte = 4
 
 	msgErrorFlag byte = 0x80
+
+	// MaxRaftFrameSize bounds a single Raft RPC frame payload (64 MB) to prevent OOM DoS.
+	MaxRaftFrameSize = 64 << 20
+	// MaxAppendEntriesCount bounds log entry count in a single AppendEntries RPC.
+	MaxAppendEntriesCount = 100_000
 )
+
+var (
+	raftHandshakeMagic = [4]byte{'K', 'R', 'T', '1'}
+	ErrFrameTooLarge   = errors.New("transport: frame payload exceeds MaxRaftFrameSize")
+	ErrPeerAuthFailed  = errors.New("transport: peer cluster secret authentication failed")
+)
+
+func performServerPeerHandshake(rw io.ReadWriter, secret string) error {
+	var challenge [4 + 32]byte
+	copy(challenge[0:4], raftHandshakeMagic[:])
+	if _, err := rand.Read(challenge[4:]); err != nil {
+		return err
+	}
+	if _, err := rw.Write(challenge[:]); err != nil {
+		return err
+	}
+
+	var clientMAC [32]byte
+	if _, err := io.ReadFull(rw, clientMAC[:]); err != nil {
+		return ErrPeerAuthFailed
+	}
+
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(challenge[4:])
+	expected := mac.Sum(nil)
+	if !hmac.Equal(clientMAC[:], expected) {
+		return ErrPeerAuthFailed
+	}
+
+	// Acknowledge handshake success with 1 byte (0 = OK)
+	_, err := rw.Write([]byte{0})
+	return err
+}
+
+func performClientPeerHandshake(rw io.ReadWriter, secret string) error {
+	var challenge [4 + 32]byte
+	if _, err := io.ReadFull(rw, challenge[:]); err != nil {
+		return ErrPeerAuthFailed
+	}
+	if challenge[0] != raftHandshakeMagic[0] || challenge[1] != raftHandshakeMagic[1] ||
+		challenge[2] != raftHandshakeMagic[2] || challenge[3] != raftHandshakeMagic[3] {
+		return ErrPeerAuthFailed
+	}
+
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(challenge[4:])
+	if _, err := rw.Write(mac.Sum(nil)); err != nil {
+		return err
+	}
+
+	var ack [1]byte
+	if _, err := io.ReadFull(rw, ack[:]); err != nil || ack[0] != 0 {
+		return ErrPeerAuthFailed
+	}
+	return nil
+}
 
 // Frame header: [4B payloadLen][1B msgType][8B reqID] = 13 bytes
 const frameHeaderSize = 13
@@ -44,6 +108,9 @@ func readFrame(r io.Reader) (byte, uint64, []byte, error) {
 		return 0, 0, nil, err
 	}
 	pLen := binary.LittleEndian.Uint32(hdr[0:4])
+	if pLen > MaxRaftFrameSize {
+		return 0, 0, nil, ErrFrameTooLarge
+	}
 	msgType := hdr[4]
 	reqID := binary.LittleEndian.Uint64(hdr[5:13])
 
@@ -140,6 +207,9 @@ func decodeAppendEntriesArgs(b []byte, a *AppendEntriesArgs) error {
 	a.PrevLogTerm = binary.LittleEndian.Uint64(b[24:32])
 	a.LeaderCommit = binary.LittleEndian.Uint64(b[32:40])
 	count := binary.LittleEndian.Uint32(b[40:44])
+	if count > MaxAppendEntriesCount {
+		return errors.New("AppendEntries entry count exceeds limit")
+	}
 
 	pos := 44
 	if count > 0 {

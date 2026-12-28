@@ -17,6 +17,7 @@ import (
 
 // mockNodeServer simulates a Kairo HTTP node for proxy routing testing.
 type mockNodeServer struct {
+	mu       sync.RWMutex
 	id       int
 	role     string
 	term     uint64
@@ -46,12 +47,15 @@ func newMockNode(id int, role string, term uint64, leaderID int) *mockNodeServer
 			http.Error(w, "offline", http.StatusServiceUnavailable)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(StatusResponse{
+		m.mu.RLock()
+		sr := StatusResponse{
 			NodeID:   m.id,
 			Role:     m.role,
 			Term:     m.term,
 			LeaderID: m.leaderID,
-		})
+		}
+		m.mu.RUnlock()
+		_ = json.NewEncoder(w).Encode(sr)
 	})
 
 	mux.HandleFunc("/put", func(w http.ResponseWriter, r *http.Request) {
@@ -59,7 +63,10 @@ func newMockNode(id int, role string, term uint64, leaderID int) *mockNodeServer
 			http.Error(w, "offline", http.StatusServiceUnavailable)
 			return
 		}
-		if m.role != "Leader" {
+		m.mu.RLock()
+		role := m.role
+		m.mu.RUnlock()
+		if role != "Leader" {
 			http.Error(w, `{"error":"cluster has no elected leader"}`, http.StatusServiceUnavailable)
 			return
 		}
@@ -298,10 +305,14 @@ func TestProxyLeaderFailoverRetry(t *testing.T) {
 	_ = resp.Body.Close()
 
 	// Simulate node 1 stepping down / crashing and node 2 becoming Leader
+	node1.mu.Lock()
 	node1.role = "Follower"
 	node1.leaderID = 2
+	node1.mu.Unlock()
+	node2.mu.Lock()
 	node2.role = "Leader"
 	node2.leaderID = 2
+	node2.mu.Unlock()
 
 	// Next PUT should detect node 1 error, trigger refresh, and redirect to node 2
 	resp2, err := authedPost(proxySrv.URL+"/put", "application/json", strings.NewReader(`{"key":"k2","value":"v2"}`))

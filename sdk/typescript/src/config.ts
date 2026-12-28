@@ -52,6 +52,14 @@ export interface KairoConfig {
    * Automatically enabled when a custom `fetch` implementation is provided.
    */
   forceHttp?: boolean;
+
+  /** Optional TLS 1.3 / mTLS options for Node.js `kairos://` / `https://` KRP1 connections. */
+  tls?: {
+    ca?: string;
+    cert?: string;
+    key?: string;
+    rejectUnauthorized?: boolean;
+  };
 }
 
 /** @internal */
@@ -67,6 +75,7 @@ export interface ResolvedConfig {
   endpointCooldownMs: number;
   fetchImpl: typeof globalThis.fetch;
   forceHttp: boolean;
+  tls?: KairoConfig['tls'];
 }
 
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -200,5 +209,6 @@ export function resolveConfig(config: KairoConfig): ResolvedConfig {
         : DEFAULT_ENDPOINT_COOLDOWN_MS,
     fetchImpl,
     forceHttp: Boolean(config.forceHttp || config.fetch !== undefined),
+    tls: config.tls,
   };
 }

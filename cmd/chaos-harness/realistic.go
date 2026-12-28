@@ -131,25 +131,25 @@ func (d *dynamicRaftRPC) ClientForward(args *transport.ClientForwardArgs, reply 
 }
 
 type tsDriverResult struct {
-	TotalAttempts    uint64    `json:"total_attempts"`
-	SuccessfulOps    uint64    `json:"successful_ops"`
-	FailedOps        uint64    `json:"failed_ops"`
-	Puts             uint64    `json:"puts"`
-	Updates          uint64    `json:"updates"`
-	LinearGets       uint64    `json:"linear_gets"`
-	StaleGets        uint64    `json:"stale_gets"`
-	BatchGets        uint64    `json:"batch_gets"`
-	BatchPuts        uint64    `json:"batch_puts"`
-	Deletes          uint64    `json:"deletes"`
-	Scans            uint64    `json:"scans"`
-	WatchEvents      uint64    `json:"watch_events"`
-	ErrNoLeader      uint64    `json:"err_no_leader"`
-	ErrNetwork       uint64    `json:"err_network"`
-	ErrOCC           uint64    `json:"err_occ"`
-	ErrOther         uint64    `json:"err_other"`
-	LatenciesNs      []int64   `json:"latencies_ns"`
-	RawAttempts      uint64    `json:"raw_attempts"`
-	AbsorbedFailures uint64    `json:"absorbed_failures"`
+	TotalAttempts    uint64  `json:"total_attempts"`
+	SuccessfulOps    uint64  `json:"successful_ops"`
+	FailedOps        uint64  `json:"failed_ops"`
+	Puts             uint64  `json:"puts"`
+	Updates          uint64  `json:"updates"`
+	LinearGets       uint64  `json:"linear_gets"`
+	StaleGets        uint64  `json:"stale_gets"`
+	BatchGets        uint64  `json:"batch_gets"`
+	BatchPuts        uint64  `json:"batch_puts"`
+	Deletes          uint64  `json:"deletes"`
+	Scans            uint64  `json:"scans"`
+	WatchEvents      uint64  `json:"watch_events"`
+	ErrNoLeader      uint64  `json:"err_no_leader"`
+	ErrNetwork       uint64  `json:"err_network"`
+	ErrOCC           uint64  `json:"err_occ"`
+	ErrOther         uint64  `json:"err_other"`
+	LatenciesNs      []int64 `json:"latencies_ns"`
+	RawAttempts      uint64  `json:"raw_attempts"`
+	AbsorbedFailures uint64  `json:"absorbed_failures"`
 }
 
 func runTSSDKLoad(endpoints []string, user, pass string, workers, keys int, dur time.Duration, retries int, okCounter, errCounter *atomic.Uint64) (*tsDriverResult, error) {

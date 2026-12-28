@@ -22,7 +22,7 @@ var upstreamTransport = &http.Transport{
 	MaxIdleConns:        10000,
 	MaxIdleConnsPerHost: 2000,
 	IdleConnTimeout:     90 * time.Second,
-	DisableCompression: true,
+	DisableCompression:  true,
 	ForceAttemptHTTP2:   false,
 }
 
@@ -41,14 +41,14 @@ type Node struct {
 	URL     *url.URL
 	RawAddr string
 
-	mu        sync.RWMutex
-	ID        int
-	Role      string // "Leader", "Follower", "Learner", or "Unknown"
-	Term      uint64
-	LeaderID  int
-	Healthy   bool
-	LastSeen  time.Time
-	state     atomic.Pointer[nodeState]
+	mu       sync.RWMutex
+	ID       int
+	Role     string // "Leader", "Follower", "Learner", or "Unknown"
+	Term     uint64
+	LeaderID int
+	Healthy  bool
+	LastSeen time.Time
+	state    atomic.Pointer[nodeState]
 
 	// Real-time load metrics
 	ActiveWatches atomic.Int64

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"crypto/tls"
 	"errors"
 	"net/url"
 	"strings"
@@ -31,6 +32,9 @@ type Config struct {
 
 	// ForceHTTP disables the default binary KRP1 protocol and forces HTTP/1.1 JSON transport.
 	ForceHTTP bool
+
+	// TLSConfig optionally configures TLS 1.3 / mTLS for both KRP1 binary TCP and HTTPS connections.
+	TLSConfig *tls.Config
 
 	// Username for Kairo authentication.
 	Username string

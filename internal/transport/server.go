@@ -2,6 +2,7 @@ package transport
 
 import (
 	"bufio"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -11,9 +12,19 @@ import (
 )
 
 const (
-	tcpBufferSize = 256 * 1024
-	writeChanCap  = 1024
+	tcpBufferSize      = 256 * 1024
+	writeChanCap       = 1024
+	defaultMaxConns    = 4096
+	maxInflightPerConn = 1024
+	handshakeTimeout   = 5 * time.Second
 )
+
+// Options configures authentication, mTLS, and DoS limits for Raft peer transport.
+type Options struct {
+	ClusterSecret string
+	TLSConfig     *tls.Config
+	MaxConns      int
+}
 
 type outFrame struct {
 	msgType byte
@@ -29,26 +40,42 @@ type respFrame struct {
 
 // Server handles incoming multiplexed binary Raft RPCs over persistent TCP connections.
 type Server struct {
-	mu       sync.Mutex
-	listener net.Listener
-	handler  RaftHandler
-	conns    map[net.Conn]struct{}
-	quit     chan struct{}
-	wg       sync.WaitGroup
+	mu            sync.Mutex
+	listener      net.Listener
+	handler       RaftHandler
+	clusterSecret string
+	maxConns      int
+	conns         map[net.Conn]struct{}
+	quit          chan struct{}
+	wg            sync.WaitGroup
 }
 
 // NewServer starts a multiplexed binary TCP RPC server bound to addr for the given Raft handler.
 func NewServer(addr string, handler RaftHandler) (*Server, error) {
+	return NewServerWithOptions(addr, handler, Options{})
+}
+
+// NewServerWithOptions starts a hardened Raft RPC server with optional cluster-secret auth and mTLS 1.3.
+func NewServerWithOptions(addr string, handler RaftHandler, opts Options) (*Server, error) {
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to listen on %s: %w", addr, err)
 	}
+	if opts.TLSConfig != nil {
+		listener = tls.NewListener(listener, opts.TLSConfig)
+	}
+	maxConns := opts.MaxConns
+	if maxConns <= 0 {
+		maxConns = defaultMaxConns
+	}
 
 	s := &Server{
-		listener: listener,
-		handler:  handler,
-		conns:    make(map[net.Conn]struct{}),
-		quit:     make(chan struct{}),
+		listener:      listener,
+		handler:       handler,
+		clusterSecret: opts.ClusterSecret,
+		maxConns:      maxConns,
+		conns:         make(map[net.Conn]struct{}),
+		quit:          make(chan struct{}),
 	}
 
 	s.wg.Add(1)
@@ -79,7 +106,10 @@ func (s *Server) serve() {
 		}
 
 		tuneTCPConn(conn)
-		s.trackConn(conn, true)
+		if !s.tryTrackConn(conn) {
+			_ = conn.Close()
+			continue
+		}
 		s.wg.Add(1)
 		go func(c net.Conn) {
 			defer s.wg.Done()
@@ -93,10 +123,20 @@ func (s *Server) serve() {
 }
 
 func (s *Server) serveConn(c net.Conn) {
+	// Enforce TLS handshake + KRT1 cluster-secret challenge-response under a strict timeout
+	if s.clusterSecret != "" {
+		_ = c.SetDeadline(time.Now().Add(handshakeTimeout))
+		if err := performServerPeerHandshake(c, s.clusterSecret); err != nil {
+			return
+		}
+		_ = c.SetDeadline(time.Time{})
+	}
+
 	br := bufio.NewReaderSize(c, tcpBufferSize)
 	bw := bufio.NewWriterSize(c, tcpBufferSize)
 	writeCh := make(chan outFrame, writeChanCap)
 	connDone := make(chan struct{})
+	sem := make(chan struct{}, maxInflightPerConn)
 
 	var writerWG sync.WaitGroup
 	writerWG.Add(1)
@@ -145,9 +185,18 @@ func (s *Server) serveConn(c net.Conn) {
 			break
 		}
 
+		select {
+		case sem <- struct{}{}:
+		case <-connDone:
+			break
+		}
+
 		handlerWG.Add(1)
 		go func(mType byte, id uint64, data []byte) {
-			defer handlerWG.Done()
+			defer func() {
+				<-sem
+				handlerWG.Done()
+			}()
 			respType, respPayload := s.dispatch(mType, data)
 			select {
 			case writeCh <- outFrame{msgType: respType, reqID: id, payload: respPayload}:
@@ -212,6 +261,21 @@ func (s *Server) dispatch(msgType byte, data []byte) (byte, []byte) {
 	}
 }
 
+func (s *Server) tryTrackConn(c net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case <-s.quit:
+		return false
+	default:
+	}
+	if len(s.conns) >= s.maxConns {
+		return false
+	}
+	s.conns[c] = struct{}{}
+	return true
+}
+
 func (s *Server) trackConn(c net.Conn, add bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -257,12 +321,28 @@ type peerConn struct {
 	pending map[uint64]chan respFrame
 }
 
-func dialPeerConn(addr string, timeout time.Duration) (*peerConn, error) {
-	conn, err := net.DialTimeout("tcp", addr, timeout)
+func dialPeerConn(addr string, timeout time.Duration, clusterSecret string, tlsCfg *tls.Config) (*peerConn, error) {
+	var conn net.Conn
+	var err error
+	if tlsCfg != nil {
+		d := &net.Dialer{Timeout: timeout}
+		conn, err = tls.DialWithDialer(d, "tcp", addr, tlsCfg)
+	} else {
+		conn, err = net.DialTimeout("tcp", addr, timeout)
+	}
 	if err != nil {
 		return nil, err
 	}
 	tuneTCPConn(conn)
+
+	if clusterSecret != "" {
+		_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
+		if err := performClientPeerHandshake(conn, clusterSecret); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		_ = conn.SetDeadline(time.Time{})
+	}
 
 	pc := &peerConn{
 		addr:    addr,
@@ -414,19 +494,28 @@ func (pc *peerConn) call(msgType byte, payload []byte, timeout time.Duration) ([
 // Client provides pooled, multiplexed, pipelined binary TCP connections with automatic reconnection
 // to peer Raft nodes, using separate lanes for Raft consensus vs ClientForward traffic.
 type Client struct {
-	mu         sync.Mutex
-	timeout    time.Duration
-	clients    map[string]*peerConn // Raft consensus lane
-	fwdClients map[string]*peerConn // ClientForward lane (prevents HOL blocking)
-	closed     bool
+	mu            sync.Mutex
+	timeout       time.Duration
+	clusterSecret string
+	tlsConfig     *tls.Config
+	clients       map[string]*peerConn // Raft consensus lane
+	fwdClients    map[string]*peerConn // ClientForward lane (prevents HOL blocking)
+	closed        bool
 }
 
 // NewClient creates a new pooled binary transport client.
 func NewClient(timeout time.Duration) *Client {
+	return NewClientWithOptions(timeout, Options{})
+}
+
+// NewClientWithOptions creates a hardened Raft peer client with optional cluster-secret auth and mTLS 1.3.
+func NewClientWithOptions(timeout time.Duration, opts Options) *Client {
 	return &Client{
-		timeout:    timeout,
-		clients:    make(map[string]*peerConn),
-		fwdClients: make(map[string]*peerConn),
+		timeout:       timeout,
+		clusterSecret: opts.ClusterSecret,
+		tlsConfig:     opts.TLSConfig,
+		clients:       make(map[string]*peerConn),
+		fwdClients:    make(map[string]*peerConn),
 	}
 }
 
@@ -488,7 +577,7 @@ func (c *Client) getOrCreateClient(addr string, isForward bool) (*peerConn, erro
 	}
 	c.mu.Unlock()
 
-	pc, err := dialPeerConn(addr, c.timeout)
+	pc, err := dialPeerConn(addr, c.timeout, c.clusterSecret, c.tlsConfig)
 	if err != nil {
 		return nil, err
 	}

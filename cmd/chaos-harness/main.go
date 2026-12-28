@@ -1403,14 +1403,14 @@ func main() {
 	logEvent("[*] Generating high-concurrency client load for %v...", *durationFlag)
 
 	var (
-		totalAttempts    atomic.Uint64
-		successfulOps    atomic.Uint64
-		failedOps        atomic.Uint64
-		errNoLeader      atomic.Uint64
-		errNodeCrashed   atomic.Uint64
-		errNetworkDrop   atomic.Uint64
-		errOCCConflict   atomic.Uint64
-		errOther         atomic.Uint64
+		totalAttempts  atomic.Uint64
+		successfulOps  atomic.Uint64
+		failedOps      atomic.Uint64
+		errNoLeader    atomic.Uint64
+		errNodeCrashed atomic.Uint64
+		errNetworkDrop atomic.Uint64
+		errOCCConflict atomic.Uint64
+		errOther       atomic.Uint64
 
 		putsCompleted       atomic.Uint64
 		linearGetsDone      atomic.Uint64
@@ -1533,7 +1533,7 @@ func main() {
 					opIndex++
 					keyIdx := (workerID*10 + opIndex) % numBenchKeys
 					key := fmt.Sprintf("bench-key-%d", keyIdx)
-					sample := (opIndex + workerID) % 20 == 0
+					sample := (opIndex+workerID)%20 == 0
 					var t0 time.Time
 					if sample {
 						t0 = time.Now()

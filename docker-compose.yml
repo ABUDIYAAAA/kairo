@@ -14,6 +14,7 @@ services:
       - KAIRO_CLUSTER_SIZE=${KAIRO_CLUSTER_SIZE:-3}
       - KAIRO_AUTH_USER=${KAIRO_AUTH_USER:-kairo}
       - KAIRO_AUTH_PASSWORD=${KAIRO_AUTH_PASSWORD:-kairo-secret}
+      - KAIRO_CLUSTER_SECRET=${KAIRO_CLUSTER_SECRET:-kairo-dev-cluster-secret}
       - KAIRO_LOG_LEVEL=${KAIRO_LOG_LEVEL:-info}
       - KAIRO_LOG_FORMAT=${KAIRO_LOG_FORMAT:-text}
       - KAIRO_PRE_VOTE=${KAIRO_PRE_VOTE:-true}
@@ -45,6 +46,7 @@ services:
       - KAIRO_CLUSTER_SIZE=${KAIRO_CLUSTER_SIZE:-3}
       - KAIRO_AUTH_USER=${KAIRO_AUTH_USER:-kairo}
       - KAIRO_AUTH_PASSWORD=${KAIRO_AUTH_PASSWORD:-kairo-secret}
+      - KAIRO_CLUSTER_SECRET=${KAIRO_CLUSTER_SECRET:-kairo-dev-cluster-secret}
       - KAIRO_LOG_LEVEL=${KAIRO_LOG_LEVEL:-info}
       - KAIRO_LOG_FORMAT=${KAIRO_LOG_FORMAT:-text}
       - KAIRO_PRE_VOTE=${KAIRO_PRE_VOTE:-true}
@@ -76,6 +78,7 @@ services:
       - KAIRO_CLUSTER_SIZE=${KAIRO_CLUSTER_SIZE:-3}
       - KAIRO_AUTH_USER=${KAIRO_AUTH_USER:-kairo}
       - KAIRO_AUTH_PASSWORD=${KAIRO_AUTH_PASSWORD:-kairo-secret}
+      - KAIRO_CLUSTER_SECRET=${KAIRO_CLUSTER_SECRET:-kairo-dev-cluster-secret}
       - KAIRO_LOG_LEVEL=${KAIRO_LOG_LEVEL:-info}
       - KAIRO_LOG_FORMAT=${KAIRO_LOG_FORMAT:-text}
       - KAIRO_PRE_VOTE=${KAIRO_PRE_VOTE:-true}
@@ -108,6 +111,7 @@ services:
       - KAIRO_CLUSTER_SIZE=${KAIRO_CLUSTER_SIZE:-5}
       - KAIRO_AUTH_USER=${KAIRO_AUTH_USER:-kairo}
       - KAIRO_AUTH_PASSWORD=${KAIRO_AUTH_PASSWORD:-kairo-secret}
+      - KAIRO_CLUSTER_SECRET=${KAIRO_CLUSTER_SECRET:-kairo-dev-cluster-secret}
       - KAIRO_LOG_LEVEL=${KAIRO_LOG_LEVEL:-info}
       - KAIRO_LOG_FORMAT=${KAIRO_LOG_FORMAT:-text}
       - KAIRO_PRE_VOTE=${KAIRO_PRE_VOTE:-true}
@@ -140,6 +144,7 @@ services:
       - KAIRO_CLUSTER_SIZE=${KAIRO_CLUSTER_SIZE:-5}
       - KAIRO_AUTH_USER=${KAIRO_AUTH_USER:-kairo}
       - KAIRO_AUTH_PASSWORD=${KAIRO_AUTH_PASSWORD:-kairo-secret}
+      - KAIRO_CLUSTER_SECRET=${KAIRO_CLUSTER_SECRET:-kairo-dev-cluster-secret}
       - KAIRO_LOG_LEVEL=${KAIRO_LOG_LEVEL:-info}
       - KAIRO_LOG_FORMAT=${KAIRO_LOG_FORMAT:-text}
       - KAIRO_PRE_VOTE=${KAIRO_PRE_VOTE:-true}
@@ -173,6 +178,7 @@ services:
       - KAIRO_PROXY_LISTEN=:8999
       - KAIRO_AUTH_USER=${KAIRO_AUTH_USER:-kairo}
       - KAIRO_AUTH_PASSWORD=${KAIRO_AUTH_PASSWORD:-kairo-secret}
+      - KAIRO_CLUSTER_SECRET=${KAIRO_CLUSTER_SECRET:-kairo-dev-cluster-secret}
       - KAIRO_LOG_LEVEL=${KAIRO_LOG_LEVEL:-info}
       - KAIRO_LOG_FORMAT=${KAIRO_LOG_FORMAT:-text}
     ports:

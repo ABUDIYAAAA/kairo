@@ -52,7 +52,17 @@ const (
 
 // Request frame header: [4B payloadLen][8B reqID][1B opCode] = 13 bytes
 // Response frame header: [4B payloadLen][8B reqID][1B statusCode] = 13 bytes
-const FrameHeaderSize = 13
+const (
+	FrameHeaderSize      = 13
+	MaxClientFrameSize   = 16 << 20 // 16 MB upper bound per KRP1 frame to prevent OOM DoS
+	MaxBatchSize         = 1000     // max sub-operations in a single OpBatch frame
+	MaxHandshakeFieldLen = 1024     // max username or password length in KRP1 handshake
+)
+
+var (
+	ErrFrameTooLarge = errors.New("wire: frame payload exceeds MaxClientFrameSize")
+	ErrBatchTooLarge = errors.New("wire: batch sub-operation count exceeds MaxBatchSize")
+)
 
 const maxPooledBufSize = 64 * 1024
 
@@ -134,17 +144,21 @@ func ReadFrameInto(r io.Reader, scratch []byte) (uint64, byte, []byte, []byte, e
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return 0, 0, nil, scratch, err
 	}
-	pLen := int(binary.LittleEndian.Uint32(hdr[0:4]))
+	pLen := binary.LittleEndian.Uint32(hdr[0:4])
+	if pLen > MaxClientFrameSize {
+		return 0, 0, nil, scratch, ErrFrameTooLarge
+	}
 	reqID := binary.LittleEndian.Uint64(hdr[4:12])
 	code := hdr[12]
 
 	if pLen == 0 {
 		return reqID, code, nil, scratch, nil
 	}
-	if cap(scratch) < pLen {
-		scratch = make([]byte, pLen)
+	n := int(pLen)
+	if cap(scratch) < n {
+		scratch = make([]byte, n)
 	} else {
-		scratch = scratch[:pLen]
+		scratch = scratch[:n]
 	}
 	if _, err := io.ReadFull(r, scratch); err != nil {
 		return 0, 0, nil, scratch, err
@@ -158,6 +172,9 @@ func ReadFrame(r io.Reader) (uint64, byte, []byte, error) {
 		return 0, 0, nil, err
 	}
 	pLen := binary.LittleEndian.Uint32(hdr[0:4])
+	if pLen > MaxClientFrameSize {
+		return 0, 0, nil, ErrFrameTooLarge
+	}
 	reqID := binary.LittleEndian.Uint64(hdr[4:12])
 	code := hdr[12]
 
@@ -197,12 +214,18 @@ func ReadHandshake(r io.Reader) (string, string, error) {
 		return "", "", errors.New("wire: invalid handshake magic")
 	}
 	uLen := int(binary.LittleEndian.Uint16(hdr[4:6]))
+	if uLen > MaxHandshakeFieldLen {
+		return "", "", errors.New("wire: handshake username exceeds limit")
+	}
 	uBuf := make([]byte, uLen+2)
 	if _, err := io.ReadFull(r, uBuf); err != nil {
 		return "", "", err
 	}
 	user := string(uBuf[:uLen])
 	pLen := int(binary.LittleEndian.Uint16(uBuf[uLen : uLen+2]))
+	if pLen > MaxHandshakeFieldLen {
+		return "", "", errors.New("wire: handshake password exceeds limit")
+	}
 	pBuf := make([]byte, pLen+1)
 	if _, err := io.ReadFull(r, pBuf); err != nil {
 		return "", "", err
@@ -492,10 +515,13 @@ func DecodeBatchReq(b []byte) ([]BatchSubReq, error) {
 	if len(b) < 4 {
 		return nil, errors.New("wire: truncated BATCH request")
 	}
-	count := int(binary.LittleEndian.Uint32(b[0:4]))
+	count := binary.LittleEndian.Uint32(b[0:4])
+	if count > MaxBatchSize {
+		return nil, ErrBatchTooLarge
+	}
 	pos := 4
 	reqs := make([]BatchSubReq, 0, count)
-	for i := 0; i < count; i++ {
+	for i := uint32(0); i < count; i++ {
 		if pos+5 > len(b) {
 			return nil, errors.New("wire: truncated BATCH sub-request header")
 		}
@@ -533,10 +559,13 @@ func DecodeBatchResp(b []byte) ([]BatchSubResp, error) {
 	if len(b) < 4 {
 		return nil, errors.New("wire: truncated BATCH response")
 	}
-	count := int(binary.LittleEndian.Uint32(b[0:4]))
+	count := binary.LittleEndian.Uint32(b[0:4])
+	if count > MaxBatchSize {
+		return nil, ErrBatchTooLarge
+	}
 	pos := 4
 	resps := make([]BatchSubResp, 0, count)
-	for i := 0; i < count; i++ {
+	for i := uint32(0); i < count; i++ {
 		if pos+5 > len(b) {
 			return nil, errors.New("wire: truncated BATCH sub-response header")
 		}
