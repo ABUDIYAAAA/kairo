@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -61,9 +62,16 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Enforce per-client-IP rate limiting at the proxy edge before touching backend nodes.
+	if rt.authMgr.IsRateLimited(r.RemoteAddr) {
+		writeProxyError(w, http.StatusTooManyRequests, "RATE_LIMITED", "too many failed authentication attempts")
+		return
+	}
+
 	// Reject requests with no Authorization header upfront (except public docs/health endpoints)
 	// before forwarding valid/per-user credentials to upstream Raft-replicated auth nodes.
 	if path != "/docs" && path != "/openapi.yaml" && r.Header.Get("Authorization") == "" {
+		rt.authMgr.RecordAuthFailure(r.RemoteAddr, "proxy-http", "")
 		w.Header().Set("WWW-Authenticate", `Basic realm="kairo"`)
 		writeProxyError(w, http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized: missing credentials")
 		return
@@ -196,6 +204,10 @@ func (rt *Router) routeMutation(w http.ResponseWriter, r *http.Request) {
 func (rt *Router) executeWithLeaderFailover(w http.ResponseWriter, r *http.Request, leader *Node, body []byte) {
 	resp, err := rt.roundTripToNode(r, leader, body)
 	if err == nil && resp.StatusCode != http.StatusServiceUnavailable {
+		if resp.StatusCode == http.StatusUnauthorized {
+			user, _, _ := r.BasicAuth()
+			rt.authMgr.RecordAuthFailure(r.RemoteAddr, "proxy-http", user)
+		}
 		rt.tracker.IngestMetadataFromHeaders(resp.Header)
 		w.Header().Set("X-Kairo-Target-Node", leader.GetIDString())
 		w.Header().Set("X-Kairo-Target-Role", leader.GetRole())
@@ -241,6 +253,10 @@ func (rt *Router) directProxy(w http.ResponseWriter, r *http.Request, node *Node
 		writeProxyError(w, http.StatusBadGateway, "UPSTREAM_ERROR", "upstream node unavailable")
 		return
 	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		user, _, _ := r.BasicAuth()
+		rt.authMgr.RecordAuthFailure(r.RemoteAddr, "proxy-http", user)
+	}
 	rt.tracker.IngestMetadataFromHeaders(resp.Header)
 	w.Header().Set("X-Kairo-Target-Node", node.GetIDString())
 	w.Header().Set("X-Kairo-Target-Role", node.GetRole())
@@ -264,6 +280,19 @@ func (rt *Router) roundTripToNode(r *http.Request, node *Node, body []byte) (*ht
 	}
 	hdr.Set("X-Forwarded-Host", r.Host)
 	hdr.Set("X-Kairo-Proxied-By", "kairo-proxy")
+	if clientIP, _, splitErr := net.SplitHostPort(r.RemoteAddr); splitErr == nil && clientIP != "" {
+		if prior := hdr.Get("X-Forwarded-For"); prior != "" {
+			hdr.Set("X-Forwarded-For", prior+", "+clientIP)
+		} else {
+			hdr.Set("X-Forwarded-For", clientIP)
+		}
+	} else if r.RemoteAddr != "" {
+		if prior := hdr.Get("X-Forwarded-For"); prior != "" {
+			hdr.Set("X-Forwarded-For", prior+", "+r.RemoteAddr)
+		} else {
+			hdr.Set("X-Forwarded-For", r.RemoteAddr)
+		}
+	}
 
 	outReq := (&http.Request{
 		Method:     r.Method,

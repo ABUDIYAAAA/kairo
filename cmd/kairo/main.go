@@ -324,6 +324,12 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to initialize auth credentials: %v\n", err)
 		os.Exit(1)
 	}
+	if tp := strings.TrimSpace(os.Getenv("KAIRO_TRUSTED_PROXIES")); tp != "" {
+		if tpErr := authMgr.SetTrustedProxies(strings.Split(tp, ",")); tpErr != nil {
+			fmt.Fprintf(os.Stderr, "invalid KAIRO_TRUSTED_PROXIES: %v\n", tpErr)
+			os.Exit(1)
+		}
+	}
 	rServer.SetAuthSyncHook(func(data []byte) {
 		if syncErr := authMgr.ApplyReplicatedUsersJSON(data); syncErr != nil {
 			slog.Error("failed to apply Raft-replicated auth users", slog.Any("error", syncErr))

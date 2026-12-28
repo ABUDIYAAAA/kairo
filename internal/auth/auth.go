@@ -319,6 +319,9 @@ type Manager struct {
 	credCache sync.Map // hex(HMAC-SHA256(pepper, user+"\x00"+pass)) -> *User
 	hdrCache  sync.Map // hex(HMAC-SHA256(pepper, rawAuthHeader)) -> *User
 
+	trustedIPs   map[string]struct{}
+	trustedCIDRs []*net.IPNet
+
 	limiter *failLimiter
 }
 
@@ -882,6 +885,80 @@ func (m *Manager) VerifyUserStrict(user, pass string) (*User, error) {
 }
 
 // IsRateLimited returns true if the given remote address has exceeded auth failure limits.
+// SetTrustedProxies configures trusted reverse-proxy IPs and CIDRs (e.g. "127.0.0.1", "10.0.0.0/8").
+// Requests arriving from a trusted proxy use the rightmost X-Forwarded-For hop for per-client-IP
+// rate limiting so an attacker behind kairo-proxy cannot lock out the proxy's own IP.
+func (m *Manager) SetTrustedProxies(entries []string) error {
+	ips := make(map[string]struct{})
+	var cidrs []*net.IPNet
+	for _, raw := range entries {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "/") {
+			_, ipNet, err := net.ParseCIDR(s)
+			if err != nil {
+				return fmt.Errorf("auth: invalid trusted proxy CIDR %q: %w", s, err)
+			}
+			cidrs = append(cidrs, ipNet)
+		} else {
+			parsed := net.ParseIP(s)
+			if parsed == nil {
+				return fmt.Errorf("auth: invalid trusted proxy IP %q", s)
+			}
+			ips[parsed.String()] = struct{}{}
+		}
+	}
+	m.mu.Lock()
+	m.trustedIPs = ips
+	m.trustedCIDRs = cidrs
+	m.mu.Unlock()
+	return nil
+}
+
+// IsTrustedProxy returns true if remoteAddr belongs to a configured trusted proxy IP or CIDR.
+func (m *Manager) IsTrustedProxy(remoteAddr string) bool {
+	peerIP := extractIP(remoteAddr)
+	parsed := net.ParseIP(peerIP)
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.trustedIPs) == 0 && len(m.trustedCIDRs) == 0 {
+		return false
+	}
+	if parsed != nil {
+		if _, ok := m.trustedIPs[parsed.String()]; ok {
+			return true
+		}
+		for _, cidr := range m.trustedCIDRs {
+			if cidr.Contains(parsed) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ClientIP returns the effective client IP for rate limiting. If r.RemoteAddr is a trusted
+// proxy, it extracts the rightmost X-Forwarded-For entry added by that proxy; otherwise it
+// returns r.RemoteAddr's IP directly (preventing X-Forwarded-For spoofing by untrusted clients).
+func (m *Manager) ClientIP(r *http.Request) string {
+	peerIP := extractIP(r.RemoteAddr)
+	if !m.IsTrustedProxy(peerIP) {
+		return peerIP
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			if hop := strings.TrimSpace(parts[i]); hop != "" {
+				return hop
+			}
+		}
+	}
+	return peerIP
+}
+
 func (m *Manager) IsRateLimited(remoteAddr string) bool {
 	return m.limiter.isBlocked(extractIP(remoteAddr))
 }
@@ -918,7 +995,7 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		ip := extractIP(r.RemoteAddr)
+		ip := m.ClientIP(r)
 		if m.limiter.isBlocked(ip) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusTooManyRequests)
@@ -928,7 +1005,7 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 
 		authHdr := r.Header.Get("Authorization")
 		if authHdr == "" {
-			m.RecordAuthFailure(r.RemoteAddr, "http", "")
+			m.RecordAuthFailure(ip, "http", "")
 			writeUnauthorized(w)
 			return
 		}
@@ -942,7 +1019,7 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 
 		user, pass, ok := r.BasicAuth()
 		if !ok {
-			m.RecordAuthFailure(r.RemoteAddr, "http", "")
+			m.RecordAuthFailure(ip, "http", "")
 			writeUnauthorized(w)
 			return
 		}
@@ -956,7 +1033,7 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 			return
 		}
 		if principal == nil {
-			m.RecordAuthFailure(r.RemoteAddr, "http", user)
+			m.RecordAuthFailure(ip, "http", user)
 			writeUnauthorized(w)
 			return
 		}

@@ -233,3 +233,66 @@ func TestArgon2idSemaphoreSaturatedReturns429Immediately(t *testing.T) {
 		t.Fatal("Argon2id saturation must not penalize client IP in failure rate limiter")
 	}
 }
+
+
+func TestTrustedProxyPreventsProxyIPSelfLockoutAndBlocksSpoofing(t *testing.T) {
+	mgr := NewStaticManager("admin", "secret")
+	if err := mgr.SetTrustedProxies([]string{"10.0.0.10", "172.16.0.0/12"}); err != nil {
+		t.Fatalf("SetTrustedProxies failed: %v", err)
+	}
+
+	handler := mgr.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// 1. Attacker (203.0.113.5) floods 25 bad auth attempts through trusted proxy 10.0.0.10.
+	for i := 0; i < 25; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/status", nil)
+		req.RemoteAddr = "10.0.0.10:40000"
+		req.Header.Set("X-Forwarded-For", "203.0.113.5")
+		req.SetBasicAuth("admin", "wrong")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+	}
+
+	// Attacker's real IP must now be 429 rate-limited.
+	reqAttacker := httptest.NewRequest(http.MethodGet, "/status", nil)
+	reqAttacker.RemoteAddr = "10.0.0.10:40001"
+	reqAttacker.Header.Set("X-Forwarded-For", "203.0.113.5")
+	reqAttacker.SetBasicAuth("admin", "secret")
+	recAttacker := httptest.NewRecorder()
+	handler.ServeHTTP(recAttacker, reqAttacker)
+	if recAttacker.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for attacker behind proxy, got %d", recAttacker.Code)
+	}
+
+	// Legitimate user (198.51.100.7) behind the SAME trusted proxy 10.0.0.10 MUST still succeed!
+	reqLegit := httptest.NewRequest(http.MethodGet, "/status", nil)
+	reqLegit.RemoteAddr = "10.0.0.10:40002"
+	reqLegit.Header.Set("X-Forwarded-For", "198.51.100.7")
+	reqLegit.SetBasicAuth("admin", "secret")
+	recLegit := httptest.NewRecorder()
+	handler.ServeHTTP(recLegit, reqLegit)
+	if recLegit.Code != http.StatusOK {
+		t.Fatalf("proxy-IP self-lockout: expected 200 for legitimate user behind trusted proxy, got %d", recLegit.Code)
+	}
+
+	// 2. Untrusted direct client (192.0.2.9) cannot spoof X-Forwarded-For to bypass rate limiting.
+	for i := 0; i < 25; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/status", nil)
+		req.RemoteAddr = "192.0.2.9:50000"
+		req.Header.Set("X-Forwarded-For", "1.2.3.4")
+		req.SetBasicAuth("admin", "wrong")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+	}
+	reqSpoof := httptest.NewRequest(http.MethodGet, "/status", nil)
+	reqSpoof.RemoteAddr = "192.0.2.9:50001"
+	reqSpoof.Header.Set("X-Forwarded-For", "9.9.9.9")
+	reqSpoof.SetBasicAuth("admin", "secret")
+	recSpoof := httptest.NewRecorder()
+	handler.ServeHTTP(recSpoof, reqSpoof)
+	if recSpoof.Code != http.StatusTooManyRequests {
+		t.Fatalf("untrusted client bypassed rate limiter via spoofed X-Forwarded-For: got %d", recSpoof.Code)
+	}
+}

@@ -206,7 +206,8 @@ func (s *Server) serveConn(c net.Conn) {
 	if c.RemoteAddr() != nil {
 		remoteAddr = c.RemoteAddr().String()
 	}
-	if s.authMgr.IsRateLimited(remoteAddr) {
+	isTrustedProxy := s.authMgr.IsTrustedProxy(remoteAddr)
+	if !isTrustedProxy && s.authMgr.IsRateLimited(remoteAddr) {
 		return
 	}
 
@@ -226,7 +227,9 @@ func (s *Server) serveConn(c net.Conn) {
 		return
 	}
 	if principal == nil {
-		s.authMgr.RecordAuthFailure(remoteAddr, "krp1", user)
+		if !isTrustedProxy {
+			s.authMgr.RecordAuthFailure(remoteAddr, "krp1", user)
+		}
 		_ = WriteHandshakeReply(bw, StatusUnauthorized, 0)
 		_ = bw.Flush()
 		return
