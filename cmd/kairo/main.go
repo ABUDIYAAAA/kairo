@@ -330,6 +330,9 @@ func main() {
 			os.Exit(1)
 		}
 	}
+	if initJSON, expErr := authMgr.ExportUsersJSON(); expErr == nil {
+		rServer.SeedInitialAuth(initJSON)
+	}
 	rServer.SetAuthSyncHook(func(data []byte) {
 		if syncErr := authMgr.ApplyReplicatedUsersJSON(data); syncErr != nil {
 			slog.Error("failed to apply Raft-replicated auth users", slog.Any("error", syncErr))

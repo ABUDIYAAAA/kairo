@@ -1,6 +1,7 @@
 package state
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -135,8 +136,11 @@ const (
 	OpLeaseGrant     OpType = "LEASE_GRANT"
 	OpLeaseKeepAlive OpType = "LEASE_KEEPALIVE"
 	OpLeaseRevoke    OpType = "LEASE_REVOKE"
-	OpExpireKeys     OpType = "EXPIRE_KEYS"
-	OpAuthSync       OpType = "AUTH_SYNC"
+	OpExpireKeys         OpType = "EXPIRE_KEYS"
+	OpAuthSync           OpType = "AUTH_SYNC"
+	OpAuthUpsertUser     OpType = "AUTH_UPSERT_USER"
+	OpAuthDeleteUser     OpType = "AUTH_DELETE_USER"
+	OpAuthRotatePassword OpType = "AUTH_ROTATE_PASSWORD"
 )
 
 // Command represents a state machine operation encoded into Raft log entries.
@@ -229,8 +233,10 @@ type KVStore struct {
 	nextLeaseID uint64           // Raft-applied monotonic lease ID counter (persisted in snapshots)
 
 	// Replicated auth state (stored outside user KV shards so password hashes never leak via KV APIs)
-	authData   []byte
-	onAuthSync func([]byte)
+	authUsers       map[string]AuthUserRecord
+	authPrimaryUser string
+	authData        []byte
+	onAuthSync      func([]byte)
 
 	// Real-time key/prefix subscription dispatcher
 	hubMu sync.RWMutex
@@ -867,6 +873,7 @@ func (s *KVStore) ApplyAuthSync(data []byte) {
 	cp := append([]byte(nil), data...)
 	s.writeMu.Lock()
 	s.authData = cp
+	s.loadAuthDataLocked(cp)
 	hook := s.onAuthSync
 	s.writeMu.Unlock()
 	if hook != nil && len(cp) > 0 {
@@ -1194,6 +1201,22 @@ func (s *KVStore) ApplyFull(cmdBytes []byte) (Item, []Item, *TxnResult, string, 
 		s.ApplyAuthSync([]byte(cmd.Value))
 		return Item{ModRevision: s.revision.Load()}, nil, nil, cmd.ClientID, cmd.SequenceNum, nil
 
+	case OpAuthUpsertUser:
+		var rec AuthUserRecord
+		if err := json.Unmarshal([]byte(cmd.Value), &rec); err != nil {
+			return Item{}, nil, nil, cmd.ClientID, cmd.SequenceNum, fmt.Errorf("%w: invalid auth upsert payload: %v", ErrInvalidCommand, err)
+		}
+		err := s.ApplyAuthUpsertUser(rec)
+		return Item{ModRevision: s.revision.Load()}, nil, nil, cmd.ClientID, cmd.SequenceNum, err
+
+	case OpAuthDeleteUser:
+		err := s.ApplyAuthDeleteUser(cmd.Key)
+		return Item{ModRevision: s.revision.Load()}, nil, nil, cmd.ClientID, cmd.SequenceNum, err
+
+	case OpAuthRotatePassword:
+		err := s.ApplyAuthRotatePassword(cmd.Key, cmd.Value)
+		return Item{ModRevision: s.revision.Load()}, nil, nil, cmd.ClientID, cmd.SequenceNum, err
+
 	default:
 		return Item{}, nil, nil, cmd.ClientID, cmd.SequenceNum, fmt.Errorf("unknown operation type: %s", cmd.Op)
 	}
@@ -1310,6 +1333,11 @@ func (s *KVStore) Restore(data []byte) error {
 	s.indexMu.Unlock()
 	s.nextLeaseID = maxLeaseID
 	s.authData = append([]byte(nil), snap.AuthData...)
+	s.authUsers = nil
+	s.authPrimaryUser = ""
+	if len(s.authData) > 0 {
+		s.loadAuthDataLocked(s.authData)
+	}
 	authHook := s.onAuthSync
 	authCopy := append([]byte(nil), s.authData...)
 	s.usedMemoryBytes.Store(used)

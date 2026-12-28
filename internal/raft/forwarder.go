@@ -2,6 +2,7 @@ package raft
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -207,6 +208,35 @@ func (r *ClientRouter) HandleClientForward(args *transport.ClientForwardArgs, re
 		reply.Status = "ok"
 		return nil
 
+	case "AUTH_UPSERT_USER":
+		var rec state.AuthUserRecord
+		if err := json.Unmarshal([]byte(args.Value), &rec); err != nil {
+			setReplyError(reply, err)
+			return nil
+		}
+		if err := s.AuthUpsertUser(rec); err != nil {
+			setReplyError(reply, err)
+			return nil
+		}
+		reply.Status = "ok"
+		return nil
+
+	case "AUTH_DELETE_USER":
+		if err := s.AuthDeleteUser(args.Key); err != nil {
+			setReplyError(reply, err)
+			return nil
+		}
+		reply.Status = "ok"
+		return nil
+
+	case "AUTH_ROTATE_PASSWORD":
+		if err := s.AuthRotatePassword(args.Key, args.Value); err != nil {
+			setReplyError(reply, err)
+			return nil
+		}
+		reply.Status = "ok"
+		return nil
+
 	case "READ_INDEX":
 		readIndex, err := s.LinearizableReadIndex(s.proposeTimeout)
 		if err != nil {
@@ -292,6 +322,68 @@ func (r *ClientRouter) ExecuteOrForwardAuthSync(data []byte) error {
 	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
 		Op:    "AUTH_SYNC",
 		Value: string(data),
+	})
+	if err != nil {
+		return err
+	}
+	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
+		return decodeForwardError(reply.ErrorCode, reply.Error)
+	}
+	return nil
+}
+
+// ExecuteOrForwardAuthUpsertUser replicates a single-user upsert delta through Raft (forwarding if follower).
+func (r *ClientRouter) ExecuteOrForwardAuthUpsertUser(rec state.AuthUserRecord) error {
+	s := r.server
+	if s.Role() == state.Leader {
+		return s.AuthUpsertUser(rec)
+	}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
+		Op:    "AUTH_UPSERT_USER",
+		Value: string(b),
+	})
+	if err != nil {
+		return err
+	}
+	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
+		return decodeForwardError(reply.ErrorCode, reply.Error)
+	}
+	return nil
+}
+
+// ExecuteOrForwardAuthDeleteUser replicates a single-user deletion delta through Raft (forwarding if follower).
+func (r *ClientRouter) ExecuteOrForwardAuthDeleteUser(username string) error {
+	s := r.server
+	if s.Role() == state.Leader {
+		return s.AuthDeleteUser(username)
+	}
+	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
+		Op:  "AUTH_DELETE_USER",
+		Key: username,
+	})
+	if err != nil {
+		return err
+	}
+	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
+		return decodeForwardError(reply.ErrorCode, reply.Error)
+	}
+	return nil
+}
+
+// ExecuteOrForwardAuthRotatePassword replicates a single-user password rotation delta through Raft (forwarding if follower).
+func (r *ClientRouter) ExecuteOrForwardAuthRotatePassword(username, newHash string) error {
+	s := r.server
+	if s.Role() == state.Leader {
+		return s.AuthRotatePassword(username, newHash)
+	}
+	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
+		Op:    "AUTH_ROTATE_PASSWORD",
+		Key:   username,
+		Value: newHash,
 	})
 	if err != nil {
 		return err

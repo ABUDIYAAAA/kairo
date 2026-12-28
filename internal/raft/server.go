@@ -1696,13 +1696,18 @@ func (s *RaftServer) ExecuteOrForwardTxn(clientID string, seqNum uint64, txn *st
 	return s.router.ExecuteOrForwardTxn(clientID, seqNum, txn)
 }
 
-// SetAuthSyncHook registers a callback invoked on every replica whenever Raft applies OpAuthSync
+// SeedInitialAuth seeds the initial root/auth users into KVStore if no replicated auth state exists yet.
+func (s *RaftServer) SeedInitialAuth(data []byte) {
+	s.kv.SeedInitialAuth(data)
+}
+
+// SetAuthSyncHook registers a callback invoked on every replica whenever Raft applies an auth delta
 // or restores a snapshot containing replicated auth users.
 func (s *RaftServer) SetAuthSyncHook(fn func([]byte)) {
 	s.kv.SetAuthSyncHook(fn)
 }
 
-// SyncAuth proposes a replicated auth user snapshot through Raft consensus.
+// SyncAuth proposes a full replicated auth user snapshot through Raft consensus.
 func (s *RaftServer) SyncAuth(data []byte) error {
 	_, err := s.Propose(state.Command{
 		Op:    state.OpAuthSync,
@@ -1714,6 +1719,53 @@ func (s *RaftServer) SyncAuth(data []byte) error {
 // ExecuteOrForwardAuthSync replicates auth users through Raft locally if leader, or forwards to the leader.
 func (s *RaftServer) ExecuteOrForwardAuthSync(data []byte) error {
 	return s.router.ExecuteOrForwardAuthSync(data)
+}
+
+// AuthUpsertUser proposes a deterministic single-user upsert delta through Raft consensus.
+func (s *RaftServer) AuthUpsertUser(rec state.AuthUserRecord) error {
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	_, err = s.Propose(state.Command{
+		Op:    state.OpAuthUpsertUser,
+		Value: string(b),
+	})
+	return err
+}
+
+// AuthDeleteUser proposes a deterministic single-user deletion delta through Raft consensus.
+func (s *RaftServer) AuthDeleteUser(username string) error {
+	_, err := s.Propose(state.Command{
+		Op:  state.OpAuthDeleteUser,
+		Key: username,
+	})
+	return err
+}
+
+// AuthRotatePassword proposes a deterministic single-user password-hash rotation delta through Raft consensus.
+func (s *RaftServer) AuthRotatePassword(username, newHash string) error {
+	_, err := s.Propose(state.Command{
+		Op:    state.OpAuthRotatePassword,
+		Key:   username,
+		Value: newHash,
+	})
+	return err
+}
+
+// ExecuteOrForwardAuthUpsertUser replicates a user upsert delta via Raft (forwarding to leader if follower).
+func (s *RaftServer) ExecuteOrForwardAuthUpsertUser(rec state.AuthUserRecord) error {
+	return s.router.ExecuteOrForwardAuthUpsertUser(rec)
+}
+
+// ExecuteOrForwardAuthDeleteUser replicates a user deletion delta via Raft (forwarding to leader if follower).
+func (s *RaftServer) ExecuteOrForwardAuthDeleteUser(username string) error {
+	return s.router.ExecuteOrForwardAuthDeleteUser(username)
+}
+
+// ExecuteOrForwardAuthRotatePassword replicates a password rotation delta via Raft (forwarding to leader if follower).
+func (s *RaftServer) ExecuteOrForwardAuthRotatePassword(username, newHash string) error {
+	return s.router.ExecuteOrForwardAuthRotatePassword(username, newHash)
 }
 
 // Revision returns the current applied state machine revision.

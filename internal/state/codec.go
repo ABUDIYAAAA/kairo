@@ -18,8 +18,11 @@ const (
 	cmdOpLeaseKeepAlive byte = 6
 	cmdOpLeaseRevoke    byte = 7
 	cmdOpTxn            byte = 8
-	cmdOpExpireKeys     byte = 9
-	cmdOpAuthSync       byte = 10
+	cmdOpExpireKeys         byte = 9
+	cmdOpAuthSync           byte = 10
+	cmdOpAuthUpsertUser     byte = 11
+	cmdOpAuthDeleteUser     byte = 12
+	cmdOpAuthRotatePassword byte = 13
 
 	cmdFlagClientID        byte = 1 << 4
 	cmdFlagExpectedVersion byte = 1 << 5
@@ -51,6 +54,12 @@ func AppendCommand(buf []byte, cmd *Command) []byte {
 		opByte = cmdOpExpireKeys
 	case OpAuthSync:
 		opByte = cmdOpAuthSync
+	case OpAuthUpsertUser:
+		opByte = cmdOpAuthUpsertUser
+	case OpAuthDeleteUser:
+		opByte = cmdOpAuthDeleteUser
+	case OpAuthRotatePassword:
+		opByte = cmdOpAuthRotatePassword
 	}
 	if cmd.ClientID != "" {
 		opByte |= cmdFlagClientID
@@ -81,7 +90,7 @@ func AppendCommand(buf []byte, cmd *Command) []byte {
 		return buf
 	}
 
-	if cmd.Op == OpAuthSync {
+	if cmd.Op == OpAuthSync || cmd.Op == OpAuthUpsertUser || cmd.Op == OpAuthDeleteUser || cmd.Op == OpAuthRotatePassword {
 		if cmd.ClientID != "" {
 			buf = binary.AppendUvarint(buf, uint64(len(cmd.ClientID)))
 			buf = append(buf, cmd.ClientID...)
@@ -89,8 +98,14 @@ func AppendCommand(buf []byte, cmd *Command) []byte {
 		if cmd.SequenceNum != 0 {
 			buf = binary.LittleEndian.AppendUint64(buf, cmd.SequenceNum)
 		}
-		buf = binary.AppendUvarint(buf, uint64(len(cmd.Value)))
-		buf = append(buf, cmd.Value...)
+		if cmd.Op == OpAuthDeleteUser || cmd.Op == OpAuthRotatePassword {
+			buf = binary.AppendUvarint(buf, uint64(len(cmd.Key)))
+			buf = append(buf, cmd.Key...)
+		}
+		if cmd.Op != OpAuthDeleteUser {
+			buf = binary.AppendUvarint(buf, uint64(len(cmd.Value)))
+			buf = append(buf, cmd.Value...)
+		}
 		return buf
 	}
 
@@ -214,6 +229,12 @@ func DecodeCommand(data []byte, out *Command) error {
 		out.Op = OpExpireKeys
 	case cmdOpAuthSync:
 		out.Op = OpAuthSync
+	case cmdOpAuthUpsertUser:
+		out.Op = OpAuthUpsertUser
+	case cmdOpAuthDeleteUser:
+		out.Op = OpAuthDeleteUser
+	case cmdOpAuthRotatePassword:
+		out.Op = OpAuthRotatePassword
 	default:
 		return fmt.Errorf("%w: unknown op code %d", ErrInvalidCommand, opCode)
 	}
@@ -250,13 +271,14 @@ func DecodeCommand(data []byte, out *Command) error {
 		return nil
 	}
 
-	if opCode == cmdOpAuthSync {
+	if opCode == cmdOpAuthSync || opCode == cmdOpAuthUpsertUser || opCode == cmdOpAuthDeleteUser || opCode == cmdOpAuthRotatePassword {
 		out.Key = ""
+		out.Value = ""
 		out.ExpectedVersion = nil
 		if opAndFlags&cmdFlagClientID != 0 {
 			cidLen, n := binary.Uvarint(data[pos:])
 			if n <= 0 || pos+n+int(cidLen) > len(data) {
-				return fmt.Errorf("%w: invalid auth_sync client id", ErrInvalidCommand)
+				return fmt.Errorf("%w: invalid auth delta client id", ErrInvalidCommand)
 			}
 			pos += n
 			out.ClientID = string(data[pos : pos+int(cidLen)])
@@ -266,19 +288,30 @@ func DecodeCommand(data []byte, out *Command) error {
 		}
 		if opAndFlags&cmdFlagSeqNum != 0 {
 			if pos+8 > len(data) {
-				return fmt.Errorf("%w: truncated auth_sync sequence num", ErrInvalidCommand)
+				return fmt.Errorf("%w: truncated auth delta sequence num", ErrInvalidCommand)
 			}
 			out.SequenceNum = binary.LittleEndian.Uint64(data[pos : pos+8])
 			pos += 8
 		} else {
 			out.SequenceNum = 0
 		}
-		vLen, n := binary.Uvarint(data[pos:])
-		if n <= 0 || pos+n+int(vLen) > len(data) {
-			return fmt.Errorf("%w: invalid auth_sync payload length", ErrInvalidCommand)
+		if opCode == cmdOpAuthDeleteUser || opCode == cmdOpAuthRotatePassword {
+			kLen, n := binary.Uvarint(data[pos:])
+			if n <= 0 || pos+n+int(kLen) > len(data) {
+				return fmt.Errorf("%w: invalid auth delta key length", ErrInvalidCommand)
+			}
+			pos += n
+			out.Key = string(data[pos : pos+int(kLen)])
+			pos += int(kLen)
 		}
-		pos += n
-		out.Value = string(data[pos : pos+int(vLen)])
+		if opCode != cmdOpAuthDeleteUser {
+			vLen, n := binary.Uvarint(data[pos:])
+			if n <= 0 || pos+n+int(vLen) > len(data) {
+				return fmt.Errorf("%w: invalid auth delta payload length", ErrInvalidCommand)
+			}
+			pos += n
+			out.Value = string(data[pos : pos+int(vLen)])
+		}
 		return nil
 	}
 

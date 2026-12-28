@@ -76,7 +76,9 @@ type txnKVService interface {
 }
 
 type authSyncKVService interface {
-	ExecuteOrForwardAuthSync(data []byte) error
+	ExecuteOrForwardAuthUpsertUser(rec state.AuthUserRecord) error
+	ExecuteOrForwardAuthDeleteUser(username string) error
+	ExecuteOrForwardAuthRotatePassword(username, newHash string) error
 }
 
 // KVService defines the narrow KV and watch surface required by HTTP endpoints.
@@ -153,6 +155,10 @@ func writeDomainError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, state.ErrKeyNotFound):
 		writeCodedError(w, http.StatusNotFound, "KEY_NOT_FOUND", "key not found")
+	case errors.Is(err, state.ErrAuthUserNotFound):
+		writeCodedError(w, http.StatusNotFound, "USER_NOT_FOUND", err.Error())
+	case errors.Is(err, state.ErrCannotDeletePrimaryUser):
+		writeCodedError(w, http.StatusBadRequest, "CANNOT_DELETE_ROOT", err.Error())
 	case errors.Is(err, state.ErrLeaseNotFound):
 		writeCodedError(w, http.StatusNotFound, "LEASE_NOT_FOUND", "lease not found")
 	case errors.Is(err, state.ErrInvalidCommand):
@@ -1242,17 +1248,37 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 				return
 			}
 			if as, ok := rs.(authSyncKVService); ok {
-				authBytes, prepErr := mgr.PrepareUpsertUser(req.Username, req.Password, req.Role, req.Prefixes)
-				if prepErr != nil {
-					if errors.Is(prepErr, auth.ErrAuthSaturated) {
-						w.Header().Set("Retry-After", "1")
-						writeCodedError(w, http.StatusTooManyRequests, "AUTH_SATURATED", prepErr.Error())
-						return
-					}
-					writeError(w, http.StatusBadRequest, prepErr.Error())
+				username := strings.TrimSpace(req.Username)
+				if username == "" {
+					writeError(w, http.StatusBadRequest, "auth: username cannot be empty")
 					return
 				}
-				if err := as.ExecuteOrForwardAuthSync(authBytes); err != nil {
+				if strings.TrimSpace(req.Password) == "" {
+					writeError(w, http.StatusBadRequest, "auth: password cannot be empty")
+					return
+				}
+				if !auth.ValidRole(req.Role) {
+					writeError(w, http.StatusBadRequest, auth.ErrInvalidRole.Error())
+					return
+				}
+				hash, hashErr := auth.HashPassword(req.Password)
+				if hashErr != nil {
+					if errors.Is(hashErr, auth.ErrAuthSaturated) {
+						w.Header().Set("Retry-After", "1")
+						writeCodedError(w, http.StatusTooManyRequests, "AUTH_SATURATED", hashErr.Error())
+						return
+					}
+					writeError(w, http.StatusInternalServerError, hashErr.Error())
+					return
+				}
+				rec := state.AuthUserRecord{
+					Username:     username,
+					PasswordHash: hash,
+					Role:         string(req.Role),
+					Prefixes:     append([]string(nil), req.Prefixes...),
+					CreatedAt:    time.Now().UTC(),
+				}
+				if err := as.ExecuteOrForwardAuthUpsertUser(rec); err != nil {
 					writeDomainError(w, err)
 					return
 				}
@@ -1278,16 +1304,7 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 				return
 			}
 			if as, ok := rs.(authSyncKVService); ok {
-				authBytes, prepErr := mgr.PrepareDeleteUser(req.Username)
-				if prepErr != nil {
-					if errors.Is(prepErr, auth.ErrUserNotFound) {
-						writeError(w, http.StatusNotFound, prepErr.Error())
-						return
-					}
-					writeError(w, http.StatusBadRequest, prepErr.Error())
-					return
-				}
-				if err := as.ExecuteOrForwardAuthSync(authBytes); err != nil {
+				if err := as.ExecuteOrForwardAuthDeleteUser(req.Username); err != nil {
 					writeDomainError(w, err)
 					return
 				}
@@ -1329,21 +1346,17 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			req.Username = mgr.Username()
 		}
 		if as, ok := rs.(authSyncKVService); ok {
-			authBytes, prepErr := mgr.PrepareRotatePassword(req.Username, req.NewPassword)
-			if prepErr != nil {
-				if errors.Is(prepErr, auth.ErrAuthSaturated) {
+			hash, hashErr := auth.HashPassword(req.NewPassword)
+			if hashErr != nil {
+				if errors.Is(hashErr, auth.ErrAuthSaturated) {
 					w.Header().Set("Retry-After", "1")
-					writeCodedError(w, http.StatusTooManyRequests, "AUTH_SATURATED", prepErr.Error())
+					writeCodedError(w, http.StatusTooManyRequests, "AUTH_SATURATED", hashErr.Error())
 					return
 				}
-				if errors.Is(prepErr, auth.ErrUserNotFound) {
-					writeError(w, http.StatusNotFound, prepErr.Error())
-					return
-				}
-				writeError(w, http.StatusBadRequest, prepErr.Error())
+				writeError(w, http.StatusInternalServerError, hashErr.Error())
 				return
 			}
-			if err := as.ExecuteOrForwardAuthSync(authBytes); err != nil {
+			if err := as.ExecuteOrForwardAuthRotatePassword(req.Username, hash); err != nil {
 				writeDomainError(w, err)
 				return
 			}

@@ -69,6 +69,9 @@ func TestLeaseRBACAndRaftAuthReplicationAndProxyPerUserAuth(t *testing.T) {
 		trServers[id] = trSrv
 
 		mgr := auth.NewStaticManager("admin", "secret")
+		if initJSON, expErr := mgr.ExportUsersJSON(); expErr == nil {
+			srv.SeedInitialAuth(initJSON)
+		}
 		srv.SetAuthSyncHook(func(data []byte) {
 			_ = mgr.ApplyReplicatedUsersJSON(data)
 		})
@@ -144,6 +147,74 @@ func TestLeaseRBACAndRaftAuthReplicationAndProxyPerUserAuth(t *testing.T) {
 		if !ok {
 			t.Fatalf("node %d did not receive Raft-replicated auth users", id)
 		}
+	}
+
+	// 3b. Concurrent delta test: concurrently create charlie (on leader) and delete bob (on a follower)
+	// and verify BOTH mutations survive with zero lost-update overwrite!
+	var followerID int
+	for id := 1; id <= 3; id++ {
+		if id != leaderID {
+			followerID = id
+			break
+		}
+	}
+	errCh := make(chan error, 2)
+	go func() {
+		r := doPost(httpSrvs[leaderID].URL, "admin", "secret", "/auth/users", map[string]any{
+			"username": "charlie", "password": "charlie-pw", "role": "readonly", "prefixes": []string{"app/"},
+		})
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			errCh <- fmt.Errorf("create charlie status=%d", r.StatusCode)
+			return
+		}
+		errCh <- nil
+	}()
+	go func() {
+		b, _ := json.Marshal(map[string]any{"username": "bob"})
+		req, _ := http.NewRequest(http.MethodDelete, httpSrvs[followerID].URL+"/auth/users", bytes.NewReader(b))
+		req.SetBasicAuth("admin", "secret")
+		req.Header.Set("Content-Type", "application/json")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			errCh <- fmt.Errorf("delete bob via follower status=%d", r.StatusCode)
+			return
+		}
+		errCh <- nil
+	}()
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent auth delta failed: %v", err)
+		}
+	}
+	// Re-create bob for step 4 & 5 below, after first asserting charlie exists and bob is deleted on all 3 nodes.
+	deltaDeadline := time.Now().Add(3 * time.Second)
+	for id := 1; id <= 3; id++ {
+		ok := false
+		for time.Now().Before(deltaDeadline) {
+			_, hasCharlie := mgrs[id].VerifyUser("charlie", "charlie-pw")
+			_, hasBob := mgrs[id].VerifyUser("bob", "bob-pw")
+			if hasCharlie && !hasBob {
+				ok = true
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !ok {
+			t.Fatalf("lost-update detected on node %d: expected charlie present and bob deleted", id)
+		}
+	}
+	respReBob := doPost(httpSrvs[leaderID].URL, "admin", "secret", "/auth/users", map[string]any{
+		"username": "bob", "password": "bob-pw", "role": "readonly", "prefixes": []string{"app/"},
+	})
+	respReBob.Body.Close()
+	if respReBob.StatusCode != http.StatusOK {
+		t.Fatalf("re-create bob failed: status=%d", respReBob.StatusCode)
 	}
 
 	// 4. Verify RBAC on /lease/*: readonly (bob) gets 403; readwrite (alice) succeeds.
