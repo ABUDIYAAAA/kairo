@@ -479,9 +479,12 @@ func (c *Client) getOrCreateClient(addr string, isForward bool) (*peerConn, erro
 		pool = c.fwdClients
 	}
 
-	if pc, ok := pool[addr]; ok && !pc.closed.Load() {
-		c.mu.Unlock()
-		return pc, nil
+	if pc, ok := pool[addr]; ok {
+		if !pc.closed.Load() {
+			c.mu.Unlock()
+			return pc, nil
+		}
+		delete(pool, addr)
 	}
 	c.mu.Unlock()
 
