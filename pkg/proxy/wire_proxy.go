@@ -239,17 +239,28 @@ func (uc *upstreamWireConn) Close() error {
 
 type upstreamConnPool struct {
 	addr   string
-	slots  [wireConnsPerBackend]atomic.Pointer[upstreamWireConn]
+	slots  []atomic.Pointer[upstreamWireConn]
 	rr     atomic.Uint64
 	dialMu sync.Mutex
 }
 
+func newUpstreamConnPool(addr string, poolSize int) *upstreamConnPool {
+	if poolSize <= 0 {
+		poolSize = wireConnsPerBackend
+	}
+	return &upstreamConnPool{
+		addr:  addr,
+		slots: make([]atomic.Pointer[upstreamWireConn], poolSize),
+	}
+}
+
 func (p *upstreamConnPool) getFast() *upstreamWireConn {
-	idx := int(p.rr.Add(1) % wireConnsPerBackend)
+	n := uint64(len(p.slots))
+	idx := int(p.rr.Add(1) % n)
 	if c := p.slots[idx].Load(); c != nil && !c.closed.Load() {
 		return c
 	}
-	for i := 0; i < wireConnsPerBackend; i++ {
+	for i := range p.slots {
 		if c := p.slots[i].Load(); c != nil && !c.closed.Load() {
 			return c
 		}
@@ -258,7 +269,8 @@ func (p *upstreamConnPool) getFast() *upstreamWireConn {
 }
 
 func (p *upstreamConnPool) getOrDial(user, pass string, timeout time.Duration, tlsCfg *tls.Config) (*upstreamWireConn, error) {
-	idx := int(p.rr.Add(1) % wireConnsPerBackend)
+	n := uint64(len(p.slots))
+	idx := int(p.rr.Add(1) % n)
 	if c := p.slots[idx].Load(); c != nil && !c.closed.Load() {
 		return c, nil
 	}
@@ -276,7 +288,7 @@ func (p *upstreamConnPool) getOrDial(user, pass string, timeout time.Duration, t
 }
 
 func (p *upstreamConnPool) closeAll() {
-	for i := 0; i < wireConnsPerBackend; i++ {
+	for i := range p.slots {
 		if c := p.slots[i].Swap(nil); c != nil {
 			_ = c.Close()
 		}
@@ -306,12 +318,14 @@ const slowClientWriteTimeout = 2 * time.Second
 // WireProxy is a zero-decode multiplexed KRP1 binary proxy that routes client frames
 // to backend Kairo nodes using ClusterTracker's lock-free topology snapshot.
 type WireProxy struct {
-	tracker     *ClusterTracker
-	authMgr     *auth.Manager
-	user        string
-	pass        string
-	dialTimeout time.Duration
-	upstreamTLS *tls.Config
+	tracker          *ClusterTracker
+	authMgr          *auth.Manager
+	user             string
+	pass             string
+	dialTimeout      time.Duration
+	upstreamPoolSize int
+	slowClientTO     time.Duration
+	upstreamTLS      *tls.Config
 
 	upMu      sync.RWMutex
 	upstreams map[string]*upstreamConnPool
@@ -333,14 +347,32 @@ func NewWireProxy(tracker *ClusterTracker, creds ...string) *WireProxy {
 		pass = creds[1]
 	}
 	return &WireProxy{
-		tracker:     tracker,
-		authMgr:     auth.NewStaticManager(user, pass),
-		user:        user,
-		pass:        pass,
-		dialTimeout: 1 * time.Second,
-		upstreams:   make(map[string]*upstreamConnPool),
-		conns:       make(map[net.Conn]struct{}),
-		quit:        make(chan struct{}),
+		tracker:          tracker,
+		authMgr:          auth.NewStaticManager(user, pass),
+		user:             user,
+		pass:             pass,
+		dialTimeout:      1 * time.Second,
+		upstreamPoolSize: wireConnsPerBackend,
+		slowClientTO:     slowClientWriteTimeout,
+		upstreams:        make(map[string]*upstreamConnPool),
+		conns:            make(map[net.Conn]struct{}),
+		quit:             make(chan struct{}),
+	}
+}
+
+// SetPoolConfig configures the per-backend upstream connection pool size, dial timeout,
+// and slow-client write backpressure timeout.
+func (wp *WireProxy) SetPoolConfig(poolSize int, dialTimeout, slowClientTimeout time.Duration) {
+	wp.upMu.Lock()
+	defer wp.upMu.Unlock()
+	if poolSize > 0 {
+		wp.upstreamPoolSize = poolSize
+	}
+	if dialTimeout > 0 {
+		wp.dialTimeout = dialTimeout
+	}
+	if slowClientTimeout > 0 {
+		wp.slowClientTO = slowClientTimeout
 	}
 }
 
@@ -356,7 +388,7 @@ func (wp *WireProxy) getPool(addr string) *upstreamConnPool {
 	if p, ok := wp.upstreams[addr]; ok {
 		return p
 	}
-	p = &upstreamConnPool{addr: addr}
+	p = newUpstreamConnPool(addr, wp.upstreamPoolSize)
 	wp.upstreams[addr] = p
 	return p
 }
@@ -414,7 +446,11 @@ func (wp *WireProxy) deliverReply(sink *clientSink, f wireOutFrame) {
 
 	// Bounded backpressure: wait up to slowClientWriteTimeout for the slow client to drain,
 	// then disconnect cleanly rather than spawning unbounded goroutines.
-	timer := time.NewTimer(slowClientWriteTimeout)
+	to := wp.slowClientTO
+	if to <= 0 {
+		to = slowClientWriteTimeout
+	}
+	timer := time.NewTimer(to)
 	defer timer.Stop()
 	select {
 	case sink.writeCh <- f:

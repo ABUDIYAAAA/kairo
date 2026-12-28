@@ -169,10 +169,10 @@ func TestInstallSnapshotPropagatesConfStateAndPeers(t *testing.T) {
 		t.Fatalf("InstallSnapshot RPC failed: %v", err)
 	}
 
-	// Wait for applyWorker to restore snapshot and sync ClusterDirectory.
+	// Wait for applyWorker to restore snapshot, sync ClusterDirectory, and advance lastApplied.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if item, getErr := srv.Get("alpha"); getErr == nil && item.Value == "beta" {
+		if srv.LastApplied() == 42 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)

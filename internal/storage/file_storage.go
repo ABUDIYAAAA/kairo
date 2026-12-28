@@ -143,15 +143,23 @@ func (c *entryLRUCache) removeLocked(node *cachedEntryNode) {
 	node.next = nil
 }
 
+// FileStorageOptions configures WAL segment sizing, bounded LRU cache capacity, and fsync policy.
+type FileStorageOptions struct {
+	MaxSegmentBytes int64
+	EntryCacheCap   int
+	SyncPolicy      string // "always" (default, crash-durable) or "none" (skip fsync on Append)
+}
+
 // FileStorage is a disk-backed, crash-recoverable, synchronous segmented WAL implementation of Storage.
 // All writes to the log, snapshot, and state files are flushed to physical disk via fsync
-// before returning. Only compact entry metadata (index, term, segment offset) and a bounded
-// LRU cache of recent LogEntry payloads are kept in RAM; cold entries are read via pread.
+// before returning (unless SyncPolicy == "none"). Only compact entry metadata (index, term, segment offset)
+// and a bounded LRU cache of recent LogEntry payloads are kept in RAM; cold entries are read via pread.
 type FileStorage struct {
 	mu sync.RWMutex
 
 	dir             string
 	maxSegmentBytes int64
+	disableSync     bool
 
 	segments  []*walSegment
 	segByID   map[uint64]*walSegment
@@ -176,22 +184,27 @@ type FileStorage struct {
 
 // OpenFileStorage creates or opens a segmented WAL FileStorage in the specified directory.
 func OpenFileStorage(dir string) (*FileStorage, error) {
-	return openFileStorageWithOptions(dir, defaultSegmentBytes, defaultEntryCacheCap)
+	return OpenFileStorageWithConfig(dir, FileStorageOptions{})
 }
 
 func openFileStorageWithSegmentSize(dir string, maxSegmentBytes int64) (*FileStorage, error) {
-	return openFileStorageWithOptions(dir, maxSegmentBytes, defaultEntryCacheCap)
+	return OpenFileStorageWithConfig(dir, FileStorageOptions{MaxSegmentBytes: maxSegmentBytes})
 }
 
 // OpenFileStorageWithOptions opens a segmented WAL FileStorage with custom segment size and entry cache capacity.
 func OpenFileStorageWithOptions(dir string, maxSegmentBytes int64, entryCacheCap int) (*FileStorage, error) {
-	return openFileStorageWithOptions(dir, maxSegmentBytes, entryCacheCap)
+	return OpenFileStorageWithConfig(dir, FileStorageOptions{
+		MaxSegmentBytes: maxSegmentBytes,
+		EntryCacheCap:   entryCacheCap,
+	})
 }
 
-func openFileStorageWithOptions(dir string, maxSegmentBytes int64, entryCacheCap int) (*FileStorage, error) {
+// OpenFileStorageWithConfig opens a segmented WAL FileStorage with full configuration options.
+func OpenFileStorageWithConfig(dir string, opts FileStorageOptions) (*FileStorage, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create storage directory %s: %w", dir, err)
 	}
+	maxSegmentBytes := opts.MaxSegmentBytes
 	if maxSegmentBytes <= 0 {
 		maxSegmentBytes = defaultSegmentBytes
 	}
@@ -199,9 +212,10 @@ func openFileStorageWithOptions(dir string, maxSegmentBytes int64, entryCacheCap
 	fs := &FileStorage{
 		dir:             dir,
 		maxSegmentBytes: maxSegmentBytes,
+		disableSync:     opts.SyncPolicy == "none",
 		segByID:         make(map[uint64]*walSegment),
 		meta:            []entryMeta{{index: 0, term: 0}},
-		cache:           newEntryLRUCache(entryCacheCap),
+		cache:           newEntryLRUCache(opts.EntryCacheCap),
 		writeBuf:        make([]byte, 0, 64*1024),
 		state:           HardState{CurrentTerm: 0, VotedFor: NoVote},
 	}
@@ -517,8 +531,10 @@ func (fs *FileStorage) Append(entries ...LogEntry) error {
 	if _, err := seg.file.WriteAt(fs.writeBuf, baseOffset); err != nil {
 		return fmt.Errorf("failed to write WAL batch: %w", err)
 	}
-	if err := seg.file.Sync(); err != nil {
-		return fmt.Errorf("failed to fsync WAL batch: %w", err)
+	if !fs.disableSync {
+		if err := seg.file.Sync(); err != nil {
+			return fmt.Errorf("failed to fsync WAL batch: %w", err)
+		}
 	}
 
 	// Only mutate in-memory metadata index and LRU cache after disk write and fsync succeed.

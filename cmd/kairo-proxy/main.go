@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -18,7 +19,43 @@ import (
 	"github.com/ABUDIYAAAA/kairo/internal/auth"
 	"github.com/ABUDIYAAAA/kairo/internal/tlsutil"
 	"github.com/ABUDIYAAAA/kairo/pkg/proxy"
+	"go.yaml.in/yaml/v3"
 )
+
+type proxyFileConfig struct {
+	Listen              string   `yaml:"listen" json:"listen"`
+	Endpoints           []string `yaml:"endpoints" json:"endpoints"`
+	ClusterSize         int      `yaml:"cluster_size" json:"cluster_size"`
+	EndpointTemplate    string   `yaml:"endpoint_template" json:"endpoint_template"`
+	PollInterval        string   `yaml:"poll_interval" json:"poll_interval"`
+	AuthUser            string   `yaml:"auth_user" json:"auth_user"`
+	AuthPassword        string   `yaml:"auth_password" json:"auth_password"`
+	AuthDir             string   `yaml:"auth_dir" json:"auth_dir"`
+	LogLevel            string   `yaml:"log_level" json:"log_level"`
+	LogFormat           string   `yaml:"log_format" json:"log_format"`
+	TLSCert             string   `yaml:"tls_cert" json:"tls_cert"`
+	TLSKey              string   `yaml:"tls_key" json:"tls_key"`
+	TLSCA               string   `yaml:"tls_ca" json:"tls_ca"`
+	TLSClientAuth       *bool    `yaml:"tls_client_auth" json:"tls_client_auth"`
+	UpstreamTLSCA       string   `yaml:"upstream_tls_ca" json:"upstream_tls_ca"`
+	UpstreamPoolSize    int      `yaml:"upstream_pool_size" json:"upstream_pool_size"`
+	UpstreamDialTimeout string   `yaml:"upstream_dial_timeout" json:"upstream_dial_timeout"`
+	SlowClientTimeout   string   `yaml:"slow_client_timeout" json:"slow_client_timeout"`
+}
+
+func loadProxyFileConfig(path string) (proxyFileConfig, error) {
+	var fc proxyFileConfig
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fc, fmt.Errorf("failed to read proxy config file %q: %w", path, err)
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&fc); err != nil {
+		return fc, fmt.Errorf("failed to parse proxy config file %q: %w", path, err)
+	}
+	return fc, nil
+}
 
 func parseLogLevel(levelStr string) slog.Level {
 	switch strings.ToLower(strings.TrimSpace(levelStr)) {
@@ -49,6 +86,7 @@ func setupLogger(levelStr, formatStr string) {
 }
 
 func main() {
+	configPathFlag := flag.String("config", "", "Optional YAML/JSON config file path (defaults to KAIRO_CONFIG)")
 	listenAddrFlag := flag.String("listen", "", "Address for the proxy to listen on (default: :8999 or KAIRO_PROXY_LISTEN)")
 	endpointsFlag := flag.String("endpoints", "", "Comma-separated HTTP seed endpoints of cluster nodes (default: KAIRO_PROXY_ENDPOINTS or auto-derived)")
 	clusterSizeFlag := flag.Int("cluster-size", 0, "Cluster size to auto-derive endpoints if none provided (default: KAIRO_CLUSTER_SIZE)")
@@ -64,15 +102,34 @@ func main() {
 	tlsCAFlag := flag.String("tls-ca", "", "Path to proxy TLS CA PEM file (defaults to KAIRO_TLS_CA)")
 	tlsClientAuthFlag := flag.Bool("tls-client-auth", false, "Require client TLS certs on proxy (defaults to KAIRO_TLS_CLIENT_AUTH)")
 	upstreamTLSCAFlag := flag.String("upstream-tls-ca", "", "Path to CA PEM file for proxy-to-node TLS (defaults to KAIRO_UPSTREAM_TLS_CA)")
+	upstreamPoolSizeFlag := flag.Int("upstream-pool-size", 0, "Connections per backend node (default: 4 or KAIRO_PROXY_UPSTREAM_POOL_SIZE)")
+	upstreamDialTOFlag := flag.Duration("upstream-dial-timeout", 0, "Dial timeout per backend node (default: 1s or KAIRO_PROXY_UPSTREAM_DIAL_TIMEOUT)")
+	slowClientTOFlag := flag.Duration("slow-client-timeout", 0, "Slow client write backpressure timeout (default: 2s or KAIRO_PROXY_SLOW_CLIENT_TIMEOUT)")
 
 	flag.Parse()
 
-	// 1. Logging configuration
+	var fc proxyFileConfig
+	cfgPath := *configPathFlag
+	if cfgPath == "" {
+		cfgPath = os.Getenv("KAIRO_CONFIG")
+	}
+	if cfgPath != "" {
+		var err error
+		fc, err = loadProxyFileConfig(cfgPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(1)
+		}
+	}
+
+	// 1. Logging configuration (CLI > Env > File > Defaults)
 	logLevel := "info"
 	if *logLevelFlag != "" {
 		logLevel = *logLevelFlag
 	} else if env := os.Getenv("KAIRO_LOG_LEVEL"); env != "" {
 		logLevel = env
+	} else if fc.LogLevel != "" {
+		logLevel = fc.LogLevel
 	}
 
 	logFormat := "text"
@@ -80,6 +137,8 @@ func main() {
 		logFormat = *logFormatFlag
 	} else if env := os.Getenv("KAIRO_LOG_FORMAT"); env != "" {
 		logFormat = env
+	} else if fc.LogFormat != "" {
+		logFormat = fc.LogFormat
 	}
 	setupLogger(logLevel, logFormat)
 
@@ -89,6 +148,8 @@ func main() {
 		listenAddr = *listenAddrFlag
 	} else if env := os.Getenv("KAIRO_PROXY_LISTEN"); env != "" {
 		listenAddr = env
+	} else if fc.Listen != "" {
+		listenAddr = fc.Listen
 	}
 
 	// 3. Poll Interval
@@ -231,15 +292,70 @@ func main() {
 		}
 	}
 
+	upstreamPoolSize := 4
+	if *upstreamPoolSizeFlag > 0 {
+		upstreamPoolSize = *upstreamPoolSizeFlag
+	} else if env := os.Getenv("KAIRO_PROXY_UPSTREAM_POOL_SIZE"); env != "" {
+		v, pErr := strconv.Atoi(env)
+		if pErr != nil || v <= 0 {
+			fmt.Fprintf(os.Stderr, "invalid KAIRO_PROXY_UPSTREAM_POOL_SIZE %q\n", env)
+			os.Exit(1)
+		}
+		upstreamPoolSize = v
+	} else if fc.UpstreamPoolSize > 0 {
+		upstreamPoolSize = fc.UpstreamPoolSize
+	}
+
+	upstreamDialTimeout := 1 * time.Second
+	if *upstreamDialTOFlag > 0 {
+		upstreamDialTimeout = *upstreamDialTOFlag
+	} else if env := os.Getenv("KAIRO_PROXY_UPSTREAM_DIAL_TIMEOUT"); env != "" {
+		d, pErr := time.ParseDuration(env)
+		if pErr != nil || d <= 0 {
+			fmt.Fprintf(os.Stderr, "invalid KAIRO_PROXY_UPSTREAM_DIAL_TIMEOUT %q\n", env)
+			os.Exit(1)
+		}
+		upstreamDialTimeout = d
+	} else if fc.UpstreamDialTimeout != "" {
+		d, pErr := time.ParseDuration(fc.UpstreamDialTimeout)
+		if pErr != nil || d <= 0 {
+			fmt.Fprintf(os.Stderr, "invalid upstream_dial_timeout %q\n", fc.UpstreamDialTimeout)
+			os.Exit(1)
+		}
+		upstreamDialTimeout = d
+	}
+
+	slowClientTimeout := 2 * time.Second
+	if *slowClientTOFlag > 0 {
+		slowClientTimeout = *slowClientTOFlag
+	} else if env := os.Getenv("KAIRO_PROXY_SLOW_CLIENT_TIMEOUT"); env != "" {
+		d, pErr := time.ParseDuration(env)
+		if pErr != nil || d <= 0 {
+			fmt.Fprintf(os.Stderr, "invalid KAIRO_PROXY_SLOW_CLIENT_TIMEOUT %q\n", env)
+			os.Exit(1)
+		}
+		slowClientTimeout = d
+	} else if fc.SlowClientTimeout != "" {
+		d, pErr := time.ParseDuration(fc.SlowClientTimeout)
+		if pErr != nil || d <= 0 {
+			fmt.Fprintf(os.Stderr, "invalid slow_client_timeout %q\n", fc.SlowClientTimeout)
+			os.Exit(1)
+		}
+		slowClientTimeout = d
+	}
+
 	cfg := proxy.Config{
-		ListenAddr:   listenAddr,
-		Endpoints:    endpoints,
-		PollInterval: pollInterval,
-		AuthUser:     authMgr.Username(),
-		AuthPassword: authMgr.Password(),
-		AuthManager:  authMgr,
-		ServerTLS:    serverTLS,
-		UpstreamTLS:  upstreamTLS,
+		ListenAddr:          listenAddr,
+		Endpoints:           endpoints,
+		PollInterval:        pollInterval,
+		AuthUser:            authMgr.Username(),
+		AuthPassword:        authMgr.Password(),
+		AuthManager:         authMgr,
+		ServerTLS:           serverTLS,
+		UpstreamTLS:         upstreamTLS,
+		UpstreamPoolSize:    upstreamPoolSize,
+		UpstreamDialTimeout: upstreamDialTimeout,
+		SlowClientTimeout:   slowClientTimeout,
 	}
 
 	srv, err := proxy.NewServer(cfg)

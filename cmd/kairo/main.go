@@ -113,6 +113,7 @@ func main() {
 		}
 	}
 
+	configPath := flag.String("config", "", "Optional YAML/JSON config file path (defaults to KAIRO_CONFIG)")
 	nodeID := flag.Int("id", 0, "Unique Node ID (e.g. 1, 2, 3; defaults to KAIRO_ID or trailing digits in hostname)")
 	addr := flag.String("addr", "", "Internal Raft peer address to listen on (host:port; defaults to KAIRO_ADDR or 0.0.0.0:8000)")
 	clientAddr := flag.String("client-addr", "", "Outside client port/address for HTTP KV traffic (defaults to KAIRO_CLIENT_ADDR or 0.0.0.0:9000)")
@@ -134,32 +135,67 @@ func main() {
 	peerTLSCert := flag.String("peer-tls-cert", "", "Path to Raft peer mTLS certificate PEM file (defaults to KAIRO_PEER_TLS_CERT)")
 	peerTLSKey := flag.String("peer-tls-key", "", "Path to Raft peer mTLS private key PEM file (defaults to KAIRO_PEER_TLS_KEY)")
 	peerTLSCA := flag.String("peer-tls-ca", "", "Path to Raft peer mTLS CA PEM file (defaults to KAIRO_PEER_TLS_CA)")
+	tickInterval := flag.Duration("tick-interval", 0, "Raft logical clock tick interval (default: 50ms or KAIRO_TICK_INTERVAL)")
+	electionTicks := flag.Int("election-ticks", 0, "Raft min election timeout in ticks (default: 10 or KAIRO_ELECTION_TICKS)")
+	heartbeatTicks := flag.Int("heartbeat-ticks", 0, "Raft leader heartbeat interval in ticks (default: 2 or KAIRO_HEARTBEAT_TICKS)")
+	leaderLeaseDuration := flag.Duration("leader-lease-duration", 0, "Leader lease duration (default: 200ms or KAIRO_LEADER_LEASE_DURATION)")
+	disableLeaderLease := flag.Bool("disable-leader-lease", false, "Disable zero-RTT leader leases and force batched ReadIndex")
+	proposeTimeout := flag.Duration("propose-timeout", 0, "Proposal and ReadIndex timeout (default: 500ms or KAIRO_PROPOSE_TIMEOUT)")
+	peerRPCTimeout := flag.Duration("peer-rpc-timeout", 0, "Raft peer RPC timeout (default: 150ms or KAIRO_PEER_RPC_TIMEOUT)")
+	snapshotThreshold := flag.Uint64("snapshot-threshold", 0, "Log entries between snapshots (default: 10000 or KAIRO_SNAPSHOT_THRESHOLD)")
+	walSegmentSize := flag.String("wal-segment-size", "", "WAL segment size (default: 64MB or KAIRO_WAL_SEGMENT_SIZE)")
+	walEntryCacheSize := flag.Int("wal-entry-cache-size", 0, "Bounded WAL LRU entry cache size (default: 8192 or KAIRO_WAL_ENTRY_CACHE_SIZE)")
+	walSync := flag.String("wal-sync", "", "WAL fsync policy: 'always' (default) or 'none' (ephemeral/cache only)")
+	watcherHistorySize := flag.Int("watcher-history-size", 0, "Watcher replay ring buffer size (default: 65536 or KAIRO_WATCHER_HISTORY_SIZE)")
+	watcherMaxWatchers := flag.Int("watcher-max-watchers", 0, "Max concurrent active watchers (default: 10000 or KAIRO_WATCHER_MAX_WATCHERS)")
+	watcherChanCap := flag.Int("watcher-chan-cap", 0, "Per-watcher channel buffer size (default: 2048 or KAIRO_WATCHER_CHAN_CAP)")
 
 	flag.Parse()
 
-	// 1. Resolve configuration from flags, environment variables, and auto-discovery
+	setFlags := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
+
+	// 1. Resolve configuration from CLI flags, env vars, optional YAML/JSON file, and defaults
 	cfg, err := ResolveConfig(ConfigFlags{
-		ID:             *nodeID,
-		Addr:           *addr,
-		ClientAddr:     *clientAddr,
-		BinaryAddr:     *binaryAddr,
-		ClusterSize:    *clusterSize,
-		Peers:          *peersStr,
-		PeerTemplate:   *peerTemplate,
-		DataDir:        *dataDir,
-		LogLevel:       *logLevel,
-		LogFormat:      *logFormat,
-		PreVote:        *preVote,
-		MaxMemory:      *maxMemory,
-		EvictionPolicy: *evictionPolicy,
-		ClusterSecret:  *clusterSecret,
-		TLSCert:        *tlsCert,
-		TLSKey:         *tlsKey,
-		TLSCA:          *tlsCA,
-		TLSClientAuth:  *tlsClientAuth,
-		PeerTLSCert:    *peerTLSCert,
-		PeerTLSKey:     *peerTLSKey,
-		PeerTLSCA:      *peerTLSCA,
+		ConfigPath:          *configPath,
+		SetFlags:            setFlags,
+		ID:                  *nodeID,
+		Addr:                *addr,
+		ClientAddr:          *clientAddr,
+		BinaryAddr:          *binaryAddr,
+		ClusterSize:         *clusterSize,
+		Peers:               *peersStr,
+		PeerTemplate:        *peerTemplate,
+		DataDir:             *dataDir,
+		LogLevel:            *logLevel,
+		LogFormat:           *logFormat,
+		PreVote:             *preVote,
+		MaxMemory:           *maxMemory,
+		EvictionPolicy:      *evictionPolicy,
+		ClusterSecret:       *clusterSecret,
+		TLSCert:             *tlsCert,
+		TLSKey:              *tlsKey,
+		TLSCA:               *tlsCA,
+		TLSClientAuth:       *tlsClientAuth,
+		PeerTLSCert:         *peerTLSCert,
+		PeerTLSKey:          *peerTLSKey,
+		PeerTLSCA:           *peerTLSCA,
+		TickInterval:        *tickInterval,
+		ElectionTicks:       *electionTicks,
+		HeartbeatTicks:      *heartbeatTicks,
+		LeaderLeaseDuration: *leaderLeaseDuration,
+		DisableLeaderLease:  *disableLeaderLease,
+		ProposeTimeout:      *proposeTimeout,
+		PeerRPCTimeout:      *peerRPCTimeout,
+		SnapshotThreshold:   *snapshotThreshold,
+		WALSegmentSize:      *walSegmentSize,
+		WALEntryCacheSize:   *walEntryCacheSize,
+		WALSync:             *walSync,
+		WatcherHistorySize:  *watcherHistorySize,
+		WatcherMaxWatchers:  *watcherMaxWatchers,
+		WatcherChanCap:      *watcherChanCap,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to resolve configuration: %v\n", err)
@@ -208,8 +244,16 @@ func main() {
 		slog.String("eviction_policy", cfg.EvictionPolicy),
 	)
 
+	if cfg.WALSync == "none" {
+		slog.Warn("WAL fsync disabled (wal_sync=none): crash durability is NOT guaranteed; use only for ephemeral/cache workloads")
+	}
+
 	// 2. Initialize persistent stable storage
-	store, err := storage.OpenFileStorage(cfg.DataDir)
+	store, err := storage.OpenFileStorageWithConfig(cfg.DataDir, storage.FileStorageOptions{
+		MaxSegmentBytes: cfg.WALSegmentBytes,
+		EntryCacheCap:   cfg.WALEntryCacheSize,
+		SyncPolicy:      cfg.WALSync,
+	})
 	if err != nil {
 		slog.Error("failed to open stable storage", "dir", cfg.DataDir, "error", err)
 		os.Exit(1)
@@ -219,23 +263,33 @@ func main() {
 	fatalCh := make(chan error, 1)
 
 	// 3. Initialize RaftServer (coordinates I/O around pure Raft FSM via Ready batches)
-	peerClient := transport.NewClientWithOptions(150*time.Millisecond, transport.Options{
+	peerClient := transport.NewClientWithOptions(cfg.PeerRPCTimeout, transport.Options{
 		ClusterSecret: cfg.ClusterSecret,
 		TLSConfig:     peerClientTLS,
 	})
 	defer peerClient.Close()
 
 	serverCfg := raft.ServerConfig{
-		ID:             cfg.NodeID,
-		Addr:           cfg.Addr,
-		ClientAddr:     cfg.AdvertiseClientAddr,
-		Peers:          cfg.Peers,
-		ClientPeers:    cfg.ClientPeers,
-		Storage:        store,
-		Transport:      peerClient,
-		DisablePreVote: !cfg.PreVote,
-		MaxMemoryBytes: cfg.MaxMemoryBytes,
-		EvictionPolicy: cfg.EvictionPolicy,
+		ID:                     cfg.NodeID,
+		Addr:                   cfg.Addr,
+		ClientAddr:             cfg.AdvertiseClientAddr,
+		Peers:                  cfg.Peers,
+		ClientPeers:            cfg.ClientPeers,
+		Storage:                store,
+		Transport:              peerClient,
+		SnapshotThreshold:      cfg.SnapshotThreshold,
+		TickInterval:           cfg.TickInterval,
+		ElectionTicks:          cfg.ElectionTicks,
+		HeartbeatTicks:         cfg.HeartbeatTicks,
+		LeaderLeaseDuration:    cfg.LeaderLeaseDuration,
+		DisableLeaderLease:     cfg.DisableLeaderLease,
+		ProposeTimeout:         cfg.ProposeTimeout,
+		DisablePreVote:         !cfg.PreVote,
+		MaxMemoryBytes:         cfg.MaxMemoryBytes,
+		EvictionPolicy:         cfg.EvictionPolicy,
+		WatcherHistoryCapacity: cfg.WatcherHistorySize,
+		WatcherMaxWatchers:     cfg.WatcherMaxWatchers,
+		WatcherChanCap:         cfg.WatcherChanCap,
 		OnFatalError: func(err error) {
 			select {
 			case fatalCh <- err:

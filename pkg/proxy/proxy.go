@@ -15,14 +15,17 @@ import (
 
 // Config defines the runtime configuration of Kairo Cluster Proxy.
 type Config struct {
-	ListenAddr   string
-	Endpoints    []string
-	PollInterval time.Duration
-	AuthUser     string
-	AuthPassword string
-	AuthManager  *auth.Manager
-	ServerTLS    *tls.Config
-	UpstreamTLS  *tls.Config
+	ListenAddr          string
+	Endpoints           []string
+	PollInterval        time.Duration
+	AuthUser            string
+	AuthPassword        string
+	AuthManager         *auth.Manager
+	ServerTLS           *tls.Config
+	UpstreamTLS         *tls.Config
+	UpstreamPoolSize    int
+	UpstreamDialTimeout time.Duration
+	SlowClientTimeout   time.Duration
 }
 
 // Server is the top-level Kairo proxy instance.
@@ -63,6 +66,7 @@ func NewServer(cfg Config) (*Server, error) {
 		wireProxy.authMgr = cfg.AuthManager
 	}
 	wireProxy.upstreamTLS = cfg.UpstreamTLS
+	wireProxy.SetPoolConfig(cfg.UpstreamPoolSize, cfg.UpstreamDialTimeout, cfg.SlowClientTimeout)
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,

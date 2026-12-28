@@ -105,14 +105,20 @@ type ServerConfig struct {
 	Storage            storage.Storage
 	Transport          transport.Transport
 	KVStore            *state.KVStore
-	SnapshotThreshold  uint64        // Number of entries before triggering compaction; 0 defaults to 10000
-	ProposeTimeout     time.Duration // Max duration for proposals/linearizable reads before returning ErrTimeout (defaults to 500ms)
-	DisablePreVote     bool          // If true, disables the Raft §9.6 Pre-Vote protocol (defaults to false / enabled)
-	DisableLeaderLease bool          // If true, disables zero-RTT Leader Leases and forces batched ReadIndex
-	MaxMemoryBytes         int64        // Maximum in-memory footprint for KV store (0 = unlimited)
-	EvictionPolicy         string       // Eviction policy: "reject" (default) or "lru"
-	WatcherHistoryCapacity int          // Event replay ring buffer capacity (0 defaults to 65,536)
-	OnFatalError           func(error)  // Optional hook invoked asynchronously when a fatal storage persistence error halts the node
+	SnapshotThreshold      uint64        // Number of entries before triggering compaction; 0 defaults to 10000
+	TickInterval           time.Duration // Raft logical clock tick interval (defaults to 50ms)
+	ElectionTicks          int           // Min election timeout in ticks (defaults to 10)
+	HeartbeatTicks         int           // Leader heartbeat interval in ticks (defaults to 2)
+	LeaderLeaseDuration    time.Duration // Leader lease duration for zero-RTT linearizable reads (defaults to 200ms)
+	ProposeTimeout         time.Duration // Max duration for proposals/linearizable reads before returning ErrTimeout (defaults to 500ms)
+	DisablePreVote         bool          // If true, disables the Raft §9.6 Pre-Vote protocol (defaults to false / enabled)
+	DisableLeaderLease     bool          // If true, disables zero-RTT Leader Leases and forces batched ReadIndex
+	MaxMemoryBytes         int64         // Maximum in-memory footprint for KV store (0 = unlimited)
+	EvictionPolicy         string        // Eviction policy: "reject" (default) or "lru"
+	WatcherHistoryCapacity int           // Event replay ring buffer capacity (0 defaults to 65,536)
+	WatcherMaxWatchers     int           // Maximum concurrent active watchers (0 defaults to 10,000)
+	WatcherChanCap         int           // Per-watcher event channel buffer size (0 defaults to 2,048)
+	OnFatalError           func(error)   // Optional hook invoked asynchronously when a fatal storage persistence error halts the node
 }
 
 // RaftServer coordinates the Ready persistence/apply loop around the pure Raft FSM,
@@ -133,6 +139,8 @@ type RaftServer struct {
 	router    *ClientRouter
 
 	snapshotThreshold  uint64
+	tickInterval       time.Duration
+	leaseDuration      time.Duration
 	proposeTimeout     time.Duration
 	disableLeaderLease bool
 	onFatalError       func(error)
@@ -182,6 +190,14 @@ func NewRaftServer(cfg ServerConfig) (*RaftServer, error) {
 	}
 	if cfg.WatcherHistoryCapacity > 0 {
 		kv.SetWatcherHub(state.NewWatcherHub(cfg.WatcherHistoryCapacity))
+	}
+	if hub := kv.WatcherHub(); hub != nil {
+		if cfg.WatcherMaxWatchers > 0 {
+			hub.SetMaxWatchers(cfg.WatcherMaxWatchers)
+		}
+		if cfg.WatcherChanCap > 0 {
+			hub.SetWatcherChanCap(cfg.WatcherChanCap)
+		}
 	}
 
 	// Restore snapshot if available in storage
@@ -244,6 +260,8 @@ func NewRaftServer(cfg ServerConfig) (*RaftServer, error) {
 		LastIncludedIndex: snapIdx,
 		LastIncludedTerm:  snapTerm,
 		SnapshotData:      snapData,
+		ElectionTimeout:   cfg.ElectionTicks,
+		HeartbeatTimeout:  cfg.HeartbeatTicks,
 		PreVote:           !cfg.DisablePreVote,
 	})
 
@@ -255,6 +273,16 @@ func NewRaftServer(cfg ServerConfig) (*RaftServer, error) {
 	threshold := cfg.SnapshotThreshold
 	if threshold == 0 {
 		threshold = defaultSnapshotThreshold
+	}
+
+	tickInterval := cfg.TickInterval
+	if tickInterval <= 0 {
+		tickInterval = 50 * time.Millisecond
+	}
+
+	leaseDuration := cfg.LeaderLeaseDuration
+	if leaseDuration <= 0 {
+		leaseDuration = defaultLeaseDuration
 	}
 
 	proposeTimeout := cfg.ProposeTimeout
@@ -300,6 +328,8 @@ func NewRaftServer(cfg ServerConfig) (*RaftServer, error) {
 		rpcs:               newRPCCorrelator(),
 		proposals:          newProposalTracker(),
 		snapshotThreshold:  threshold,
+		tickInterval:       tickInterval,
+		leaseDuration:      leaseDuration,
 		proposeTimeout:     proposeTimeout,
 		disableLeaderLease: cfg.DisableLeaderLease,
 		onFatalError:       cfg.OnFatalError,
@@ -516,7 +546,7 @@ func (s *RaftServer) applyWorker() {
 func (s *RaftServer) run() {
 	defer s.wg.Done()
 
-	ticker := time.NewTicker(50 * time.Millisecond)
+	ticker := time.NewTicker(s.tickInterval)
 	defer ticker.Stop()
 
 	for {
@@ -579,9 +609,9 @@ func (s *RaftServer) run() {
 			// Renew Leader Lease from quorum-confirmed monotonic SentAt (immune to stale ACKs & NTP jumps)
 			if s.node.Role() == state.Leader {
 				if rd.LeaseStartNano > 0 {
-					s.extendLeaseUntil(rd.LeaseStartNano+int64(defaultLeaseDuration), rd.CommitIndex)
+					s.extendLeaseUntil(rd.LeaseStartNano+int64(s.leaseDuration), rd.CommitIndex)
 				} else if rd.SingleNodeLease {
-					s.extendLeaseUntil(monoNow()+int64(defaultLeaseDuration), rd.CommitIndex)
+					s.extendLeaseUntil(monoNow()+int64(s.leaseDuration), rd.CommitIndex)
 				}
 			}
 

@@ -98,6 +98,7 @@ type WatcherHub struct {
 
 	// Capacity limits
 	maxWatchers int
+	chanCap     int
 
 	// Ring buffer for historical replay (replaying past mutations by revision)
 	capacity    int
@@ -127,6 +128,7 @@ func NewWatcherHub(capacity int) *WatcherHub {
 		exactWatchers: make(map[string]map[uint64]*Watcher),
 		prefixTrie:    newRadixTree[map[uint64]*Watcher](),
 		maxWatchers:   DefaultMaxWatchers,
+		chanCap:       DefaultWatcherChanCap,
 		capacity:      capacity,
 		history:       make([]WatchEvent, capacity),
 		publishCh:     make(chan watchDispatchItem, DefaultWatcherQueueCap),
@@ -172,6 +174,16 @@ func (h *WatcherHub) SetMaxWatchers(max int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.maxWatchers = max
+}
+
+// SetWatcherChanCap configures the per-watcher event channel buffer size for newly registered watchers.
+func (h *WatcherHub) SetWatcherChanCap(cap int) {
+	if cap <= 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.chanCap = cap
 }
 
 // SetCurrentRevision explicitly informs the hub of the latest persisted state machine revision.
@@ -285,12 +297,16 @@ func (h *WatcherHub) Watch(key string, prefix bool, sinceRev uint64) (*Watcher, 
 		}
 	}
 
+	chCap := h.chanCap
+	if chCap <= 0 {
+		chCap = DefaultWatcherChanCap
+	}
 	h.nextID++
 	w := &Watcher{
 		ID:     h.nextID,
 		Key:    key,
 		Prefix: prefix,
-		Events: make(chan WatchEvent, DefaultWatcherChanCap),
+		Events: make(chan WatchEvent, chCap),
 		hub:    h,
 	}
 
