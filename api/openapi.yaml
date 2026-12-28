@@ -398,6 +398,12 @@ paths:
                   status:
                     type: string
                     example: "ok"
+        '405':
+          description: Method not allowed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '500':
           description: Node process unresponsive
           content:
@@ -422,6 +428,12 @@ paths:
                   status:
                     type: string
                     example: "ok"
+        '405':
+          description: Method not allowed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '500':
           description: Node process unresponsive
           content:
@@ -872,6 +884,472 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           description: Node not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /range:
+    get:
+      operationId: rangeKeys
+      summary: Sorted half-open range query with pagination
+      description: |
+        Returns lexicographically sorted entries in half-open `[start, end)` range as a
+        point-in-time atomic snapshot (linearizable by default; set `stale=true` for local reads).
+        Respects per-user RBAC prefix ACLs without leaking forbidden keys in `next_cursor`.
+      parameters:
+        - name: start
+          in: query
+          description: Inclusive lower bound key (empty starts from beginning)
+          schema:
+            type: string
+        - name: end
+          in: query
+          description: Exclusive upper bound key (empty is unbounded)
+          schema:
+            type: string
+        - name: limit
+          in: query
+          description: Maximum number of keys to return per page
+          schema:
+            type: integer
+            minimum: 0
+        - name: cursor
+          in: query
+          description: Exclusive resume cursor from previous page's `next_cursor`
+          schema:
+            type: string
+        - name: keys_only
+          in: query
+          description: Omit values from response entries when `true`
+          schema:
+            type: boolean
+        - name: stale
+          in: query
+          description: Read directly from local node memory without ReadIndex when `true`
+          schema:
+            type: boolean
+        - name: encoding
+          in: query
+          description: Set to `base64` to return raw binary values as `value_base64`
+          schema:
+            type: string
+            enum: [utf8, base64]
+      responses:
+        '200':
+          description: Sorted range page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  kvs:
+                    type: array
+                    items:
+                      type: object
+                  mod_revision:
+                    type: integer
+                    format: int64
+                  more:
+                    type: boolean
+                  next_cursor:
+                    type: string
+        '400':
+          description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Forbidden by key-prefix ACL
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /txn:
+    post:
+      operationId: executeTxn
+      summary: Atomic multi-key transaction (If / Then / Else)
+      description: |
+        Evaluates all `if` predicates against the same committed Raft revision and atomically
+        executes either the `then` or `else` branch in a single Raft log entry.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                if:
+                  type: array
+                  items:
+                    type: object
+                then:
+                  type: array
+                  items:
+                    type: object
+                else:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        '200':
+          description: Transaction committed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  succeeded:
+                    type: boolean
+                  revision:
+                    type: integer
+                    format: int64
+                  results:
+                    type: array
+                    items:
+                      type: object
+        '400':
+          description: Invalid transaction payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Forbidden by RBAC ACL
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: CAS version mismatch inside branch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /lease/grant:
+    post:
+      operationId: grantLease
+      summary: Grant a distributed lease
+      description: Creates a Raft-replicated distributed lease with a monotonic ID and TTL in milliseconds. Requires `readwrite` or `admin` role.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ttl_ms]
+              properties:
+                ttl_ms:
+                  type: integer
+                  format: int64
+                  minimum: 1
+      responses:
+        '200':
+          description: Lease granted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  lease_id:
+                    type: integer
+                    format: int64
+                  ttl_ms:
+                    type: integer
+                    format: int64
+                  expires_at:
+                    type: integer
+                    format: int64
+        '400':
+          description: Invalid ttl_ms
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Forbidden (readonly role cannot manage leases)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /lease/keepalive:
+    post:
+      operationId: keepAliveLease
+      summary: Renew an active distributed lease
+      description: Refreshes the expiration timestamp of an existing lease via Raft consensus. Requires `readwrite` or `admin` role.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lease_id]
+              properties:
+                lease_id:
+                  type: integer
+                  format: int64
+      responses:
+        '200':
+          description: Lease renewed
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Lease not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /lease/revoke:
+    post:
+      operationId: revokeLease
+      summary: Revoke a distributed lease and delete attached keys
+      description: Atomically removes the lease and deletes all attached keys in deterministic sorted order. Requires `readwrite` or `admin` role.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lease_id]
+              properties:
+                lease_id:
+                  type: integer
+                  format: int64
+      responses:
+        '200':
+          description: Lease revoked
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Lease not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /backup:
+    get:
+      operationId: hotBackup
+      summary: Download live CRC32C-verified snapshot backup
+      description: Streams a point-in-time `KSNP` snapshot envelope without blocking concurrent reads/writes. Admin only.
+      responses:
+        '200':
+          description: Binary KSNP snapshot payload
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin role required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /cluster/transfer-leader:
+    post:
+      operationId: transferLeader
+      summary: Gracefully transfer Raft leadership (Raft §3.10)
+      description: Transfers leadership to `target_id` (or the most up-to-date voter if omitted) for zero-downtime rolling upgrades. Admin only.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                target_id:
+                  type: integer
+      responses:
+        '200':
+          description: Leadership transfer initiated
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin role required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/users:
+    get:
+      operationId: listAuthUsers
+      summary: List RBAC users
+      description: Returns safe user metadata (roles and prefix ACLs, never password hashes). Admin only.
+      responses:
+        '200':
+          description: List of users
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin role required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      operationId: upsertAuthUser
+      summary: Create or update a Raft-replicated RBAC user
+      description: Hashes password with Argon2id (bounded by global concurrency semaphore) and replicates the user across all Raft nodes. Admin only.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password, role]
+              properties:
+                username:
+                  type: string
+                password:
+                  type: string
+                role:
+                  type: string
+                  enum: [admin, readwrite, readonly]
+                prefixes:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: User replicated across cluster
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Invalid user payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin role required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Argon2id concurrency semaphore saturated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      operationId: deleteAuthUser
+      summary: Delete a Raft-replicated RBAC user
+      description: Removes a non-root user and replicates the deletion across all Raft nodes. Admin only.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username]
+              properties:
+                username:
+                  type: string
+      responses:
+        '200':
+          description: User deleted across cluster
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin role required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: User not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/rotate:
+    post:
+      operationId: rotateAuthPassword
+      summary: Rotate a user password across the cluster
+      description: Updates a user's Argon2id password hash and replicates it across all Raft nodes. Admin only.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [new_password]
+              properties:
+                username:
+                  type: string
+                new_password:
+                  type: string
+      responses:
+        '200':
+          description: Password rotated across cluster
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin role required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Argon2id concurrency semaphore saturated
           content:
             application/json:
               schema:
