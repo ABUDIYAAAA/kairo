@@ -128,14 +128,25 @@ func TestTransportAutoReconnect(t *testing.T) {
 	// Stop server to kill connection
 	_ = srv.Close()
 
-	// Call should fail and evict the dead connection from pool
-	_ = client.AppendEntries(addr, &args, &reply)
+	// Wait for the client's readLoop to observe EOF/FIN and evict the dead connection
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_ = client.AppendEntries(addr, &args, &reply)
+		client.mu.Lock()
+		remaining := len(client.clients)
+		client.mu.Unlock()
+		if remaining == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	client.mu.Lock()
-	if len(client.clients) != 0 {
-		t.Fatalf("expected dead connection to be evicted, found %d", len(client.clients))
-	}
+	remaining := len(client.clients)
 	client.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected dead connection to be evicted, found %d", remaining)
+	}
 
 	// Restart server on same address
 	srv2, err := NewServer(addr, handler)
@@ -150,8 +161,9 @@ func TestTransportAutoReconnect(t *testing.T) {
 	}
 
 	client.mu.Lock()
-	if len(client.clients) != 1 {
-		t.Fatalf("expected reconnected connection to be pooled, found %d", len(client.clients))
-	}
+	reconnected := len(client.clients)
 	client.mu.Unlock()
+	if reconnected != 1 {
+		t.Fatalf("expected reconnected connection to be pooled, found %d", reconnected)
+	}
 }
