@@ -60,17 +60,28 @@ import {
 export class KairoClient implements Disposable {
   private readonly transport: HttpTransport;
   private readonly binaryTransport: BinaryTransport | null;
+  private readonly clientId: string;
+  private writeSeq = 0n;
 
   /** Cluster observability, health, snapshot, and dynamic membership API. */
   readonly cluster: ClusterClient;
 
   constructor(config: KairoConfig) {
     const resolved = resolveConfig(config);
+    this.clientId =
+      typeof globalThis.crypto?.randomUUID === 'function'
+        ? globalThis.crypto.randomUUID()
+        : `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}`;
     this.transport = new HttpTransport(resolved);
     this.binaryTransport = resolved.forceHttp
       ? null
       : new BinaryTransport(resolved, this.transport);
     this.cluster = new ClusterClient(this.transport);
+  }
+
+  private nextWriteSeq(): bigint {
+    this.writeSeq += 1n;
+    return this.writeSeq;
   }
 
   /**
@@ -277,7 +288,13 @@ export class KairoClient implements Disposable {
       try {
         const subReqs = items.map((it) => ({
           opCode: OP_PUT,
-          payload: encodePutReq(it.key, it.value, it.expectedVersion),
+          payload: encodePutReq(
+            it.key,
+            it.value,
+            it.expectedVersion,
+            this.clientId,
+            this.nextWriteSeq(),
+          ),
         }));
         const res = await this.binaryTransport.do(OP_BATCH, encodeBatchReq(subReqs), options);
         if (res.status !== STATUS_OK) {
@@ -319,9 +336,15 @@ export class KairoClient implements Disposable {
       throw new BadRequestError('kairo: key cannot be empty');
     }
 
+    const seqNum = this.nextWriteSeq();
+
     if (this.binaryTransport?.isAvailable()) {
       try {
-        const res = await this.binaryTransport.do(OP_DELETE, encodeDeleteReq(key), options);
+        const res = await this.binaryTransport.do(
+          OP_DELETE,
+          encodeDeleteReq(key, this.clientId, seqNum),
+          options,
+        );
         if (res.status === STATUS_OK) {
           return decodeItemResp(key, res.payload);
         }
@@ -338,6 +361,10 @@ export class KairoClient implements Disposable {
       '/delete',
       JSON.stringify({ key }),
       options,
+      {
+        'X-Kairo-Client-Id': this.clientId,
+        'X-Kairo-Seq-Num': seqNum.toString(),
+      },
     );
 
     if (res.status === 200) {
@@ -531,11 +558,13 @@ export class KairoClient implements Disposable {
       throw new BadRequestError('kairo: key cannot be empty');
     }
 
+    const seqNum = this.nextWriteSeq();
+
     if (this.binaryTransport?.isAvailable()) {
       try {
         const res = await this.binaryTransport.do(
           OP_PUT,
-          encodePutReq(key, value, expectedVersion),
+          encodePutReq(key, value, expectedVersion, this.clientId, seqNum),
           options,
         );
         if (res.status === STATUS_OK) {
@@ -559,6 +588,10 @@ export class KairoClient implements Disposable {
       '/put',
       JSON.stringify(payload),
       options,
+      {
+        'X-Kairo-Client-Id': this.clientId,
+        'X-Kairo-Seq-Num': seqNum.toString(),
+      },
     );
 
     if (res.status === 200) {

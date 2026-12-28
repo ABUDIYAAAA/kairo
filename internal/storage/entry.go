@@ -30,10 +30,14 @@ type ConfChange struct {
 	ClientAddr string         `json:"client_addr,omitempty"`
 }
 
-// ConfState captures the active membership topology of a cluster.
+// ConfState captures the active membership topology of a cluster,
+// including peer RPC and advertised client addresses so joining learners
+// and snapshot-restored followers receive complete routing tables.
 type ConfState struct {
-	Voters   []int `json:"voters"`
-	Learners []int `json:"learners,omitempty"`
+	Voters      []int          `json:"voters"`
+	Learners    []int          `json:"learners,omitempty"`
+	Peers       map[int]string `json:"peers,omitempty"`
+	ClientPeers map[int]string `json:"client_peers,omitempty"`
 }
 
 // LogEntry represents an entry in the Raft log.

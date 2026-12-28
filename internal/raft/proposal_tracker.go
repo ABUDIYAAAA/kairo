@@ -54,7 +54,7 @@ type appliedNotif struct {
 type proposalTracker struct {
 	mu              sync.Mutex
 	anonProposals   map[uint64]*proposalState
-	clientProposals map[clientPropKey]*proposalState
+	clientProposals map[clientPropKey][]*proposalState
 	confProposals   map[uint64]*proposalState
 	pendingReads    map[uint64]chan readIndexResponse
 	waitingReads    []*readWaitReq
@@ -70,7 +70,7 @@ type proposalTracker struct {
 func newProposalTracker() *proposalTracker {
 	return &proposalTracker{
 		anonProposals:   make(map[uint64]*proposalState),
-		clientProposals: make(map[clientPropKey]*proposalState),
+		clientProposals: make(map[clientPropKey][]*proposalState),
 		confProposals:   make(map[uint64]*proposalState),
 		pendingReads:    make(map[uint64]chan readIndexResponse),
 	}
@@ -94,14 +94,26 @@ func (t *proposalTracker) cancelAnon(seq uint64) {
 func (t *proposalTracker) registerClient(key clientPropKey) chan proposalResult {
 	ch := make(chan proposalResult, 1)
 	t.mu.Lock()
-	t.clientProposals[key] = &proposalState{ch: ch, submitTime: time.Now()}
+	t.clientProposals[key] = append(t.clientProposals[key], &proposalState{ch: ch, submitTime: time.Now()})
 	t.mu.Unlock()
 	return ch
 }
 
-func (t *proposalTracker) cancelClient(key clientPropKey) {
+func (t *proposalTracker) cancelClient(key clientPropKey, ch chan proposalResult) {
 	t.mu.Lock()
-	delete(t.clientProposals, key)
+	if waiters, ok := t.clientProposals[key]; ok {
+		kept := waiters[:0]
+		for _, w := range waiters {
+			if w.ch != ch {
+				kept = append(kept, w)
+			}
+		}
+		if len(kept) == 0 {
+			delete(t.clientProposals, key)
+		} else {
+			t.clientProposals[key] = kept
+		}
+	}
 	t.mu.Unlock()
 }
 
@@ -153,15 +165,30 @@ func (t *proposalTracker) resolveApplied(notifs []appliedNotif) {
 	}
 	t.mu.Lock()
 	for _, notif := range notifs {
+		if notif.isClient {
+			if waiters, ok := t.clientProposals[notif.clientKey]; ok {
+				delete(t.clientProposals, notif.clientKey)
+				for _, prop := range waiters {
+					if !prop.submitTime.IsZero() {
+						commitNs := uint64(time.Since(prop.submitTime).Nanoseconds())
+						t.commitLatencyNs.Add(commitNs)
+						t.totalCommits.Add(1)
+						for {
+							cur := t.maxCommitNs.Load()
+							if commitNs <= cur || t.maxCommitNs.CompareAndSwap(cur, commitNs) {
+								break
+							}
+						}
+					}
+					prop.ch <- proposalResult{item: notif.item, err: notif.err}
+				}
+			}
+			continue
+		}
 		var prop *proposalState
 		if notif.isConf {
 			if p, ok := t.confProposals[notif.confIdx]; ok {
 				delete(t.confProposals, notif.confIdx)
-				prop = p
-			}
-		} else if notif.isClient {
-			if p, ok := t.clientProposals[notif.clientKey]; ok {
-				delete(t.clientProposals, notif.clientKey)
 				prop = p
 			}
 		} else if notif.anonSeq != 0 {
@@ -262,9 +289,11 @@ func (t *proposalTracker) failAll(err error) {
 		delete(t.anonProposals, k)
 		prop.ch <- proposalResult{err: err}
 	}
-	for k, prop := range t.clientProposals {
+	for k, waiters := range t.clientProposals {
 		delete(t.clientProposals, k)
-		prop.ch <- proposalResult{err: err}
+		for _, prop := range waiters {
+			prop.ch <- proposalResult{err: err}
+		}
 	}
 	for k, prop := range t.confProposals {
 		delete(t.confProposals, k)

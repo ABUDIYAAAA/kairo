@@ -125,6 +125,10 @@ func openWALSegment(dir string, id uint64, preallocBytes int64) (*walSegment, er
 			_ = f.Close()
 			return nil, err
 		}
+		if err := syncDir(dir); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 		allocated = preallocBytes
 	}
 	return &walSegment{

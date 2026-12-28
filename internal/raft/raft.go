@@ -391,6 +391,16 @@ func (r *Raft) Tick() {
 
 // Step advances the state machine by processing a message.
 func (r *Raft) Step(m Message) error {
+	// Leader stickiness / lease protection (Ongaro Thesis §9.6):
+	// Reject MsgVote BEFORE updating currentTerm or stepping down if we are the active
+	// leader or have heard from a valid leader within minElectionTimeout.
+	// This prevents a partitioned node with a higher term from disrupting the leader
+	// or breaking leader-lease linearizability.
+	if m.Type == MsgVote && (r.role == state.Leader || (r.lead != storage.NoVote && r.electionElapsed < r.minElectionTimeout)) {
+		r.send(Message{To: m.From, From: r.id, Type: MsgVoteResp, Term: r.currentTerm, Reject: true, ReqID: m.ReqID})
+		return nil
+	}
+
 	// Raft §5.1: If RPC request or response contains term T > currentTerm:
 	// set currentTerm = T, convert to follower.
 	// Exception (Ongaro Thesis §9.6): MsgPreVote does NOT cause a receiver to update currentTerm or step down.

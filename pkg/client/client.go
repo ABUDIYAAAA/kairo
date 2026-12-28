@@ -3,7 +3,9 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -42,6 +44,8 @@ type clientStats struct {
 // Client provides thread-safe access to a Kairo distributed key-value cluster.
 type Client struct {
 	cfg        Config
+	clientID   string
+	writeSeq   atomic.Uint64
 	pool       *endpointPool
 	binPool    *binaryPool
 	transport  *http.Transport
@@ -49,6 +53,12 @@ type Client struct {
 	stats      clientStats
 	closed     atomic.Bool
 	closeCh    chan struct{}
+}
+
+func generateClientID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
 // New creates and initializes a new Kairo client connected to the specified endpoints.
@@ -80,6 +90,7 @@ func New(cfg Config) (*Client, error) {
 	}
 	c := &Client{
 		cfg:       cfg,
+		clientID:  generateClientID(),
 		pool:      epPool,
 		transport: transport,
 		httpClient: &http.Client{
@@ -194,6 +205,10 @@ func (c *Client) sleep(ctx context.Context, d time.Duration) error {
 // doRequest performs an HTTP request against the cluster with automatic endpoint rotation,
 // circuit-breaker tracking, and retries on network errors.
 func (c *Client) doRequest(ctx context.Context, method, path string, body []byte) ([]byte, int, error) {
+	return c.doRequestWithHeaders(ctx, method, path, body, nil)
+}
+
+func (c *Client) doRequestWithHeaders(ctx context.Context, method, path string, body []byte, extraHeaders map[string]string) ([]byte, int, error) {
 	c.stats.totalOperations.Add(1)
 
 	if c.closed.Load() {
@@ -256,6 +271,9 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 		}
 		if c.cfg.Protocol != "" {
 			req.Header.Set("X-Kairo-Protocol", c.cfg.Protocol)
+		}
+		for hk, hv := range extraHeaders {
+			req.Header.Set(hk, hv)
 		}
 		if c.cfg.Username != "" || c.cfg.Password != "" {
 			req.SetBasicAuth(c.cfg.Username, c.cfg.Password)

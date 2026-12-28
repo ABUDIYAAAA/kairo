@@ -7,8 +7,8 @@ import (
 )
 
 const (
-	binCmdMagic  byte = 0xCA
-	binSnapMagic byte = 0xCB
+	binCmdMagic    byte = 0xCA
+	binSnapMagicV2 byte = 0xCC
 
 	cmdOpPut    byte = 1
 	cmdOpGet    byte = 2
@@ -158,47 +158,45 @@ func DecodeCommand(data []byte, out *Command) error {
 	return nil
 }
 
-// EncodeSnapshot encodes SnapshotState in compact binary format.
+// EncodeSnapshot encodes SnapshotState in deterministic v2 binary format (0xCC),
+// preserving LRU entry order and client session order.
 func EncodeSnapshot(snap *SnapshotState) []byte {
-	est := 32 + len(snap.Data)*48 + len(snap.ClientSessions)*48
+	est := 32 + len(snap.Entries)*48 + len(snap.SessionOrder)*48
 	buf := make([]byte, 0, est)
-	buf = append(buf, binSnapMagic)
+	buf = append(buf, binSnapMagicV2)
 	buf = binary.LittleEndian.AppendUint64(buf, snap.Revision)
 
-	buf = binary.AppendUvarint(buf, uint64(len(snap.Data)))
-	for k, item := range snap.Data {
-		buf = binary.AppendUvarint(buf, uint64(len(k)))
-		buf = append(buf, k...)
-		buf = binary.AppendUvarint(buf, uint64(len(item.Value)))
-		buf = append(buf, item.Value...)
-		buf = binary.LittleEndian.AppendUint64(buf, item.Version)
-		buf = binary.LittleEndian.AppendUint64(buf, item.ModRevision)
+	buf = binary.AppendUvarint(buf, uint64(len(snap.Entries)))
+	for _, entry := range snap.Entries {
+		buf = binary.AppendUvarint(buf, uint64(len(entry.Key)))
+		buf = append(buf, entry.Key...)
+		buf = binary.AppendUvarint(buf, uint64(len(entry.Item.Value)))
+		buf = append(buf, entry.Item.Value...)
+		buf = binary.LittleEndian.AppendUint64(buf, entry.Item.Version)
+		buf = binary.LittleEndian.AppendUint64(buf, entry.Item.ModRevision)
 	}
 
-	buf = binary.AppendUvarint(buf, uint64(len(snap.ClientSessions)))
-	for cid, sess := range snap.ClientSessions {
-		buf = binary.AppendUvarint(buf, uint64(len(cid)))
-		buf = append(buf, cid...)
-		buf = binary.LittleEndian.AppendUint64(buf, sess.SequenceNum)
-		buf = binary.AppendUvarint(buf, uint64(len(sess.Item.Value)))
-		buf = append(buf, sess.Item.Value...)
-		buf = binary.LittleEndian.AppendUint64(buf, sess.Item.Version)
-		buf = binary.LittleEndian.AppendUint64(buf, sess.Item.ModRevision)
+	buf = binary.AppendUvarint(buf, uint64(len(snap.SessionOrder)))
+	for _, sess := range snap.SessionOrder {
+		buf = binary.AppendUvarint(buf, uint64(len(sess.ClientID)))
+		buf = append(buf, sess.ClientID...)
+		buf = binary.LittleEndian.AppendUint64(buf, sess.Result.SequenceNum)
+		buf = binary.AppendUvarint(buf, uint64(len(sess.Result.Item.Value)))
+		buf = append(buf, sess.Result.Item.Value...)
+		buf = binary.LittleEndian.AppendUint64(buf, sess.Result.Item.Version)
+		buf = binary.LittleEndian.AppendUint64(buf, sess.Result.Item.ModRevision)
 	}
 	return buf
 }
 
-// DecodeSnapshot decodes a binary (or legacy JSON) SnapshotState.
+// DecodeSnapshot decodes a v2 binary SnapshotState (0xCC).
+// Legacy v1 (0xCB) and JSON snapshots are rejected explicitly.
 func DecodeSnapshot(data []byte) (*SnapshotState, error) {
 	if len(data) == 0 {
-		return nil, fmt.Errorf("empty snapshot data")
+		return nil, fmt.Errorf("%w: empty snapshot data", ErrUnsupportedSnapshotFormat)
 	}
-	if data[0] != binSnapMagic {
-		var snap SnapshotState
-		if err := json.Unmarshal(data, &snap); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal snapshot: %w", err)
-		}
-		return &snap, nil
+	if data[0] != binSnapMagicV2 {
+		return nil, fmt.Errorf("%w: expected v2 magic 0x%02x, got 0x%02x", ErrUnsupportedSnapshotFormat, binSnapMagicV2, data[0])
 	}
 	if len(data) < 9 {
 		return nil, fmt.Errorf("truncated binary snapshot header")
@@ -214,7 +212,7 @@ func DecodeSnapshot(data []byte) (*SnapshotState, error) {
 	}
 	pos += n
 
-	kvData := make(map[string]Item, count)
+	entries := make([]SnapshotKVEntry, 0, count)
 	for i := uint64(0); i < count; i++ {
 		kLen, n := binary.Uvarint(data[pos:])
 		if n <= 0 || pos+n+int(kLen) > len(data) {
@@ -237,7 +235,10 @@ func DecodeSnapshot(data []byte) (*SnapshotState, error) {
 		modRev := binary.LittleEndian.Uint64(data[pos : pos+8])
 		pos += 8
 
-		kvData[k] = Item{Value: v, Version: ver, ModRevision: modRev}
+		entries = append(entries, SnapshotKVEntry{
+			Key:  k,
+			Item: Item{Value: v, Version: ver, ModRevision: modRev},
+		})
 	}
 
 	sessCount, n := binary.Uvarint(data[pos:])
@@ -246,7 +247,7 @@ func DecodeSnapshot(data []byte) (*SnapshotState, error) {
 	}
 	pos += n
 
-	sessions := make(map[string]ClientResult, sessCount)
+	sessions := make([]SnapshotSessionEntry, 0, sessCount)
 	for i := uint64(0); i < sessCount; i++ {
 		cidLen, n := binary.Uvarint(data[pos:])
 		if n <= 0 || pos+n+int(cidLen)+8 > len(data) {
@@ -272,15 +273,22 @@ func DecodeSnapshot(data []byte) (*SnapshotState, error) {
 		modRev := binary.LittleEndian.Uint64(data[pos : pos+8])
 		pos += 8
 
-		sessions[cid] = ClientResult{
-			SequenceNum: seq,
-			Item:        Item{Value: v, Version: ver, ModRevision: modRev},
-		}
+		sessions = append(sessions, SnapshotSessionEntry{
+			ClientID: cid,
+			Result: ClientResult{
+				SequenceNum: seq,
+				Item:        Item{Value: v, Version: ver, ModRevision: modRev},
+			},
+		})
+	}
+
+	if pos != len(data) {
+		return nil, fmt.Errorf("trailing bytes in binary snapshot (%d remaining)", len(data)-pos)
 	}
 
 	return &SnapshotState{
-		Data:           kvData,
-		Revision:       rev,
-		ClientSessions: sessions,
+		Entries:      entries,
+		Revision:     rev,
+		SessionOrder: sessions,
 	}, nil
 }

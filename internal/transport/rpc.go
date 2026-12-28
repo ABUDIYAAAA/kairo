@@ -39,11 +39,12 @@ type AppendEntriesReply struct {
 
 // InstallSnapshotArgs is sent by leaders to send chunks/full snapshots to lagging followers (Raft Paper, §7).
 type InstallSnapshotArgs struct {
-	Term              uint64 // leader's term
-	LeaderId          int    // so follower can redirect clients
-	LastIncludedIndex uint64 // snapshot replaces all entries up through and including this index
-	LastIncludedTerm  uint64 // term of LastIncludedIndex
-	Data              []byte // raw snapshot data
+	Term              uint64            // leader's term
+	LeaderId          int               // so follower can redirect clients
+	LastIncludedIndex uint64            // snapshot replaces all entries up through and including this index
+	LastIncludedTerm  uint64            // term of LastIncludedIndex
+	ConfState         storage.ConfState // active cluster membership and peer addresses at snapshot index
+	Data              []byte            // raw snapshot data
 }
 
 // InstallSnapshotReply is the response to an InstallSnapshot RPC.

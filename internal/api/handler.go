@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	apispec "github.com/ABUDIYAAAA/kairo/api"
@@ -44,6 +45,11 @@ func writeForbidden(w http.ResponseWriter, r *http.Request, action, target strin
 		slog.String("path", r.URL.Path),
 	)
 	writeCodedError(w, http.StatusForbidden, "FORBIDDEN", fmt.Sprintf("forbidden: %s not permitted", action))
+}
+
+type clientDedupKVService interface {
+	ExecuteOrForwardPutWithClient(clientID string, seqNum uint64, key, value string, expectedVersion *uint64) (state.Item, error)
+	ExecuteOrForwardDeleteWithClient(clientID string, seqNum uint64, key string) (state.Item, error)
 }
 
 // KVService defines the narrow KV and watch surface required by HTTP endpoints.
@@ -350,7 +356,24 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			writeForbidden(w, r, "write", req.Key)
 			return
 		}
-		item, err := rs.ExecuteOrForwardPut(req.Key, req.Value, req.ExpectedVersion)
+		clientID, seqNum, hdrErr := parseClientDedupHeaders(r)
+		if hdrErr != nil {
+			writeError(w, http.StatusBadRequest, hdrErr.Error())
+			return
+		}
+		var (
+			item state.Item
+			err  error
+		)
+		if clientID != "" && seqNum > 0 {
+			if db, ok := rs.(clientDedupKVService); ok {
+				item, err = db.ExecuteOrForwardPutWithClient(clientID, seqNum, req.Key, req.Value, req.ExpectedVersion)
+			} else {
+				item, err = rs.ExecuteOrForwardPut(req.Key, req.Value, req.ExpectedVersion)
+			}
+		} else {
+			item, err = rs.ExecuteOrForwardPut(req.Key, req.Value, req.ExpectedVersion)
+		}
 		if err != nil {
 			writeDomainError(w, err)
 			return
@@ -383,7 +406,24 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			writeForbidden(w, r, "delete", req.Key)
 			return
 		}
-		item, err := rs.ExecuteOrForwardDelete(req.Key)
+		clientID, seqNum, hdrErr := parseClientDedupHeaders(r)
+		if hdrErr != nil {
+			writeError(w, http.StatusBadRequest, hdrErr.Error())
+			return
+		}
+		var (
+			item state.Item
+			err  error
+		)
+		if clientID != "" && seqNum > 0 {
+			if db, ok := rs.(clientDedupKVService); ok {
+				item, err = db.ExecuteOrForwardDeleteWithClient(clientID, seqNum, req.Key)
+			} else {
+				item, err = rs.ExecuteOrForwardDelete(req.Key)
+			}
+		} else {
+			item, err = rs.ExecuteOrForwardDelete(req.Key)
+		}
 		if err != nil {
 			writeDomainError(w, err)
 			return
@@ -737,4 +777,20 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 	})
 
 	return mgr.Middleware(metadataMiddleware)
+}
+
+func parseClientDedupHeaders(r *http.Request) (string, uint64, error) {
+	clientID := strings.TrimSpace(r.Header.Get("X-Kairo-Client-Id"))
+	seqStr := strings.TrimSpace(r.Header.Get("X-Kairo-Seq-Num"))
+	if seqStr == "" {
+		return "", 0, nil
+	}
+	seqNum, err := strconv.ParseUint(seqStr, 10, 64)
+	if err != nil {
+		return "", 0, fmt.Errorf("invalid X-Kairo-Seq-Num header")
+	}
+	if clientID == "" {
+		return "", 0, nil
+	}
+	return clientID, seqNum, nil
 }

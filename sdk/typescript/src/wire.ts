@@ -34,6 +34,8 @@ export const STATUS_WATCH_EVENT = 9;
 
 const GET_FLAG_STALE = 1 << 0;
 const PUT_FLAG_EXPECTED_VERSION = 1 << 0;
+const PUT_FLAG_CLIENT_ID = 1 << 1;
+const DELETE_FLAG_CLIENT_ID = 1 << 0;
 const FRAME_HEADER_SIZE = 13;
 const MAX_CLIENT_FRAME_SIZE = 16 * 1024 * 1024; // 16 MB DoS bound
 
@@ -89,13 +91,32 @@ export function encodeGetReq(key: string, stale: boolean): Uint8Array {
   return buf;
 }
 
-export function encodePutReq(key: string, value: string, expectedVersion?: number): Uint8Array {
+export function encodePutReq(
+  key: string,
+  value: string,
+  expectedVersion?: number,
+  clientId?: string,
+  seqNum?: bigint,
+): Uint8Array {
   const kBytes = textEncoder.encode(key);
   const vBytes = textEncoder.encode(value);
   const hasExp = expectedVersion !== undefined;
-  const buf = new Uint8Array(1 + 2 + kBytes.length + 4 + vBytes.length + (hasExp ? 8 : 0));
+  const hasClient = Boolean(clientId) && seqNum !== undefined && seqNum > 0n;
+  const cBytes = hasClient ? textEncoder.encode(clientId) : null;
+  const size =
+    1 +
+    2 +
+    kBytes.length +
+    4 +
+    vBytes.length +
+    (hasExp ? 8 : 0) +
+    (hasClient && cBytes ? 2 + cBytes.length + 8 : 0);
+  const buf = new Uint8Array(size);
   const view = new DataView(buf.buffer);
-  buf[0] = hasExp ? PUT_FLAG_EXPECTED_VERSION : 0;
+  let flags = 0;
+  if (hasExp) flags |= PUT_FLAG_EXPECTED_VERSION;
+  if (hasClient) flags |= PUT_FLAG_CLIENT_ID;
+  buf[0] = flags;
   view.setUint16(1, kBytes.length, true);
   buf.set(kBytes, 3);
   let pos = 3 + kBytes.length;
@@ -105,16 +126,37 @@ export function encodePutReq(key: string, value: string, expectedVersion?: numbe
   pos += vBytes.length;
   if (hasExp) {
     view.setBigUint64(pos, BigInt(expectedVersion), true);
+    pos += 8;
+  }
+  if (hasClient && cBytes && seqNum !== undefined) {
+    view.setUint16(pos, cBytes.length, true);
+    pos += 2;
+    buf.set(cBytes, pos);
+    pos += cBytes.length;
+    view.setBigUint64(pos, seqNum, true);
   }
   return buf;
 }
 
-export function encodeDeleteReq(key: string): Uint8Array {
+export function encodeDeleteReq(key: string, clientId?: string, seqNum?: bigint): Uint8Array {
   const kBytes = textEncoder.encode(key);
-  const buf = new Uint8Array(2 + kBytes.length);
+  const hasClient = Boolean(clientId) && seqNum !== undefined && seqNum > 0n;
+  const cBytes = hasClient ? textEncoder.encode(clientId) : null;
+  const size = 2 + kBytes.length + (hasClient && cBytes ? 1 + 2 + cBytes.length + 8 : 0);
+  const buf = new Uint8Array(size);
   const view = new DataView(buf.buffer);
   view.setUint16(0, kBytes.length, true);
   buf.set(kBytes, 2);
+  if (hasClient && cBytes && seqNum !== undefined) {
+    let pos = 2 + kBytes.length;
+    buf[pos] = DELETE_FLAG_CLIENT_ID;
+    pos += 1;
+    view.setUint16(pos, cBytes.length, true);
+    pos += 2;
+    buf.set(cBytes, pos);
+    pos += cBytes.length;
+    view.setBigUint64(pos, seqNum, true);
+  }
   return buf;
 }
 

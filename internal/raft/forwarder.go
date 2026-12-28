@@ -183,18 +183,47 @@ func (r *ClientRouter) forwardToLeader(args transport.ClientForwardArgs) (transp
 	return reply, nil
 }
 
-// ExecuteOrForwardPut executes a PUT if leader, or transparently forwards to the cluster leader if follower.
-func (r *ClientRouter) ExecuteOrForwardPut(key, value string, expectedVersion *uint64) (state.Item, error) {
+// ExecuteOrForwardPutWithClient executes a deduplicated PUT if leader, or forwards to the cluster leader if follower.
+func (r *ClientRouter) ExecuteOrForwardPutWithClient(clientID string, seqNum uint64, key, value string, expectedVersion *uint64) (state.Item, error) {
 	s := r.server
 	if s.Role() == state.Leader {
-		return s.PutWithVersion(key, value, expectedVersion)
+		return s.PutWithClientAndVersion(clientID, seqNum, key, value, expectedVersion)
 	}
 
 	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
 		Op:              "PUT",
 		Key:             key,
 		Value:           value,
+		ClientID:        clientID,
+		SeqNum:          seqNum,
 		ExpectedVersion: expectedVersion,
+	})
+	if err != nil {
+		return state.Item{}, err
+	}
+	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
+		return state.Item{}, decodeForwardError(reply.ErrorCode, reply.Error)
+	}
+	return reply.Item, nil
+}
+
+// ExecuteOrForwardPut executes a PUT if leader, or transparently forwards to the cluster leader if follower.
+func (r *ClientRouter) ExecuteOrForwardPut(key, value string, expectedVersion *uint64) (state.Item, error) {
+	return r.ExecuteOrForwardPutWithClient("", 0, key, value, expectedVersion)
+}
+
+// ExecuteOrForwardDeleteWithClient executes a deduplicated DELETE if leader, or forwards to the cluster leader if follower.
+func (r *ClientRouter) ExecuteOrForwardDeleteWithClient(clientID string, seqNum uint64, key string) (state.Item, error) {
+	s := r.server
+	if s.Role() == state.Leader {
+		return s.DeleteWithClient(clientID, seqNum, key)
+	}
+
+	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
+		Op:       "DELETE",
+		Key:      key,
+		ClientID: clientID,
+		SeqNum:   seqNum,
 	})
 	if err != nil {
 		return state.Item{}, err
@@ -207,22 +236,7 @@ func (r *ClientRouter) ExecuteOrForwardPut(key, value string, expectedVersion *u
 
 // ExecuteOrForwardDelete executes a DELETE if leader, or transparently forwards to the cluster leader if follower.
 func (r *ClientRouter) ExecuteOrForwardDelete(key string) (state.Item, error) {
-	s := r.server
-	if s.Role() == state.Leader {
-		return s.Delete(key)
-	}
-
-	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
-		Op:  "DELETE",
-		Key: key,
-	})
-	if err != nil {
-		return state.Item{}, err
-	}
-	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
-		return state.Item{}, decodeForwardError(reply.ErrorCode, reply.Error)
-	}
-	return reply.Item, nil
+	return r.ExecuteOrForwardDeleteWithClient("", 0, key)
 }
 
 // ExecuteOrForwardLinearizableGet executes a linearizable read.

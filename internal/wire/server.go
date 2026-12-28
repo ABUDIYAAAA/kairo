@@ -44,6 +44,11 @@ type peerAddrBackend interface {
 	ClientPeers() map[int]string
 }
 
+type clientDedupBackend interface {
+	ExecuteOrForwardPutWithClient(clientID string, seqNum uint64, key, value string, expectedVersion *uint64) (state.Item, error)
+	ExecuteOrForwardDeleteWithClient(clientID string, seqNum uint64, key string) (state.Item, error)
+}
+
 // KVBackend defines the narrow seam required by the binary TCP wire server.
 // Decouples wire framing and connection multiplexing from the full RaftServer surface.
 type KVBackend interface {
@@ -623,25 +628,39 @@ func (s *Server) dispatch(principal *auth.User, opCode byte, data []byte) (byte,
 		return s.encodeItemOrErr(item, err)
 
 	case OpPut:
-		key, val, expVer, err := DecodePutReq(data)
+		key, val, expVer, clientID, seqNum, err := DecodePutReqWithClient(data)
 		if err != nil {
 			return StatusError, []byte(err.Error())
 		}
 		if !principal.CanWrite(key) {
 			return StatusUnauthorized, []byte("forbidden: write not permitted for key")
 		}
-		item, err := s.rs.ExecuteOrForwardPut(key, val, expVer)
+		var item state.Item
+		if clientID != "" && seqNum > 0 {
+			if db, ok := s.rs.(clientDedupBackend); ok {
+				item, err = db.ExecuteOrForwardPutWithClient(clientID, seqNum, key, val, expVer)
+				return s.encodeItemOrErr(item, err)
+			}
+		}
+		item, err = s.rs.ExecuteOrForwardPut(key, val, expVer)
 		return s.encodeItemOrErr(item, err)
 
 	case OpDelete:
-		key, err := DecodeDeleteReq(data)
+		key, clientID, seqNum, err := DecodeDeleteReqWithClient(data)
 		if err != nil {
 			return StatusError, []byte(err.Error())
 		}
 		if !principal.CanWrite(key) {
 			return StatusUnauthorized, []byte("forbidden: delete not permitted for key")
 		}
-		item, err := s.rs.ExecuteOrForwardDelete(key)
+		var item state.Item
+		if clientID != "" && seqNum > 0 {
+			if db, ok := s.rs.(clientDedupBackend); ok {
+				item, err = db.ExecuteOrForwardDeleteWithClient(clientID, seqNum, key)
+				return s.encodeItemOrErr(item, err)
+			}
+		}
+		item, err = s.rs.ExecuteOrForwardDelete(key)
 		return s.encodeItemOrErr(item, err)
 
 	case OpScanPrefix:

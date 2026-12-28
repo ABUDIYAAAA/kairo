@@ -144,7 +144,10 @@ func NewRaftServer(cfg ServerConfig) (*RaftServer, error) {
 	var snapIdx, snapTerm uint64
 	var snapConf storage.ConfState
 	snapMeta, snapData, err := cfg.Storage.GetSnapshot()
-	if err == nil && snapMeta != nil {
+	if err != nil {
+		return nil, fmt.Errorf("failed to load snapshot from storage: %w", err)
+	}
+	if snapMeta != nil {
 		snapIdx = snapMeta.LastIncludedIndex
 		snapTerm = snapMeta.LastIncludedTerm
 		snapConf = snapMeta.ConfState
@@ -215,12 +218,31 @@ func NewRaftServer(cfg ServerConfig) (*RaftServer, error) {
 		proposeTimeout = 500 * time.Millisecond
 	}
 
-	allPeers := make(map[int]string, len(cfg.Peers)+len(cfg.Learners))
+	allPeers := make(map[int]string, len(cfg.Peers)+len(cfg.Learners)+len(snapConf.Peers))
 	for pid, paddr := range cfg.Peers {
 		allPeers[pid] = paddr
 	}
 	for lid, laddr := range cfg.Learners {
 		allPeers[lid] = laddr
+	}
+	for pid, paddr := range snapConf.Peers {
+		if pid != cfg.ID && paddr != "" {
+			if _, exists := allPeers[pid]; !exists {
+				allPeers[pid] = paddr
+			}
+		}
+	}
+
+	allClientPeers := make(map[int]string, len(cfg.ClientPeers)+len(snapConf.ClientPeers))
+	for pid, caddr := range cfg.ClientPeers {
+		allClientPeers[pid] = caddr
+	}
+	for pid, caddr := range snapConf.ClientPeers {
+		if pid != cfg.ID && caddr != "" {
+			if _, exists := allClientPeers[pid]; !exists {
+				allClientPeers[pid] = caddr
+			}
+		}
 	}
 
 	stopCh := make(chan struct{})
@@ -244,7 +266,7 @@ func NewRaftServer(cfg ServerConfig) (*RaftServer, error) {
 	s.lastSnapshotIndex.Store(snapIdx)
 	s.lastApplied.Store(snapIdx)
 
-	s.directory = newClusterDirectory(cfg.ID, cfg.Addr, cfg.ClientAddr, allPeers, cfg.ClientPeers, node, tr, stopCh, &s.wg)
+	s.directory = newClusterDirectory(cfg.ID, cfg.Addr, cfg.ClientAddr, allPeers, allClientPeers, node, tr, stopCh, &s.wg)
 	s.router = newClientRouter(s)
 
 	s.wg.Add(2)
@@ -334,6 +356,8 @@ func (s *RaftServer) captureSnapshotOnApplyWorker() (snapCapture, error) {
 		return snapCapture{noop: true}, nil
 	}
 	confState := s.node.ConfState()
+	confState.Peers = s.directory.PeersCopy()
+	confState.ClientPeers = s.directory.ClientPeersCopy()
 	data, err := s.kv.Snapshot()
 	if err != nil {
 		slog.Error("failed to serialize KV snapshot", slog.Any("error", err))
@@ -361,11 +385,15 @@ func (s *RaftServer) applyWorker() {
 		case batch := <-s.applyCh:
 			if batch.snapshot != nil {
 				if err := s.kv.Restore(batch.snapshot.Data); err != nil {
-					slog.Error("failed to restore snapshot into state machine",
+					slog.Error("failed to restore snapshot into state machine; fail-stopping node",
 						slog.Int("node_id", s.id),
+						slog.Uint64("snapshot_index", batch.snapshot.Metadata.LastIncludedIndex),
 						slog.Any("error", err),
 					)
+					s.failStop("restore_snapshot", err)
+					return
 				}
+				s.directory.SyncFromConfState(batch.snapshot.Metadata.ConfState)
 				s.lastSnapshotIndex.Store(batch.snapshot.Metadata.LastIncludedIndex)
 				s.lastApplied.Store(batch.snapshot.Metadata.LastIncludedIndex)
 			}
@@ -783,6 +811,7 @@ func (s *RaftServer) InstallSnapshot(args *transport.InstallSnapshotArgs, reply 
 			Metadata: storage.SnapshotMeta{
 				LastIncludedIndex: args.LastIncludedIndex,
 				LastIncludedTerm:  args.LastIncludedTerm,
+				ConfState:         args.ConfState,
 			},
 			Data: args.Data,
 		},
@@ -832,7 +861,8 @@ func (s *RaftServer) ProposeWithTimeout(cmd state.Command, timeout time.Duration
 		ch       chan proposalResult
 	)
 
-	if cmd.ClientID == "" {
+	if cmd.ClientID == "" || cmd.SequenceNum == 0 {
+		cmd.ClientID = ""
 		anonSeq, ch = s.proposals.registerAnon()
 		cmd.SequenceNum = anonSeq
 	} else {
@@ -845,7 +875,7 @@ func (s *RaftServer) ProposeWithTimeout(cmd state.Command, timeout time.Duration
 
 	if err := s.node.Propose(data); err != nil {
 		if isClient {
-			s.proposals.cancelClient(cKey)
+			s.proposals.cancelClient(cKey, ch)
 		} else {
 			s.proposals.cancelAnon(anonSeq)
 		}
@@ -860,14 +890,14 @@ func (s *RaftServer) ProposeWithTimeout(cmd state.Command, timeout time.Duration
 		return res.item, res.err
 	case <-timer.C:
 		if isClient {
-			s.proposals.cancelClient(cKey)
+			s.proposals.cancelClient(cKey, ch)
 		} else {
 			s.proposals.cancelAnon(anonSeq)
 		}
 		return state.Item{}, ErrTimeout
 	case <-s.stopCh:
 		if isClient {
-			s.proposals.cancelClient(cKey)
+			s.proposals.cancelClient(cKey, ch)
 		} else {
 			s.proposals.cancelAnon(anonSeq)
 		}
@@ -875,14 +905,21 @@ func (s *RaftServer) ProposeWithTimeout(cmd state.Command, timeout time.Duration
 	}
 }
 
-// PutWithVersion submits a key-value write operation through Raft consensus with optional atomic CAS.
-func (s *RaftServer) PutWithVersion(key, value string, expectedVersion *uint64) (state.Item, error) {
+// PutWithClientAndVersion submits a deduplicated (Raft §8) key-value write through consensus.
+func (s *RaftServer) PutWithClientAndVersion(clientID string, seqNum uint64, key, value string, expectedVersion *uint64) (state.Item, error) {
 	return s.Propose(state.Command{
 		Op:              state.OpPut,
 		Key:             key,
 		Value:           value,
+		ClientID:        clientID,
+		SequenceNum:     seqNum,
 		ExpectedVersion: expectedVersion,
 	})
+}
+
+// PutWithVersion submits a key-value write operation through Raft consensus with optional atomic CAS.
+func (s *RaftServer) PutWithVersion(key, value string, expectedVersion *uint64) (state.Item, error) {
+	return s.PutWithClientAndVersion("", 0, key, value, expectedVersion)
 }
 
 // Put submits an unconditional key-value write operation through Raft consensus.
@@ -890,9 +927,19 @@ func (s *RaftServer) Put(key, value string) (state.Item, error) {
 	return s.PutWithVersion(key, value, nil)
 }
 
+// DeleteWithClient submits a deduplicated (Raft §8) key deletion through Raft consensus.
+func (s *RaftServer) DeleteWithClient(clientID string, seqNum uint64, key string) (state.Item, error) {
+	return s.Propose(state.Command{
+		Op:          state.OpDelete,
+		Key:         key,
+		ClientID:    clientID,
+		SequenceNum: seqNum,
+	})
+}
+
 // Delete submits a key deletion operation through Raft consensus.
 func (s *RaftServer) Delete(key string) (state.Item, error) {
-	return s.Propose(state.Command{Op: state.OpDelete, Key: key})
+	return s.DeleteWithClient("", 0, key)
 }
 
 // Get reads directly from the local state machine.
@@ -1030,9 +1077,19 @@ func (s *RaftServer) ClientForward(args *transport.ClientForwardArgs, reply *tra
 	return s.router.HandleClientForward(args, reply)
 }
 
+// ExecuteOrForwardPutWithClient executes a deduplicated PUT if leader, or forwards to leader if follower.
+func (s *RaftServer) ExecuteOrForwardPutWithClient(clientID string, seqNum uint64, key, value string, expectedVersion *uint64) (state.Item, error) {
+	return s.router.ExecuteOrForwardPutWithClient(clientID, seqNum, key, value, expectedVersion)
+}
+
 // ExecuteOrForwardPut executes a PUT if leader, or transparently forwards to the cluster leader if follower.
 func (s *RaftServer) ExecuteOrForwardPut(key, value string, expectedVersion *uint64) (state.Item, error) {
 	return s.router.ExecuteOrForwardPut(key, value, expectedVersion)
+}
+
+// ExecuteOrForwardDeleteWithClient executes a deduplicated DELETE if leader, or forwards to leader if follower.
+func (s *RaftServer) ExecuteOrForwardDeleteWithClient(clientID string, seqNum uint64, key string) (state.Item, error) {
+	return s.router.ExecuteOrForwardDeleteWithClient(clientID, seqNum, key)
 }
 
 // ExecuteOrForwardDelete executes a DELETE if leader, or transparently forwards to the cluster leader if follower.

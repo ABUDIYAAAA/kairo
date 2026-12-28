@@ -23,6 +23,9 @@ var (
 	// ErrMemoryLimitExceeded indicates that a write mutation was rejected because
 	// the key-value store reached its configured memory capacity limit.
 	ErrMemoryLimitExceeded = errors.New("memory limit exceeded")
+
+	// ErrUnsupportedSnapshotFormat indicates a snapshot payload does not match the v2 binary format.
+	ErrUnsupportedSnapshotFormat = errors.New("unsupported or legacy snapshot format")
 )
 
 const (
@@ -119,11 +122,24 @@ type Command struct {
 	ExpectedVersion *uint64 `json:"expected_version,omitempty"`
 }
 
-// SnapshotState captures the full point-in-time state for log compaction.
+// SnapshotKVEntry stores a single key-value entry in deterministic LRU order.
+type SnapshotKVEntry struct {
+	Key  string
+	Item Item
+}
+
+// SnapshotSessionEntry stores a single Raft §8 client session in deterministic LRU order.
+type SnapshotSessionEntry struct {
+	ClientID string
+	Result   ClientResult
+}
+
+// SnapshotState captures the full point-in-time state for log compaction,
+// preserving exact LRU eviction order and client session order across replicas.
 type SnapshotState struct {
-	Data           map[string]Item         `json:"data"`
-	Revision       uint64                  `json:"revision"`
-	ClientSessions map[string]ClientResult `json:"client_sessions"`
+	Entries      []SnapshotKVEntry
+	Revision     uint64
+	SessionOrder []SnapshotSessionEntry
 }
 
 type kvShard struct {
@@ -627,36 +643,42 @@ func (s *KVStore) ApplyWithMeta(cmdBytes []byte) (Item, string, uint64, error) {
 	}
 }
 
-// Snapshot serializes the complete state for Raft snapshotting / log compaction in binary format.
+// Snapshot serializes the complete state for Raft snapshotting / log compaction in v2 binary format,
+// preserving exact LRU eviction order (oldest to newest) and client session order.
 func (s *KVStore) Snapshot() ([]byte, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	allData := make(map[string]Item, len(s.lruMap))
-	for i := range s.shards {
-		sh := &s.shards[i]
+	entries := make([]SnapshotKVEntry, 0, len(s.lruMap))
+	for node := s.lruHead; node != nil; node = node.next {
+		sh := &s.shards[shardIndex(node.key)]
 		sh.mu.RLock()
-		for k, v := range sh.data {
-			allData[k] = v
-		}
+		item, ok := sh.data[node.key]
 		sh.mu.RUnlock()
+		if ok {
+			entries = append(entries, SnapshotKVEntry{Key: node.key, Item: item})
+		}
 	}
 
-	sessions := make(map[string]ClientResult, len(s.clientSessions))
-	for cid, entry := range s.clientSessions {
-		sessions[cid] = entry.result
+	sessions := make([]SnapshotSessionEntry, 0, len(s.clientSessions))
+	for entry := s.sessHead; entry != nil; entry = entry.next {
+		sessions = append(sessions, SnapshotSessionEntry{
+			ClientID: entry.clientID,
+			Result:   entry.result,
+		})
 	}
 
 	snap := SnapshotState{
-		Data:           allData,
-		Revision:       s.revision.Load(),
-		ClientSessions: sessions,
+		Entries:      entries,
+		Revision:     s.revision.Load(),
+		SessionOrder: sessions,
 	}
 
 	return EncodeSnapshot(&snap), nil
 }
 
-// Restore restores the state machine from a binary or legacy JSON snapshot payload.
+// Restore restores the state machine from a v2 binary snapshot payload,
+// reconstructing the exact LRU and client session doubly-linked list order.
 func (s *KVStore) Restore(data []byte) error {
 	snap, err := DecodeSnapshot(data)
 	if err != nil {
@@ -673,27 +695,27 @@ func (s *KVStore) Restore(data []byte) error {
 		sh.mu.Unlock()
 	}
 
-	s.lruMap = make(map[string]*lruNode, len(snap.Data))
+	s.lruMap = make(map[string]*lruNode, len(snap.Entries))
 	s.lruHead = nil
 	s.lruTail = nil
 
 	var used int64
-	for k, itm := range snap.Data {
-		sh := &s.shards[shardIndex(k)]
+	for _, entry := range snap.Entries {
+		sh := &s.shards[shardIndex(entry.Key)]
 		sh.mu.Lock()
-		sh.data[k] = itm
+		sh.data[entry.Key] = entry.Item
 		sh.mu.Unlock()
-		s.lruTouchLocked(k)
-		used += itemSize(k, itm.Value)
+		s.lruTouchLocked(entry.Key)
+		used += itemSize(entry.Key, entry.Item.Value)
 	}
 	s.usedMemoryBytes.Store(used)
 	s.revision.Store(snap.Revision)
 
-	s.clientSessions = make(map[string]*sessionEntry, len(snap.ClientSessions))
+	s.clientSessions = make(map[string]*sessionEntry, len(snap.SessionOrder))
 	s.sessHead = nil
 	s.sessTail = nil
-	for cid, res := range snap.ClientSessions {
-		s.recordSessionLocked(cid, res)
+	for _, sess := range snap.SessionOrder {
+		s.recordSessionLocked(sess.ClientID, sess.Result)
 	}
 
 	if hub := s.getHub(); hub != nil {

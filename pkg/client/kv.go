@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -178,8 +179,10 @@ func (c *Client) putInternal(ctx context.Context, key, value string, expectedVer
 		return nil, errors.New("kairo: key cannot be empty")
 	}
 
+	seqNum := c.writeSeq.Add(1)
+
 	if c.useBinary() {
-		st, resp, err := c.binPool.do(ctx, wire.OpPut, wire.EncodePutReq(key, value, expectedVersion))
+		st, resp, err := c.binPool.do(ctx, wire.OpPut, wire.EncodePutReqWithClient(key, value, expectedVersion, c.clientID, seqNum))
 		if err == nil {
 			return decodeBinaryKV(key, st, resp)
 		}
@@ -197,7 +200,11 @@ func (c *Client) putInternal(ctx context.Context, key, value string, expectedVer
 		return nil, fmt.Errorf("kairo: failed to encode Put request: %w", err)
 	}
 
-	body, code, err := c.doRequest(ctx, http.MethodPost, "/put", reqBytes)
+	headers := map[string]string{
+		"X-Kairo-Client-Id": c.clientID,
+		"X-Kairo-Seq-Num":   strconv.FormatUint(seqNum, 10),
+	}
+	body, code, err := c.doRequestWithHeaders(ctx, http.MethodPost, "/put", reqBytes, headers)
 	if err != nil {
 		return nil, err
 	}
@@ -233,8 +240,10 @@ func (c *Client) Delete(ctx context.Context, key string) (*KeyValue, error) {
 		return nil, errors.New("kairo: key cannot be empty")
 	}
 
+	seqNum := c.writeSeq.Add(1)
+
 	if c.useBinary() {
-		st, resp, err := c.binPool.do(ctx, wire.OpDelete, wire.EncodeDeleteReq(key))
+		st, resp, err := c.binPool.do(ctx, wire.OpDelete, wire.EncodeDeleteReqWithClient(key, c.clientID, seqNum))
 		if err == nil {
 			return decodeBinaryKV(key, st, resp)
 		}
@@ -248,7 +257,11 @@ func (c *Client) Delete(ctx context.Context, key string) (*KeyValue, error) {
 		return nil, fmt.Errorf("kairo: failed to encode Delete request: %w", err)
 	}
 
-	body, code, err := c.doRequest(ctx, http.MethodPost, "/delete", reqBytes)
+	headers := map[string]string{
+		"X-Kairo-Client-Id": c.clientID,
+		"X-Kairo-Seq-Num":   strconv.FormatUint(seqNum, 10),
+	}
+	body, code, err := c.doRequestWithHeaders(ctx, http.MethodPost, "/delete", reqBytes, headers)
 	if err != nil {
 		return nil, err
 	}
@@ -438,7 +451,7 @@ func (c *Client) BatchPut(ctx context.Context, items []BatchPutItem) ([]*KeyValu
 			}
 			reqs[i] = wire.BatchSubReq{
 				OpCode:  wire.OpPut,
-				Payload: wire.EncodePutReq(it.Key, it.Value, it.ExpectedVersion),
+				Payload: wire.EncodePutReqWithClient(it.Key, it.Value, it.ExpectedVersion, c.clientID, c.writeSeq.Add(1)),
 			}
 		}
 		st, resp, err := c.binPool.do(ctx, wire.OpBatch, wire.EncodeBatchReq(reqs))

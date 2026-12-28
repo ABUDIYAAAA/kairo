@@ -123,7 +123,7 @@ func (fs *FileStorage) recoverState() error {
 
 func (fs *FileStorage) recoverSnapshotMeta() error {
 	metaPath := filepath.Join(fs.dir, snapshotMetaFileName)
-	data, err := os.ReadFile(metaPath)
+	raw, err := os.ReadFile(metaPath)
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -131,8 +131,13 @@ func (fs *FileStorage) recoverSnapshotMeta() error {
 		return err
 	}
 
+	payload, err := decodeChecksummedFile(snapshotMetaMagic, raw)
+	if err != nil {
+		return fmt.Errorf("corrupt or legacy snapshot metadata: %w", err)
+	}
+
 	var meta SnapshotMeta
-	if err := json.Unmarshal(data, &meta); err != nil {
+	if err := json.Unmarshal(payload, &meta); err != nil {
 		return fmt.Errorf("failed to unmarshal snapshot metadata: %w", err)
 	}
 
@@ -349,12 +354,12 @@ func (fs *FileStorage) Append(entries ...LogEntry) error {
 	seg := fs.activeSeg
 	baseOffset := seg.size
 	fs.writeBuf = fs.writeBuf[:0]
+	pendingLocs := make([]entryLocation, len(entries))
 
-	for _, entry := range entries {
+	for i, entry := range entries {
 		recOffset := baseOffset + int64(len(fs.writeBuf))
 		fs.writeBuf = appendEncodedEntry(fs.writeBuf, entry)
-		fs.locs = append(fs.locs, entryLocation{segID: seg.id, offset: recOffset})
-		fs.entries = append(fs.entries, entry)
+		pendingLocs[i] = entryLocation{segID: seg.id, offset: recOffset}
 	}
 
 	if _, err := seg.file.WriteAt(fs.writeBuf, baseOffset); err != nil {
@@ -363,6 +368,10 @@ func (fs *FileStorage) Append(entries ...LogEntry) error {
 	if err := seg.file.Sync(); err != nil {
 		return fmt.Errorf("failed to fsync WAL batch: %w", err)
 	}
+
+	// Only mutate in-memory log index after disk write and fsync succeed.
+	fs.locs = append(fs.locs, pendingLocs...)
+	fs.entries = append(fs.entries, entries...)
 
 	seg.size = baseOffset + int64(len(fs.writeBuf))
 	if seg.size > seg.allocated {
@@ -546,27 +555,65 @@ func (fs *FileStorage) GetState() (uint64, int, error) {
 	return fs.state.CurrentTerm, fs.state.VotedFor, nil
 }
 
-// SaveSnapshot persists snapshot metadata and data bytes to stable storage synchronously
+var (
+	snapshotDataMagic = [4]byte{'K', 'S', 'N', 'P'}
+	snapshotMetaMagic = [4]byte{'K', 'S', 'M', 'T'}
+)
+
+const (
+	snapshotEnvelopeVersion uint32 = 2
+	snapshotEnvelopeHeader         = 12 // [4B magic][4B version][4B crc32c]
+)
+
+func encodeChecksummedFile(magic [4]byte, payload []byte) []byte {
+	buf := make([]byte, snapshotEnvelopeHeader+len(payload))
+	copy(buf[0:4], magic[:])
+	binary.LittleEndian.PutUint32(buf[4:8], snapshotEnvelopeVersion)
+	binary.LittleEndian.PutUint32(buf[8:12], crc32.Checksum(payload, crc32cTable))
+	copy(buf[12:], payload)
+	return buf
+}
+
+func decodeChecksummedFile(magic [4]byte, raw []byte) ([]byte, error) {
+	if len(raw) < snapshotEnvelopeHeader {
+		return nil, fmt.Errorf("truncated checksummed snapshot envelope (%d bytes)", len(raw))
+	}
+	if raw[0] != magic[0] || raw[1] != magic[1] || raw[2] != magic[2] || raw[3] != magic[3] {
+		return nil, fmt.Errorf("invalid snapshot file magic (legacy unchecksummed snapshot unsupported)")
+	}
+	ver := binary.LittleEndian.Uint32(raw[4:8])
+	if ver != snapshotEnvelopeVersion {
+		return nil, fmt.Errorf("unsupported snapshot envelope version %d (expected %d)", ver, snapshotEnvelopeVersion)
+	}
+	storedCRC := binary.LittleEndian.Uint32(raw[8:12])
+	payload := raw[12:]
+	if crc32.Checksum(payload, crc32cTable) != storedCRC {
+		return nil, fmt.Errorf("snapshot file checksum mismatch")
+	}
+	return payload, nil
+}
+
+// SaveSnapshot persists checksummed snapshot metadata and data bytes to stable storage synchronously
 // and triggers O(1) segment-unlink log compaction up to meta.LastIncludedIndex.
 func (fs *FileStorage) SaveSnapshot(meta SnapshotMeta, data []byte) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	// 1. Write snapshot data atomically first so metadata never points to missing data
+	// 1. Write checksummed snapshot data atomically first so metadata never points to missing data
 	tmpData := filepath.Join(fs.dir, snapshotDataFileName+".tmp")
 	finalData := filepath.Join(fs.dir, snapshotDataFileName)
-	if err := writeAndSync(tmpData, finalData, data); err != nil {
+	if err := writeAndSync(tmpData, finalData, encodeChecksummedFile(snapshotDataMagic, data)); err != nil {
 		return fmt.Errorf("failed to write snapshot data: %w", err)
 	}
 
-	// 2. Write snapshot metadata atomically
+	// 2. Write checksummed snapshot metadata atomically
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {
 		return err
 	}
 	tmpMeta := filepath.Join(fs.dir, snapshotMetaFileName+".tmp")
 	finalMeta := filepath.Join(fs.dir, snapshotMetaFileName)
-	if err := writeAndSync(tmpMeta, finalMeta, metaBytes); err != nil {
+	if err := writeAndSync(tmpMeta, finalMeta, encodeChecksummedFile(snapshotMetaMagic, metaBytes)); err != nil {
 		return fmt.Errorf("failed to write snapshot meta: %w", err)
 	}
 
@@ -574,6 +621,19 @@ func (fs *FileStorage) SaveSnapshot(meta SnapshotMeta, data []byte) error {
 
 	// 3. O(1) log compaction up to meta.LastIncludedIndex
 	return fs.compactLocked(meta.LastIncludedIndex, meta.LastIncludedTerm)
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 func writeAndSync(tmpPath, finalPath string, data []byte) error {
@@ -592,10 +652,13 @@ func writeAndSync(tmpPath, finalPath string, data []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, finalPath)
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(finalPath))
 }
 
-// GetSnapshot returns the latest persisted snapshot metadata and data.
+// GetSnapshot returns the latest persisted snapshot metadata and data, verifying its CRC32C checksum.
 func (fs *FileStorage) GetSnapshot() (*SnapshotMeta, []byte, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
@@ -605,13 +668,18 @@ func (fs *FileStorage) GetSnapshot() (*SnapshotMeta, []byte, error) {
 	}
 
 	dataPath := filepath.Join(fs.dir, snapshotDataFileName)
-	data, err := os.ReadFile(dataPath)
+	raw, err := os.ReadFile(dataPath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to read snapshot data: %w", err)
 	}
 
+	payload, err := decodeChecksummedFile(snapshotDataMagic, raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("corrupt or legacy snapshot data: %w", err)
+	}
+
 	metaCopy := *fs.snapshotMeta
-	return &metaCopy, data, nil
+	return &metaCopy, payload, nil
 }
 
 // Compact discards all log entries up through compactIndex (inclusive).
@@ -663,6 +731,7 @@ func (fs *FileStorage) compactLocked(compactIndex, compactTerm uint64) error {
 	fs.locs = newLocs
 
 	// Unlink all closed segments whose lastIndex <= compactIndex
+	unlinked := false
 	kept := fs.segments[:0]
 	for _, seg := range fs.segments {
 		if seg != fs.activeSeg && seg.lastIndex > 0 && seg.lastIndex <= compactIndex {
@@ -670,7 +739,9 @@ func (fs *FileStorage) compactLocked(compactIndex, compactTerm uint64) error {
 				_ = seg.file.Close()
 				seg.file = nil
 			}
-			_ = os.Remove(seg.path)
+			if err := os.Remove(seg.path); err == nil {
+				unlinked = true
+			}
 			continue
 		}
 		kept = append(kept, seg)
@@ -684,7 +755,9 @@ func (fs *FileStorage) compactLocked(compactIndex, compactTerm uint64) error {
 		if err := fs.rotateSegmentLocked(); err != nil {
 			return err
 		}
-		_ = os.Remove(oldSeg.path)
+		if err := os.Remove(oldSeg.path); err == nil {
+			unlinked = true
+		}
 		// Drop oldSeg from fs.segments
 		pruned := fs.segments[:0]
 		for _, s := range fs.segments {
@@ -693,6 +766,12 @@ func (fs *FileStorage) compactLocked(compactIndex, compactTerm uint64) error {
 			}
 		}
 		fs.segments = pruned
+	}
+
+	if unlinked {
+		if err := syncDir(fs.dir); err != nil {
+			return fmt.Errorf("failed to sync WAL directory after compaction: %w", err)
+		}
 	}
 
 	return nil

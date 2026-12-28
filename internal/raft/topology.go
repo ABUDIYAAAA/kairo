@@ -240,6 +240,79 @@ func (d *ClusterDirectory) ApplyConfChange(cc storage.ConfChange) {
 	})
 }
 
+// SyncFromConfState reconciles the peer routing tables and sender goroutines
+// against a snapshot's ConfState (voters, learners, and peer/client addresses).
+func (d *ClusterDirectory) SyncFromConfState(cs storage.ConfState) {
+	if len(cs.Voters) == 0 && len(cs.Learners) == 0 && len(cs.Peers) == 0 && len(cs.ClientPeers) == 0 {
+		return
+	}
+
+	activeMembers := make(map[int]bool, len(cs.Voters)+len(cs.Learners))
+	for _, v := range cs.Voters {
+		activeMembers[v] = true
+	}
+	for _, l := range cs.Learners {
+		activeMembers[l] = true
+	}
+
+	d.mu.Lock()
+	// Remove peers that are no longer in the active membership when Voters/Learners are specified.
+	if len(activeMembers) > 0 {
+		for pid := range d.peers {
+			if !activeMembers[pid] {
+				if ch, exists := d.peerChans[pid]; exists {
+					close(ch)
+					delete(d.peerChans, pid)
+				}
+				delete(d.peers, pid)
+				delete(d.clientPeers, pid)
+				delete(d.peerHealth, pid)
+			}
+		}
+	}
+
+	// Add or update peer RPC addresses and spawn missing peer senders.
+	for pid, addr := range cs.Peers {
+		if pid == d.id || addr == "" {
+			continue
+		}
+		if len(activeMembers) > 0 && !activeMembers[pid] {
+			continue
+		}
+		oldAddr, existed := d.peers[pid]
+		d.peers[pid] = addr
+		if !existed {
+			d.peerHealth[pid] = true
+		}
+		if existed && oldAddr != addr {
+			if ch, ok := d.peerChans[pid]; ok {
+				close(ch)
+				delete(d.peerChans, pid)
+			}
+		}
+		if _, exists := d.peerChans[pid]; !exists {
+			ch := make(chan Message, 8192)
+			d.peerChans[pid] = ch
+			d.wg.Add(1)
+			go d.peerSender(pid, addr, ch)
+		}
+	}
+
+	// Add or update advertised client addresses.
+	for pid, caddr := range cs.ClientPeers {
+		if pid == d.id || caddr == "" {
+			continue
+		}
+		if len(activeMembers) > 0 && !activeMembers[pid] {
+			continue
+		}
+		d.clientPeers[pid] = caddr
+	}
+	d.mu.Unlock()
+
+	d.RefreshMeta()
+}
+
 // UpdatePeerLiveness updates a peer's observed liveness and emits a peer_health event on transitions.
 func (d *ClusterDirectory) UpdatePeerLiveness(peerID int, healthy bool) {
 	d.mu.Lock()
@@ -466,11 +539,19 @@ func (d *ClusterDirectory) sendRPC(m Message, addr string) {
 		if m.Snapshot == nil {
 			return
 		}
+		cs := m.Snapshot.Metadata.ConfState
+		if len(cs.Peers) == 0 {
+			cs.Peers = d.PeersCopy()
+		}
+		if len(cs.ClientPeers) == 0 {
+			cs.ClientPeers = d.ClientPeersCopy()
+		}
 		args := transport.InstallSnapshotArgs{
 			Term:              m.Term,
 			LeaderId:          m.From,
 			LastIncludedIndex: m.Snapshot.Metadata.LastIncludedIndex,
 			LastIncludedTerm:  m.Snapshot.Metadata.LastIncludedTerm,
+			ConfState:         cs,
 			Data:              m.Snapshot.Data,
 		}
 		var reply transport.InstallSnapshotReply

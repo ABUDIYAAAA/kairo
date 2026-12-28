@@ -186,6 +186,7 @@ export class HttpTransport {
     path: string,
     body?: string,
     options?: RequestOptions,
+    extraHeaders?: Record<string, string>,
   ): Promise<RawHttpResponse> {
     this.stats.totalOperations += 1;
 
@@ -223,9 +224,10 @@ export class HttpTransport {
         }
 
         const url = picked.url + path;
-        const headers = this.buildHeaders(
-          body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-        );
+        const headers = this.buildHeaders({
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          ...(extraHeaders ?? {}),
+        });
 
         let response: Response;
         try {
