@@ -1087,7 +1087,7 @@ func (s *RaftServer) PutWithClientAndVersion(clientID string, seqNum uint64, key
 func (s *RaftServer) PutFull(clientID string, seqNum uint64, key, value string, expectedVersion *uint64, ttlMs int64, leaseID uint64) (state.Item, error) {
 	var expiresAt int64
 	if ttlMs > 0 {
-		expiresAt = time.Now().UnixMilli() + ttlMs
+		expiresAt = state.MonotonicNowMs() + ttlMs
 	}
 	return s.Propose(state.Command{
 		Op:              state.OpPut,
@@ -1116,7 +1116,7 @@ func (s *RaftServer) GrantLease(ttlMs int64, owner ...string) (state.LeaseInfo, 
 	if len(owner) > 0 {
 		ownerName = owner[0]
 	}
-	expiresAt := time.Now().UnixMilli() + ttlMs
+	expiresAt := state.MonotonicNowMs() + ttlMs
 	item, err := s.Propose(state.Command{
 		Op:        state.OpLeaseGrant,
 		Key:       ownerName,
@@ -1144,7 +1144,7 @@ func (s *RaftServer) KeepAliveLease(leaseID uint64, callerOwner ...string) (stat
 	if caller != "" && info.Owner != caller {
 		return state.LeaseInfo{}, state.ErrLeaseForbidden
 	}
-	newExpiresAt := time.Now().UnixMilli() + info.TTLMs
+	newExpiresAt := state.MonotonicNowMs() + info.TTLMs
 	item, err := s.Propose(state.Command{
 		Op:        state.OpLeaseKeepAlive,
 		Key:       caller,
@@ -1223,7 +1223,7 @@ func (s *RaftServer) expirationSweeper() {
 			if s.Role() != state.Leader {
 				continue
 			}
-			nowMs := time.Now().UnixMilli()
+			nowMs := state.MonotonicNowMs()
 			expiredKeys, expiredLeases := s.kv.ExpiredKeysAndLeases(nowMs)
 			for _, lid := range expiredLeases {
 				_ = s.RevokeLease(lid)
@@ -1658,12 +1658,13 @@ func (s *RaftServer) ExecuteTxn(clientID string, seqNum uint64, txn *state.TxnCo
 		return state.TxnResult{}, ErrNotLeader
 	}
 
-	// Copy and deterministically stamp absolute ExpiresAt for any PUT with relative TTLMs.
-	nowMs := time.Now().UnixMilli()
+	// Copy and deterministically stamp monotonic NowMs + absolute ExpiresAt for any PUT with relative TTLMs.
+	nowMs := state.MonotonicNowMs()
 	cloned := &state.TxnCommand{
-		If:   txn.If,
-		Then: make([]state.TxnOp, len(txn.Then)),
-		Else: make([]state.TxnOp, len(txn.Else)),
+		If:    txn.If,
+		Then:  make([]state.TxnOp, len(txn.Then)),
+		Else:  make([]state.TxnOp, len(txn.Else)),
+		NowMs: nowMs,
 	}
 	copy(cloned.Then, txn.Then)
 	for i := range cloned.Then {

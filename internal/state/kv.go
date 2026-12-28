@@ -13,6 +13,18 @@ import (
 )
 
 var (
+	bootWallMs = time.Now().UnixMilli()
+	bootMono   = time.Now()
+)
+
+// MonotonicNowMs returns the current Unix timestamp in milliseconds derived from the OS
+// monotonic clock anchored at process start, preventing NTP wall-clock jumps from causing
+// premature mass-expiration or immortal TTL keys.
+func MonotonicNowMs() int64 {
+	return bootWallMs + time.Since(bootMono).Milliseconds()
+}
+
+var (
 	// ErrKeyNotFound indicates the requested key does not exist in the store.
 	ErrKeyNotFound = errors.New("key not found")
 
@@ -355,7 +367,7 @@ func (s *KVStore) Get(key string) (Item, error) {
 	if !exists {
 		return Item{}, ErrKeyNotFound
 	}
-	if item.ExpiresAt > 0 && item.ExpiresAt <= time.Now().UnixMilli() {
+	if item.ExpiresAt > 0 && item.ExpiresAt <= MonotonicNowMs() {
 		return Item{}, ErrKeyNotFound
 	}
 	return item, nil
@@ -423,7 +435,7 @@ func (s *KVStore) Range(opts RangeOptions) RangeResult {
 	}
 	more := false
 
-	nowMs := time.Now().UnixMilli()
+	nowMs := MonotonicNowMs()
 	s.indexMu.RLock()
 	s.keyIndex.WalkRange(start, opts.EndKey, func(k string, _ struct{}) bool {
 		if opts.Cursor != "" && k <= opts.Cursor {
@@ -477,7 +489,7 @@ func (s *KVStore) ScanPrefixWithRevision(prefix string) (map[string]Item, uint64
 	defer s.writeMu.RUnlock()
 
 	rev := s.revision.Load()
-	nowMs := time.Now().UnixMilli()
+	nowMs := MonotonicNowMs()
 	results := make(map[string]Item)
 	s.indexMu.RLock()
 	s.keyIndex.WalkPrefix(prefix, func(k string, _ struct{}) bool {

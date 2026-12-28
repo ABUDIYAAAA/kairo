@@ -53,9 +53,10 @@ type TxnOp struct {
 
 // TxnCommand encapsulates an atomic multi-key If / Then / Else transaction.
 type TxnCommand struct {
-	If   []TxnCompare `json:"if,omitempty"`
-	Then []TxnOp      `json:"then,omitempty"`
-	Else []TxnOp      `json:"else,omitempty"`
+	If    []TxnCompare `json:"if,omitempty"`
+	Then  []TxnOp      `json:"then,omitempty"`
+	Else  []TxnOp      `json:"else,omitempty"`
+	NowMs int64        `json:"now_ms,omitempty"` // Leader-stamped monotonic cutoff for deterministic TTL filtering
 }
 
 // TxnOpResult holds the outcome of a single operation executed within a Transaction branch.
@@ -156,11 +157,15 @@ func evalString(actual string, op TxnCompareOp, want string) bool {
 	}
 }
 
-func (s *KVStore) evalCompareLocked(c TxnCompare) bool {
+func (s *KVStore) evalCompareLocked(c TxnCompare, nowMs int64) bool {
 	sh := &s.shards[shardIndex(c.Key)]
 	sh.mu.RLock()
 	item, exists := sh.data[c.Key]
 	sh.mu.RUnlock()
+	if exists && item.ExpiresAt > 0 && item.ExpiresAt <= nowMs {
+		exists = false
+		item = Item{}
+	}
 
 	switch c.Target {
 	case CompareExists:
@@ -219,9 +224,14 @@ func (s *KVStore) ApplyTxn(clientID string, seqNum uint64, txn *TxnCommand) (Txn
 		}
 	}
 
+	nowMs := txn.NowMs
+	if nowMs == 0 {
+		nowMs = MonotonicNowMs()
+	}
+
 	succeeded := true
 	for _, cmp := range txn.If {
-		if !s.evalCompareLocked(cmp) {
+		if !s.evalCompareLocked(cmp, nowMs) {
 			succeeded = false
 			break
 		}
@@ -247,6 +257,10 @@ func (s *KVStore) ApplyTxn(clientID string, seqNum uint64, txn *TxnCommand) (Txn
 		sh.mu.RLock()
 		it, exists := sh.data[k]
 		sh.mu.RUnlock()
+		if exists && it.ExpiresAt > 0 && it.ExpiresAt <= nowMs {
+			exists = false
+			it = Item{}
+		}
 		var sz int64
 		if exists {
 			sz = itemSize(k, it.Value)
@@ -314,6 +328,10 @@ func (s *KVStore) ApplyTxn(clientID string, seqNum uint64, txn *TxnCommand) (Txn
 			sh.mu.RLock()
 			it, exists := sh.data[op.Key]
 			sh.mu.RUnlock()
+			if exists && it.ExpiresAt > 0 && it.ExpiresAt <= nowMs {
+				exists = false
+				it = Item{}
+			}
 			results[i] = TxnOpResult{
 				Op:    OpGet,
 				Key:   op.Key,
@@ -578,6 +596,9 @@ func appendTxnCommand(buf []byte, txn *TxnCommand) []byte {
 	}
 	buf = appendTxnOps(buf, txn.Then)
 	buf = appendTxnOps(buf, txn.Else)
+	if txn.NowMs != 0 {
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(txn.NowMs))
+	}
 	return buf
 }
 
@@ -648,5 +669,9 @@ func decodeTxnCommand(data []byte) (*TxnCommand, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &TxnCommand{If: cmps, Then: thenOps, Else: elseOps}, nil
+	var nowMs int64
+	if pos+8 <= len(data) {
+		nowMs = int64(binary.LittleEndian.Uint64(data[pos : pos+8]))
+	}
+	return &TxnCommand{If: cmps, Then: thenOps, Else: elseOps, NowMs: nowMs}, nil
 }

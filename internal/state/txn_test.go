@@ -185,3 +185,43 @@ func TestApplyTxnLRUAtomicityAndStaleDedupNoReexecution(t *testing.T) {
 		t.Fatalf("stale Txn(seq=1) retry overwrote Put(seq=2): got %q", gotDedup.Value)
 	}
 }
+
+
+func TestApplyTxnFiltersExpiredKeysDeterministically(t *testing.T) {
+	kv := NewKVStore()
+	defer kv.Close()
+
+	now := MonotonicNowMs()
+	if _, err := kv.PutFull("", 0, "exp/k1", "stale", nil, now-100, 0); err != nil {
+		t.Fatalf("PutFull expired: %v", err)
+	}
+
+	// Deterministic NowMs cutoff makes exp/k1 appear non-existent in If and OpGet.
+	cmd := Command{
+		Op: OpTxn,
+		Txn: &TxnCommand{
+			NowMs: now,
+			If: []TxnCompare{
+				{Key: "exp/k1", Target: CompareExists, Op: CompareEq, Exists: false},
+			},
+			Then: []TxnOp{
+				{Op: OpGet, Key: "exp/k1"},
+				{Op: OpPut, Key: "exp/k1", Value: "recreated"},
+			},
+		},
+	}
+	raw := EncodeCommand(&cmd)
+	_, _, res, _, _, err := kv.ApplyFull(raw)
+	if err != nil {
+		t.Fatalf("ApplyFull(OpTxn) failed: %v", err)
+	}
+	if res == nil || !res.Succeeded || len(res.Results) != 2 {
+		t.Fatalf("expected Succeeded=true with 2 results, got %+v", res)
+	}
+	if res.Results[0].Found {
+		t.Fatalf("expected OpGet on expired key to return Found=false, got %+v", res.Results[0])
+	}
+	if got, err := kv.Get("exp/k1"); err != nil || got.Value != "recreated" {
+		t.Fatalf("expected recreated value, got (%+v, %v)", got, err)
+	}
+}
