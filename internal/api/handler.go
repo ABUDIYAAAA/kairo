@@ -66,6 +66,13 @@ type leaseAndOpsService interface {
 	HotBackup() ([]byte, error)
 }
 
+type leaseOwnerService interface {
+	LeaseTTL(leaseID uint64) (state.LeaseInfo, bool)
+	ExecuteOrForwardLeaseGrantWithOwner(ttlMs int64, owner string) (state.LeaseInfo, error)
+	ExecuteOrForwardLeaseKeepAliveWithOwner(leaseID uint64, callerOwner string) (state.LeaseInfo, error)
+	ExecuteOrForwardLeaseRevokeWithOwner(leaseID uint64, callerOwner string) error
+}
+
 type rangeKVService interface {
 	Range(opts state.RangeOptions) state.RangeResult
 	ExecuteOrForwardLinearizableRange(opts state.RangeOptions) (state.RangeResult, error)
@@ -161,6 +168,8 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeCodedError(w, http.StatusBadRequest, "CANNOT_DELETE_ROOT", err.Error())
 	case errors.Is(err, state.ErrLeaseNotFound):
 		writeCodedError(w, http.StatusNotFound, "LEASE_NOT_FOUND", "lease not found")
+	case errors.Is(err, state.ErrLeaseForbidden):
+		writeCodedError(w, http.StatusForbidden, "LEASE_FORBIDDEN", "forbidden: lease owned by another user")
 	case errors.Is(err, state.ErrInvalidCommand):
 		writeCodedError(w, http.StatusBadRequest, "INVALID_COMMAND", err.Error())
 	case errors.Is(err, state.ErrVersionMismatch):
@@ -583,6 +592,21 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			item state.Item
 			err  error
 		)
+		if req.LeaseID != 0 {
+			if u := auth.UserFromContext(r.Context()); u != nil && !u.CanAdmin() {
+				if lo, ok := rs.(leaseOwnerService); ok {
+					info, found := lo.LeaseTTL(req.LeaseID)
+					if !found {
+						writeCodedError(w, http.StatusNotFound, "LEASE_NOT_FOUND", "lease not found")
+						return
+					}
+					if info.Owner != u.Username {
+						writeForbidden(w, r, "put_attach_lease", req.Key)
+						return
+					}
+				}
+			}
+		}
 		if (req.TTLMs > 0 || req.LeaseID > 0) {
 			if ls, ok := rs.(leaseAndOpsService); ok {
 				item, err = ls.ExecuteOrForwardPutWithOptions(clientID, seqNum, req.Key, req.Value, req.ExpectedVersion, req.TTLMs, req.LeaseID)
@@ -746,6 +770,19 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 						writeForbidden(w, r, "txn_write", o.Key)
 						return nil, false
 					}
+					if o.Op == state.OpPut && o.LeaseID != 0 && !u.CanAdmin() {
+						if lo, ok := rs.(leaseOwnerService); ok {
+							info, found := lo.LeaseTTL(o.LeaseID)
+							if !found {
+								writeCodedError(w, http.StatusNotFound, "LEASE_NOT_FOUND", "lease not found")
+								return nil, false
+							}
+							if info.Owner != u.Username {
+								writeForbidden(w, r, "txn_attach_lease", o.Key)
+								return nil, false
+							}
+						}
+					}
 				}
 				val := o.Value
 				if o.ValueBase64 != "" {
@@ -886,7 +923,20 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			writeError(w, http.StatusNotImplemented, "leases unsupported")
 			return
 		}
-		info, err := ls.ExecuteOrForwardLeaseGrant(req.TTLMs)
+		u := auth.UserFromContext(r.Context())
+		owner := ""
+		if u != nil {
+			owner = u.Username
+		}
+		var (
+			info state.LeaseInfo
+			err  error
+		)
+		if lo, ok := rs.(leaseOwnerService); ok {
+			info, err = lo.ExecuteOrForwardLeaseGrantWithOwner(req.TTLMs, owner)
+		} else {
+			info, err = ls.ExecuteOrForwardLeaseGrant(req.TTLMs)
+		}
 		if err != nil {
 			writeDomainError(w, err)
 			return
@@ -899,7 +949,8 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
-		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanWriteAny() {
+		u := auth.UserFromContext(r.Context())
+		if u != nil && !u.CanWriteAny() {
 			writeForbidden(w, r, "lease_keepalive", r.URL.Path)
 			return
 		}
@@ -918,7 +969,19 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			writeError(w, http.StatusNotImplemented, "leases unsupported")
 			return
 		}
-		info, err := ls.ExecuteOrForwardLeaseKeepAlive(req.LeaseID)
+		caller := ""
+		if u != nil && !u.CanAdmin() {
+			caller = u.Username
+		}
+		var (
+			info state.LeaseInfo
+			err  error
+		)
+		if lo, ok := rs.(leaseOwnerService); ok {
+			info, err = lo.ExecuteOrForwardLeaseKeepAliveWithOwner(req.LeaseID, caller)
+		} else {
+			info, err = ls.ExecuteOrForwardLeaseKeepAlive(req.LeaseID)
+		}
 		if err != nil {
 			if errors.Is(err, state.ErrLeaseNotFound) {
 				writeCodedError(w, http.StatusNotFound, "LEASE_NOT_FOUND", err.Error())
@@ -935,7 +998,8 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
-		if u := auth.UserFromContext(r.Context()); u != nil && !u.CanWriteAny() {
+		u := auth.UserFromContext(r.Context())
+		if u != nil && !u.CanWriteAny() {
 			writeForbidden(w, r, "lease_revoke", r.URL.Path)
 			return
 		}
@@ -954,7 +1018,17 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			writeError(w, http.StatusNotImplemented, "leases unsupported")
 			return
 		}
-		if err := ls.ExecuteOrForwardLeaseRevoke(req.LeaseID); err != nil {
+		caller := ""
+		if u != nil && !u.CanAdmin() {
+			caller = u.Username
+		}
+		var err error
+		if lo, ok := rs.(leaseOwnerService); ok {
+			err = lo.ExecuteOrForwardLeaseRevokeWithOwner(req.LeaseID, caller)
+		} else {
+			err = ls.ExecuteOrForwardLeaseRevoke(req.LeaseID)
+		}
+		if err != nil {
 			if errors.Is(err, state.ErrLeaseNotFound) {
 				writeCodedError(w, http.StatusNotFound, "LEASE_NOT_FOUND", err.Error())
 				return

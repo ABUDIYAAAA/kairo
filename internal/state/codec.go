@@ -87,6 +87,10 @@ func AppendCommand(buf []byte, cmd *Command) []byte {
 		buf = binary.LittleEndian.AppendUint64(buf, cmd.LeaseID)
 		buf = binary.LittleEndian.AppendUint64(buf, uint64(cmd.TTLMs))
 		buf = binary.LittleEndian.AppendUint64(buf, uint64(cmd.ExpiresAt))
+		if cmd.Key != "" {
+			buf = binary.AppendUvarint(buf, uint64(len(cmd.Key)))
+			buf = append(buf, cmd.Key...)
+		}
 		return buf
 	}
 
@@ -268,6 +272,17 @@ func DecodeCommand(data []byte, out *Command) error {
 		out.LeaseID = binary.LittleEndian.Uint64(data[pos : pos+8])
 		out.TTLMs = int64(binary.LittleEndian.Uint64(data[pos+8 : pos+16]))
 		out.ExpiresAt = int64(binary.LittleEndian.Uint64(data[pos+16 : pos+24]))
+		pos += 24
+		if pos < len(data) {
+			ownerLen, n := binary.Uvarint(data[pos:])
+			if n <= 0 || pos+n+int(ownerLen) > len(data) {
+				return fmt.Errorf("%w: invalid lease owner length", ErrInvalidCommand)
+			}
+			pos += n
+			out.Key = string(data[pos : pos+int(ownerLen)])
+		} else {
+			out.Key = ""
+		}
 		return nil
 	}
 
@@ -548,6 +563,8 @@ func EncodeSnapshot(snap *SnapshotState) []byte {
 			buf = binary.LittleEndian.AppendUint64(buf, li.ID)
 			buf = binary.LittleEndian.AppendUint64(buf, uint64(li.TTLMs))
 			buf = binary.LittleEndian.AppendUint64(buf, uint64(li.ExpiresAt))
+			buf = binary.AppendUvarint(buf, uint64(len(li.Owner)))
+			buf = append(buf, li.Owner...)
 		}
 		buf = binary.AppendUvarint(buf, uint64(len(expEntries)))
 		for _, idx := range expEntries {
@@ -675,7 +692,14 @@ func DecodeSnapshot(data []byte) (*SnapshotState, error) {
 			ttlMs := int64(binary.LittleEndian.Uint64(data[pos+8 : pos+16]))
 			expAt := int64(binary.LittleEndian.Uint64(data[pos+16 : pos+24]))
 			pos += 24
-			leases = append(leases, LeaseInfo{ID: id, TTLMs: ttlMs, ExpiresAt: expAt})
+			ownerLen, n := binary.Uvarint(data[pos:])
+			if n <= 0 || pos+n+int(ownerLen) > len(data) {
+				return nil, fmt.Errorf("truncated binary snapshot lease owner")
+			}
+			pos += n
+			owner := string(data[pos : pos+int(ownerLen)])
+			pos += int(ownerLen)
+			leases = append(leases, LeaseInfo{ID: id, TTLMs: ttlMs, ExpiresAt: expAt, Owner: owner})
 		}
 
 		expCount, n := binary.Uvarint(data[pos:])

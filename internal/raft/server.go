@@ -1101,15 +1101,25 @@ func (s *RaftServer) PutFull(clientID string, seqNum uint64, key, value string, 
 	})
 }
 
-// GrantLease creates a new distributed lease with the specified TTL in milliseconds.
+// LeaseTTL returns the active LeaseInfo (including Owner) for leaseID if present locally.
+func (s *RaftServer) LeaseTTL(leaseID uint64) (state.LeaseInfo, bool) {
+	return s.kv.LeaseTTL(leaseID)
+}
+
+// GrantLease creates a new distributed lease with the specified TTL in milliseconds and optional owner.
 // Lease IDs are allocated deterministically inside KVStore upon Raft apply (LeaseID: 0).
-func (s *RaftServer) GrantLease(ttlMs int64) (state.LeaseInfo, error) {
+func (s *RaftServer) GrantLease(ttlMs int64, owner ...string) (state.LeaseInfo, error) {
 	if ttlMs <= 0 {
 		return state.LeaseInfo{}, fmt.Errorf("lease ttl_ms must be > 0")
+	}
+	var ownerName string
+	if len(owner) > 0 {
+		ownerName = owner[0]
 	}
 	expiresAt := time.Now().UnixMilli() + ttlMs
 	item, err := s.Propose(state.Command{
 		Op:        state.OpLeaseGrant,
+		Key:       ownerName,
 		LeaseID:   0,
 		TTLMs:     ttlMs,
 		ExpiresAt: expiresAt,
@@ -1117,34 +1127,64 @@ func (s *RaftServer) GrantLease(ttlMs int64) (state.LeaseInfo, error) {
 	if err != nil {
 		return state.LeaseInfo{}, err
 	}
-	return state.LeaseInfo{ID: item.LeaseID, TTLMs: ttlMs, ExpiresAt: item.ExpiresAt}, nil
+	return state.LeaseInfo{ID: item.LeaseID, TTLMs: ttlMs, ExpiresAt: item.ExpiresAt, Owner: ownerName}, nil
 }
 
 // KeepAliveLease refreshes an active distributed lease's expiration timestamp.
-func (s *RaftServer) KeepAliveLease(leaseID uint64) (state.LeaseInfo, error) {
+// If callerOwner is non-empty, enforces that callerOwner owns the lease.
+func (s *RaftServer) KeepAliveLease(leaseID uint64, callerOwner ...string) (state.LeaseInfo, error) {
 	info, ok := s.kv.LeaseTTL(leaseID)
 	if !ok {
 		return state.LeaseInfo{}, state.ErrLeaseNotFound
 	}
+	var caller string
+	if len(callerOwner) > 0 {
+		caller = callerOwner[0]
+	}
+	if caller != "" && info.Owner != caller {
+		return state.LeaseInfo{}, state.ErrLeaseForbidden
+	}
 	newExpiresAt := time.Now().UnixMilli() + info.TTLMs
 	item, err := s.Propose(state.Command{
 		Op:        state.OpLeaseKeepAlive,
+		Key:       caller,
 		LeaseID:   leaseID,
 		ExpiresAt: newExpiresAt,
 	})
 	if err != nil {
 		return state.LeaseInfo{}, err
 	}
-	return state.LeaseInfo{ID: item.LeaseID, TTLMs: info.TTLMs, ExpiresAt: item.ExpiresAt}, nil
+	return state.LeaseInfo{ID: item.LeaseID, TTLMs: info.TTLMs, ExpiresAt: item.ExpiresAt, Owner: info.Owner}, nil
 }
 
 // RevokeLease revokes a distributed lease and deterministically deletes all attached keys.
-func (s *RaftServer) RevokeLease(leaseID uint64) error {
+// If callerOwner is non-empty, enforces that callerOwner owns the lease.
+func (s *RaftServer) RevokeLease(leaseID uint64, callerOwner ...string) error {
+	var caller string
+	if len(callerOwner) > 0 {
+		caller = callerOwner[0]
+	}
 	_, err := s.Propose(state.Command{
 		Op:      state.OpLeaseRevoke,
+		Key:     caller,
 		LeaseID: leaseID,
 	})
 	return err
+}
+
+// ExecuteOrForwardLeaseGrantWithOwner creates a lease owned by owner (forwarded to leader if follower).
+func (s *RaftServer) ExecuteOrForwardLeaseGrantWithOwner(ttlMs int64, owner string) (state.LeaseInfo, error) {
+	return s.router.ExecuteOrForwardLeaseGrantWithOwner(ttlMs, owner)
+}
+
+// ExecuteOrForwardLeaseKeepAliveWithOwner refreshes a lease verifying callerOwner (empty = admin).
+func (s *RaftServer) ExecuteOrForwardLeaseKeepAliveWithOwner(leaseID uint64, callerOwner string) (state.LeaseInfo, error) {
+	return s.router.ExecuteOrForwardLeaseKeepAliveWithOwner(leaseID, callerOwner)
+}
+
+// ExecuteOrForwardLeaseRevokeWithOwner revokes a lease verifying callerOwner (empty = admin).
+func (s *RaftServer) ExecuteOrForwardLeaseRevokeWithOwner(leaseID uint64, callerOwner string) error {
+	return s.router.ExecuteOrForwardLeaseRevokeWithOwner(leaseID, callerOwner)
 }
 
 // TransferLeader initiates a graceful Raft §3.10 MsgTimeoutNow leadership transfer to targetID

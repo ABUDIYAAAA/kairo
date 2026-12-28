@@ -48,6 +48,8 @@ func encodeForwardError(err error) transport.ForwardErrorCode {
 		return transport.FwdErrLearnerNotCaughtUp
 	case errors.Is(err, state.ErrLeaseNotFound):
 		return transport.FwdErrLeaseNotFound
+	case errors.Is(err, state.ErrLeaseForbidden):
+		return transport.FwdErrLeaseForbidden
 	default:
 		return transport.FwdErrUnknown
 	}
@@ -82,6 +84,8 @@ func decodeForwardError(code transport.ForwardErrorCode, msg string) error {
 		return ErrLearnerNotCaughtUp
 	case transport.FwdErrLeaseNotFound:
 		return state.ErrLeaseNotFound
+	case transport.FwdErrLeaseForbidden:
+		return state.ErrLeaseForbidden
 	default:
 		if msg == "" {
 			return errors.New("forwarded operation failed")
@@ -130,7 +134,7 @@ func (r *ClientRouter) HandleClientForward(args *transport.ClientForwardArgs, re
 		return nil
 
 	case "LEASE_GRANT":
-		info, err := s.GrantLease(args.TTLMs)
+		info, err := s.GrantLease(args.TTLMs, args.Key)
 		if err != nil {
 			setReplyError(reply, err)
 			return nil
@@ -140,7 +144,7 @@ func (r *ClientRouter) HandleClientForward(args *transport.ClientForwardArgs, re
 		return nil
 
 	case "LEASE_KEEPALIVE":
-		info, err := s.KeepAliveLease(args.LeaseID)
+		info, err := s.KeepAliveLease(args.LeaseID, args.Key)
 		if err != nil {
 			setReplyError(reply, err)
 			return nil
@@ -150,7 +154,7 @@ func (r *ClientRouter) HandleClientForward(args *transport.ClientForwardArgs, re
 		return nil
 
 	case "LEASE_REVOKE":
-		if err := s.RevokeLease(args.LeaseID); err != nil {
+		if err := s.RevokeLease(args.LeaseID, args.Key); err != nil {
 			setReplyError(reply, err)
 			return nil
 		}
@@ -425,12 +429,17 @@ func (r *ClientRouter) ExecuteOrForwardTxn(clientID string, seqNum uint64, txn *
 }
 
 func (r *ClientRouter) ExecuteOrForwardLeaseGrant(ttlMs int64) (state.LeaseInfo, error) {
+	return r.ExecuteOrForwardLeaseGrantWithOwner(ttlMs, "")
+}
+
+func (r *ClientRouter) ExecuteOrForwardLeaseGrantWithOwner(ttlMs int64, owner string) (state.LeaseInfo, error) {
 	s := r.server
 	if s.Role() == state.Leader {
-		return s.GrantLease(ttlMs)
+		return s.GrantLease(ttlMs, owner)
 	}
 	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
 		Op:    "LEASE_GRANT",
+		Key:   owner,
 		TTLMs: ttlMs,
 	})
 	if err != nil {
@@ -439,16 +448,21 @@ func (r *ClientRouter) ExecuteOrForwardLeaseGrant(ttlMs int64) (state.LeaseInfo,
 	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
 		return state.LeaseInfo{}, decodeForwardError(reply.ErrorCode, reply.Error)
 	}
-	return state.LeaseInfo{ID: reply.Item.LeaseID, TTLMs: ttlMs, ExpiresAt: reply.Item.ExpiresAt}, nil
+	return state.LeaseInfo{ID: reply.Item.LeaseID, TTLMs: ttlMs, ExpiresAt: reply.Item.ExpiresAt, Owner: owner}, nil
 }
 
 func (r *ClientRouter) ExecuteOrForwardLeaseKeepAlive(leaseID uint64) (state.LeaseInfo, error) {
+	return r.ExecuteOrForwardLeaseKeepAliveWithOwner(leaseID, "")
+}
+
+func (r *ClientRouter) ExecuteOrForwardLeaseKeepAliveWithOwner(leaseID uint64, callerOwner string) (state.LeaseInfo, error) {
 	s := r.server
 	if s.Role() == state.Leader {
-		return s.KeepAliveLease(leaseID)
+		return s.KeepAliveLease(leaseID, callerOwner)
 	}
 	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
 		Op:      "LEASE_KEEPALIVE",
+		Key:     callerOwner,
 		LeaseID: leaseID,
 	})
 	if err != nil {
@@ -457,16 +471,21 @@ func (r *ClientRouter) ExecuteOrForwardLeaseKeepAlive(leaseID uint64) (state.Lea
 	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
 		return state.LeaseInfo{}, decodeForwardError(reply.ErrorCode, reply.Error)
 	}
-	return state.LeaseInfo{ID: reply.Item.LeaseID, ExpiresAt: reply.Item.ExpiresAt}, nil
+	return state.LeaseInfo{ID: reply.Item.LeaseID, ExpiresAt: reply.Item.ExpiresAt, Owner: callerOwner}, nil
 }
 
 func (r *ClientRouter) ExecuteOrForwardLeaseRevoke(leaseID uint64) error {
+	return r.ExecuteOrForwardLeaseRevokeWithOwner(leaseID, "")
+}
+
+func (r *ClientRouter) ExecuteOrForwardLeaseRevokeWithOwner(leaseID uint64, callerOwner string) error {
 	s := r.server
 	if s.Role() == state.Leader {
-		return s.RevokeLease(leaseID)
+		return s.RevokeLease(leaseID, callerOwner)
 	}
 	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
 		Op:      "LEASE_REVOKE",
+		Key:     callerOwner,
 		LeaseID: leaseID,
 	})
 	if err != nil {

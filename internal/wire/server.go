@@ -66,6 +66,10 @@ type txnBackend interface {
 	ExecuteOrForwardTxn(clientID string, seqNum uint64, txn *state.TxnCommand) (state.TxnResult, error)
 }
 
+type leaseLookupBackend interface {
+	LeaseTTL(leaseID uint64) (state.LeaseInfo, bool)
+}
+
 // KVBackend defines the narrow seam required by the binary TCP wire server.
 // Decouples wire framing and connection multiplexing from the full RaftServer surface.
 type KVBackend interface {
@@ -803,7 +807,7 @@ func (s *Server) dispatch(principal *auth.User, opCode byte, data []byte) (byte,
 		if err != nil {
 			return StatusError, []byte(err.Error())
 		}
-		txnCmd, rbacErr := wireTxnToState(req, principal)
+		txnCmd, rbacErr := wireTxnToState(req, principal, s.rs)
 		if rbacErr != nil {
 			if errors.Is(rbacErr, errWireForbidden) {
 				return StatusUnauthorized, []byte(rbacErr.Error())
@@ -943,7 +947,7 @@ func (s *Server) tryTrackConn(c net.Conn) bool {
 
 var errWireForbidden = errors.New("forbidden")
 
-func wireTxnToState(req TxnReq, principal *auth.User) (*state.TxnCommand, error) {
+func wireTxnToState(req TxnReq, principal *auth.User, rs KVBackend) (*state.TxnCommand, error) {
 	cmps := make([]state.TxnCompare, len(req.If))
 	for i, c := range req.If {
 		if !principal.CanRead(c.Key) {
@@ -1006,6 +1010,14 @@ func wireTxnToState(req TxnReq, principal *auth.User) (*state.TxnCommand, error)
 			case TxnOpPut:
 				if !principal.CanWrite(o.Key) {
 					return nil, fmt.Errorf("%w: write not permitted for key %s", errWireForbidden, o.Key)
+				}
+				if o.LeaseID != 0 && !principal.CanAdmin() {
+					if lb, ok := rs.(leaseLookupBackend); ok {
+						info, found := lb.LeaseTTL(o.LeaseID)
+						if !found || info.Owner != principal.Username {
+							return nil, fmt.Errorf("%w: lease %d not owned by %s", errWireForbidden, o.LeaseID, principal.Username)
+						}
+					}
 				}
 				opType = state.OpPut
 			case TxnOpDelete:

@@ -32,6 +32,9 @@ var (
 
 	// ErrLeaseNotFound indicates the referenced distributed lease does not exist or has expired.
 	ErrLeaseNotFound = errors.New("lease not found")
+
+	// ErrLeaseForbidden indicates the caller does not own the referenced distributed lease.
+	ErrLeaseForbidden = errors.New("lease owned by another user")
 )
 
 const (
@@ -109,6 +112,7 @@ type LeaseInfo struct {
 	ID        uint64 `json:"lease_id"`
 	TTLMs     int64  `json:"ttl_ms"`
 	ExpiresAt int64  `json:"expires_at"`
+	Owner     string `json:"owner,omitempty"`
 }
 
 type leaseRecord struct {
@@ -788,7 +792,7 @@ func (s *KVStore) PutFull(clientID string, seqNum uint64, key, value string, exp
 
 // GrantLease deterministically registers a distributed lease in the state machine.
 // When id == 0, allocates the next Raft-replicated monotonic lease ID from s.nextLeaseID.
-func (s *KVStore) GrantLease(id uint64, ttlMs, expiresAt int64) (LeaseInfo, error) {
+func (s *KVStore) GrantLease(id uint64, ttlMs, expiresAt int64, owner ...string) (LeaseInfo, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -799,7 +803,12 @@ func (s *KVStore) GrantLease(id uint64, ttlMs, expiresAt int64) (LeaseInfo, erro
 		s.nextLeaseID = id
 	}
 
-	info := LeaseInfo{ID: id, TTLMs: ttlMs, ExpiresAt: expiresAt}
+	var ownerName string
+	if len(owner) > 0 {
+		ownerName = owner[0]
+	}
+
+	info := LeaseInfo{ID: id, TTLMs: ttlMs, ExpiresAt: expiresAt, Owner: ownerName}
 	s.leases[id] = &leaseRecord{
 		info: info,
 		keys: make(map[string]struct{}),
@@ -808,7 +817,8 @@ func (s *KVStore) GrantLease(id uint64, ttlMs, expiresAt int64) (LeaseInfo, erro
 }
 
 // KeepAliveLease refreshes an active lease's expiration timestamp.
-func (s *KVStore) KeepAliveLease(id uint64, newExpiresAt int64) (LeaseInfo, error) {
+// If callerOwner is non-empty, verifies the caller owns the lease (returns ErrLeaseForbidden otherwise).
+func (s *KVStore) KeepAliveLease(id uint64, newExpiresAt int64, callerOwner ...string) (LeaseInfo, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -816,18 +826,25 @@ func (s *KVStore) KeepAliveLease(id uint64, newExpiresAt int64) (LeaseInfo, erro
 	if !ok {
 		return LeaseInfo{}, ErrLeaseNotFound
 	}
+	if len(callerOwner) > 0 && callerOwner[0] != "" && lr.info.Owner != callerOwner[0] {
+		return LeaseInfo{}, ErrLeaseForbidden
+	}
 	lr.info.ExpiresAt = newExpiresAt
 	return lr.info, nil
 }
 
 // RevokeLease removes a lease and deterministically deletes all attached keys in sorted order.
-func (s *KVStore) RevokeLease(id uint64) (int, error) {
+// If callerOwner is non-empty, verifies the caller owns the lease (returns ErrLeaseForbidden otherwise).
+func (s *KVStore) RevokeLease(id uint64, callerOwner ...string) (int, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
 	lr, ok := s.leases[id]
 	if !ok {
 		return 0, ErrLeaseNotFound
+	}
+	if len(callerOwner) > 0 && callerOwner[0] != "" && lr.info.Owner != callerOwner[0] {
+		return 0, ErrLeaseForbidden
 	}
 	delete(s.leases, id)
 
@@ -1182,15 +1199,15 @@ func (s *KVStore) ApplyFull(cmdBytes []byte) (Item, []Item, *TxnResult, string, 
 		return Item{}, nil, &res, cmd.ClientID, cmd.SequenceNum, nil
 
 	case OpLeaseGrant:
-		info, err := s.GrantLease(cmd.LeaseID, cmd.TTLMs, cmd.ExpiresAt)
+		info, err := s.GrantLease(cmd.LeaseID, cmd.TTLMs, cmd.ExpiresAt, cmd.Key)
 		return Item{LeaseID: info.ID, ExpiresAt: info.ExpiresAt, ModRevision: s.revision.Load()}, nil, nil, cmd.ClientID, cmd.SequenceNum, err
 
 	case OpLeaseKeepAlive:
-		info, err := s.KeepAliveLease(cmd.LeaseID, cmd.ExpiresAt)
+		info, err := s.KeepAliveLease(cmd.LeaseID, cmd.ExpiresAt, cmd.Key)
 		return Item{LeaseID: info.ID, ExpiresAt: info.ExpiresAt, ModRevision: s.revision.Load()}, nil, nil, cmd.ClientID, cmd.SequenceNum, err
 
 	case OpLeaseRevoke:
-		_, err := s.RevokeLease(cmd.LeaseID)
+		_, err := s.RevokeLease(cmd.LeaseID, cmd.Key)
 		return Item{LeaseID: cmd.LeaseID, ModRevision: s.revision.Load()}, nil, nil, cmd.ClientID, cmd.SequenceNum, err
 
 	case OpExpireKeys:

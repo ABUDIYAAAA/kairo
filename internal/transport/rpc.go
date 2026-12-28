@@ -89,6 +89,7 @@ const (
 	FwdErrNodeNotFound       ForwardErrorCode = 10
 	FwdErrLearnerNotCaughtUp ForwardErrorCode = 11
 	FwdErrLeaseNotFound      ForwardErrorCode = 12
+	FwdErrLeaseForbidden     ForwardErrorCode = 13
 )
 
 // ClientForwardReply contains the leader's response to a forwarded client operation.

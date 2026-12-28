@@ -474,3 +474,95 @@ func TestWireProxyRevocationKickAndNoPoolPoisoning(t *testing.T) {
 		t.Fatalf("alice's live KRP1 session was disrupted after bogus handshakes / eve rotation: (%+v, %v)", got, err)
 	}
 }
+
+
+func TestCrossTenantLeaseHijackingPrevented(t *testing.T) {
+	srv, err := raft.NewRaftServer(raft.ServerConfig{
+		ID:         1,
+		Addr:       freeTCPAddr(t),
+		ClientAddr: freeTCPAddr(t),
+		Storage:    storage.NewMemoryStorage(),
+	})
+	if err != nil {
+		t.Fatalf("NewRaftServer failed: %v", err)
+	}
+	defer srv.Stop()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && srv.Role() != state.Leader {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if srv.Role() != state.Leader {
+		t.Fatal("failed to elect single-node leader")
+	}
+
+	mgr := auth.NewStaticManager("admin", "secret")
+	if err := mgr.UpsertUser("tenant-a", "pw-a", auth.RoleReadWrite, []string{"tenant-a/"}); err != nil {
+		t.Fatalf("UpsertUser tenant-a: %v", err)
+	}
+	if err := mgr.UpsertUser("tenant-b", "pw-b", auth.RoleReadWrite, []string{"tenant-b/"}); err != nil {
+		t.Fatalf("UpsertUser tenant-b: %v", err)
+	}
+
+	ts := httptest.NewServer(api.NewHandler(srv, mgr))
+	defer ts.Close()
+
+	doPost := func(user, pass, path string, body any) *http.Response {
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+path, bytes.NewReader(b))
+		req.SetBasicAuth(user, pass)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s failed: %v", path, err)
+		}
+		return resp
+	}
+
+	// 1. Tenant B grants a lease and attaches a lock key.
+	rGrant := doPost("tenant-b", "pw-b", "/lease/grant", map[string]any{"ttl_ms": 10000})
+	var leaseB state.LeaseInfo
+	_ = json.NewDecoder(rGrant.Body).Decode(&leaseB)
+	rGrant.Body.Close()
+	if rGrant.StatusCode != http.StatusOK || leaseB.ID == 0 || leaseB.Owner != "tenant-b" {
+		t.Fatalf("tenant-b grant failed: status=%d info=%+v", rGrant.StatusCode, leaseB)
+	}
+
+	rPutB := doPost("tenant-b", "pw-b", "/put", map[string]any{
+		"key": "tenant-b/lock", "value": "owner-b", "lease_id": leaseB.ID,
+	})
+	rPutB.Body.Close()
+	if rPutB.StatusCode != http.StatusOK {
+		t.Fatalf("tenant-b put with own lease failed: status=%d", rPutB.StatusCode)
+	}
+
+	// 2. Tenant A attempts to keepalive, revoke, attach via /put, or attach via /txn to Tenant B's lease -> ALL MUST 403!
+	for _, tc := range []struct {
+		name string
+		path string
+		body any
+	}{
+		{"keepalive", "/lease/keepalive", map[string]any{"lease_id": leaseB.ID}},
+		{"revoke", "/lease/revoke", map[string]any{"lease_id": leaseB.ID}},
+		{"put_attach", "/put", map[string]any{"key": "tenant-a/hijack", "value": "x", "lease_id": leaseB.ID}},
+		{"txn_attach", "/txn", map[string]any{
+			"then": []map[string]any{{"op": "PUT", "key": "tenant-a/hijack", "value": "x", "lease_id": leaseB.ID}},
+		}},
+	} {
+		resp := doPost("tenant-a", "pw-a", tc.path, tc.body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("cross-tenant %s: expected 403 Forbidden, got %d", tc.name, resp.StatusCode)
+		}
+	}
+
+	// 3. Tenant B's lock key must still exist and admin can revoke any lease.
+	if got, err := srv.Get("tenant-b/lock"); err != nil || got.Value != "owner-b" {
+		t.Fatalf("tenant-b/lock was unexpectedly modified/deleted: (%+v, %v)", got, err)
+	}
+	rAdminRevoke := doPost("admin", "secret", "/lease/revoke", map[string]any{"lease_id": leaseB.ID})
+	rAdminRevoke.Body.Close()
+	if rAdminRevoke.StatusCode != http.StatusOK {
+		t.Fatalf("expected admin to revoke tenant-b's lease, got %d", rAdminRevoke.StatusCode)
+	}
+}
