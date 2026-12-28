@@ -62,6 +62,10 @@ type rangeBackend interface {
 	ExecuteOrForwardLinearizableRange(opts state.RangeOptions) (state.RangeResult, error)
 }
 
+type txnBackend interface {
+	ExecuteOrForwardTxn(clientID string, seqNum uint64, txn *state.TxnCommand) (state.TxnResult, error)
+}
+
 // KVBackend defines the narrow seam required by the binary TCP wire server.
 // Decouples wire framing and connection multiplexing from the full RaftServer surface.
 type KVBackend interface {
@@ -295,6 +299,7 @@ func (s *Server) serveConn(c net.Conn) {
 		watchesMu.Unlock()
 	}
 
+readLoop:
 	for {
 		reqID, opCode, payload, nextScratch, err := ReadFrameInto(br, scratch)
 		scratch = nextScratch
@@ -407,7 +412,7 @@ func (s *Server) serveConn(c net.Conn) {
 		select {
 		case sem <- struct{}{}:
 		case <-connDone:
-			break
+			break readLoop
 		}
 		handlerWG.Add(1)
 		go func(id uint64, op byte, data []byte) {
@@ -769,6 +774,52 @@ func (s *Server) dispatch(principal *auth.User, opCode byte, data []byte) (byte,
 			NextCursor:  res.NextCursor,
 		})
 
+	case OpTxn:
+		tb, ok := s.rs.(txnBackend)
+		if !ok {
+			return StatusError, []byte("transactions not supported by backend")
+		}
+		req, err := DecodeTxnReq(data)
+		if err != nil {
+			return StatusError, []byte(err.Error())
+		}
+		txnCmd, rbacErr := wireTxnToState(req, principal)
+		if rbacErr != nil {
+			if errors.Is(rbacErr, errWireForbidden) {
+				return StatusUnauthorized, []byte(rbacErr.Error())
+			}
+			return StatusError, []byte(rbacErr.Error())
+		}
+		res, txnErr := tb.ExecuteOrForwardTxn(req.ClientID, req.SeqNum, txnCmd)
+		if txnErr != nil {
+			return s.encodeItemOrErr(state.Item{}, txnErr)
+		}
+		out := TxnResp{
+			Succeeded: res.Succeeded,
+			Revision:  res.Revision,
+			Results:   make([]WireTxnOpResp, len(res.Results)),
+		}
+		for i, r := range res.Results {
+			var opCode byte
+			switch r.Op {
+			case state.OpGet:
+				opCode = TxnOpGet
+			case state.OpPut:
+				opCode = TxnOpPut
+			case state.OpDelete:
+				opCode = TxnOpDelete
+			}
+			out.Results[i] = WireTxnOpResp{
+				Op:          opCode,
+				Key:         r.Key,
+				Found:       r.Found,
+				Value:       r.Item.Value,
+				Version:     r.Item.Version,
+				ModRevision: r.Item.ModRevision,
+			}
+		}
+		return StatusOK, EncodeTxnResp(out)
+
 	case OpBatch:
 		reqs, err := DecodeBatchReq(data)
 		if err != nil {
@@ -868,6 +919,104 @@ func (s *Server) tryTrackConn(c net.Conn) bool {
 	}
 	s.conns[c] = struct{}{}
 	return true
+}
+
+var errWireForbidden = errors.New("forbidden")
+
+func wireTxnToState(req TxnReq, principal *auth.User) (*state.TxnCommand, error) {
+	cmps := make([]state.TxnCompare, len(req.If))
+	for i, c := range req.If {
+		if !principal.CanRead(c.Key) {
+			return nil, fmt.Errorf("%w: read not permitted for key %s", errWireForbidden, c.Key)
+		}
+		var target state.TxnCompareTarget
+		switch c.Target {
+		case TxnTargetVersion:
+			target = state.CompareVersion
+		case TxnTargetModRevision:
+			target = state.CompareModRevision
+		case TxnTargetValue:
+			target = state.CompareValue
+		case TxnTargetExists:
+			target = state.CompareExists
+		case TxnTargetLease:
+			target = state.CompareLease
+		default:
+			return nil, fmt.Errorf("invalid txn compare target %d", c.Target)
+		}
+		var op state.TxnCompareOp
+		switch c.Op {
+		case TxnCmpEq:
+			op = state.CompareEq
+		case TxnCmpNe:
+			op = state.CompareNe
+		case TxnCmpLt:
+			op = state.CompareLt
+		case TxnCmpLe:
+			op = state.CompareLe
+		case TxnCmpGt:
+			op = state.CompareGt
+		case TxnCmpGe:
+			op = state.CompareGe
+		default:
+			return nil, fmt.Errorf("invalid txn compare op %d", c.Op)
+		}
+		cmps[i] = state.TxnCompare{
+			Key:         c.Key,
+			Target:      target,
+			Op:          op,
+			Version:     c.Version,
+			ModRevision: c.ModRevision,
+			Value:       c.Value,
+			Exists:      c.Exists,
+			LeaseID:     c.LeaseID,
+		}
+	}
+
+	convertOps := func(in []WireTxnOp) ([]state.TxnOp, error) {
+		out := make([]state.TxnOp, len(in))
+		for i, o := range in {
+			var opType state.OpType
+			switch o.Op {
+			case TxnOpGet:
+				if !principal.CanRead(o.Key) {
+					return nil, fmt.Errorf("%w: read not permitted for key %s", errWireForbidden, o.Key)
+				}
+				opType = state.OpGet
+			case TxnOpPut:
+				if !principal.CanWrite(o.Key) {
+					return nil, fmt.Errorf("%w: write not permitted for key %s", errWireForbidden, o.Key)
+				}
+				opType = state.OpPut
+			case TxnOpDelete:
+				if !principal.CanWrite(o.Key) {
+					return nil, fmt.Errorf("%w: delete not permitted for key %s", errWireForbidden, o.Key)
+				}
+				opType = state.OpDelete
+			default:
+				return nil, fmt.Errorf("invalid txn op %d", o.Op)
+			}
+			out[i] = state.TxnOp{
+				Op:              opType,
+				Key:             o.Key,
+				Value:           o.Value,
+				ExpectedVersion: o.ExpectedVersion,
+				TTLMs:           o.TTLMs,
+				LeaseID:         o.LeaseID,
+			}
+		}
+		return out, nil
+	}
+
+	thenOps, err := convertOps(req.Then)
+	if err != nil {
+		return nil, err
+	}
+	elseOps, err := convertOps(req.Else)
+	if err != nil {
+		return nil, err
+	}
+	return &state.TxnCommand{If: cmps, Then: thenOps, Else: elseOps}, nil
 }
 
 func (s *Server) trackConn(c net.Conn, add bool) {

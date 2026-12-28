@@ -11,6 +11,7 @@ import (
 type proposalResult struct {
 	item       state.Item
 	batchItems []state.Item
+	txnResult  *state.TxnResult
 	err        error
 }
 
@@ -48,6 +49,7 @@ type appliedNotif struct {
 	isConf     bool
 	item       state.Item
 	batchItems []state.Item
+	txnResult  *state.TxnResult
 	err        error
 }
 
@@ -182,7 +184,7 @@ func (t *proposalTracker) resolveApplied(notifs []appliedNotif) {
 							}
 						}
 					}
-					prop.ch <- proposalResult{item: notif.item, batchItems: notif.batchItems, err: notif.err}
+					prop.ch <- proposalResult{item: notif.item, batchItems: notif.batchItems, txnResult: notif.txnResult, err: notif.err}
 				}
 			}
 			continue
@@ -211,7 +213,7 @@ func (t *proposalTracker) resolveApplied(notifs []appliedNotif) {
 					}
 				}
 			}
-			prop.ch <- proposalResult{item: notif.item, batchItems: notif.batchItems, err: notif.err}
+			prop.ch <- proposalResult{item: notif.item, batchItems: notif.batchItems, txnResult: notif.txnResult, err: notif.err}
 		}
 	}
 	t.mu.Unlock()

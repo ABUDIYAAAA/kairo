@@ -28,6 +28,9 @@ import {
   type RangeOptions,
   type RangeResult,
   type RequestOptions,
+  type TxnCompare,
+  type TxnOp,
+  type TxnResult,
   type UpdateOptions,
   type WatchOptions,
   type WireKeyValue,
@@ -41,6 +44,7 @@ import {
   decodeItemResp,
   decodeRangeResp,
   decodeScanResp,
+  decodeTxnResp,
   encodeBatchReq,
   encodeDeleteReq,
   encodeGetReq,
@@ -48,6 +52,7 @@ import {
   encodePutReq,
   encodeRangeReq,
   encodeScanReq,
+  encodeTxnReq,
   NotBinaryServerError,
   OP_BATCH,
   OP_DELETE,
@@ -55,6 +60,7 @@ import {
   OP_PUT,
   OP_RANGE,
   OP_SCAN_PREFIX,
+  OP_TXN,
   STATUS_NOT_FOUND,
   STATUS_OK,
 } from './wire.js';
@@ -892,5 +898,139 @@ export class KairoClient implements Disposable {
       `kairo: put failed with status ${res.status}: ${extractErrorMessage(res.bodyText)}`,
       { statusCode: res.status },
     );
+  }
+
+  /**
+   * Starts a fluent atomic multi-key If / Then / Else transaction builder.
+   */
+  txn(): TxnBuilder {
+    return new TxnBuilder(this);
+  }
+
+  /** @internal */
+  async executeTxn(
+    cmps: TxnCompare[],
+    thenOps: TxnOp[],
+    elseOps: TxnOp[],
+    options?: RequestOptions,
+  ): Promise<TxnResult> {
+    const seqNum = this.nextWriteSeq();
+
+    if (this.binaryTransport?.isAvailable()) {
+      try {
+        const res = await this.binaryTransport.do(
+          OP_TXN,
+          encodeTxnReq(cmps, thenOps, elseOps, this.clientId, seqNum),
+          options,
+        );
+        if (res.status === STATUS_OK) {
+          return decodeTxnResp(res.payload);
+        }
+        throw decodeBinaryStatusError('', res.status, res.payload);
+      } catch (err) {
+        if (!(err instanceof NotBinaryServerError)) {
+          throw err;
+        }
+      }
+    }
+
+    const toWireOp = (o: TxnOp): Record<string, unknown> => {
+      const m: Record<string, unknown> = { op: o.op, key: o.key };
+      if (o.value !== undefined) m.value = o.value;
+      if (o.expectedVersion !== undefined) m.expected_version = Number(o.expectedVersion);
+      if (o.ttlMs !== undefined && o.ttlMs > 0) m.ttl_ms = o.ttlMs;
+      if (o.leaseId !== undefined) m.lease_id = Number(o.leaseId);
+      return m;
+    };
+    const toWireCmp = (c: TxnCompare): Record<string, unknown> => {
+      const m: Record<string, unknown> = { key: c.key, target: c.target, op: c.op };
+      if (c.version !== undefined) m.version = Number(c.version);
+      if (c.modRevision !== undefined) m.mod_revision = Number(c.modRevision);
+      if (c.value !== undefined) m.value = c.value;
+      if (c.exists !== undefined) m.exists = c.exists;
+      if (c.leaseId !== undefined) m.lease_id = Number(c.leaseId);
+      return m;
+    };
+
+    const res = await this.transport.request(
+      'POST',
+      '/txn',
+      JSON.stringify({
+        if: cmps.map(toWireCmp),
+        then: thenOps.map(toWireOp),
+        else: elseOps.map(toWireOp),
+      }),
+      options,
+      {
+        'X-Kairo-Client-Id': this.clientId,
+        'X-Kairo-Seq-Num': seqNum.toString(),
+      },
+    );
+    if (res.status === 200) {
+      const raw = JSON.parse(res.bodyText) as {
+        succeeded: boolean;
+        revision: number;
+        results: Array<{
+          op: 'GET' | 'PUT' | 'DELETE';
+          key: string;
+          found: boolean;
+          value?: string;
+          version?: number;
+          mod_revision?: number;
+        }>;
+      };
+      return {
+        succeeded: raw.succeeded,
+        revision: BigInt(raw.revision ?? 0),
+        results: (raw.results ?? []).map((r) => ({
+          op: r.op,
+          key: r.key,
+          found: r.found,
+          value: r.value,
+          version: BigInt(r.version ?? 0),
+          modRevision: BigInt(r.mod_revision ?? 0),
+        })),
+      };
+    }
+    if (res.status === 409) {
+      throw new VersionMismatchError('txn');
+    }
+    if (res.status === 507) {
+      throw new MemoryLimitExceededError();
+    }
+    throw new KairoError(
+      `kairo: txn failed with status ${res.status}: ${extractErrorMessage(res.bodyText)}`,
+      { statusCode: res.status },
+    );
+  }
+}
+
+/**
+ * Fluent builder for atomic multi-key If / Then / Else transactions.
+ */
+export class TxnBuilder {
+  private readonly cmps: TxnCompare[] = [];
+  private readonly thenOps: TxnOp[] = [];
+  private readonly elseOps: TxnOp[] = [];
+
+  constructor(private readonly client: KairoClient) {}
+
+  if(...predicates: TxnCompare[]): this {
+    this.cmps.push(...predicates);
+    return this;
+  }
+
+  then(...ops: TxnOp[]): this {
+    this.thenOps.push(...ops);
+    return this;
+  }
+
+  else(...ops: TxnOp[]): this {
+    this.elseOps.push(...ops);
+    return this;
+  }
+
+  commit(options?: RequestOptions): Promise<TxnResult> {
+    return this.client.executeTxn(this.cmps, this.thenOps, this.elseOps, options);
   }
 }

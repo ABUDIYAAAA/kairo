@@ -180,6 +180,7 @@ func (s *Server) serveConn(c net.Conn) {
 	}()
 
 	var handlerWG sync.WaitGroup
+readLoop:
 	for {
 		msgType, reqID, payload, err := readFrame(br)
 		if err != nil {
@@ -189,7 +190,7 @@ func (s *Server) serveConn(c net.Conn) {
 		select {
 		case sem <- struct{}{}:
 		case <-connDone:
-			break
+			break readLoop
 		}
 
 		handlerWG.Add(1)

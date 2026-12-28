@@ -17,6 +17,7 @@ const (
 	cmdOpLeaseGrant     byte = 5
 	cmdOpLeaseKeepAlive byte = 6
 	cmdOpLeaseRevoke    byte = 7
+	cmdOpTxn            byte = 8
 
 	cmdFlagClientID        byte = 1 << 4
 	cmdFlagExpectedVersion byte = 1 << 5
@@ -42,6 +43,8 @@ func AppendCommand(buf []byte, cmd *Command) []byte {
 		opByte = cmdOpLeaseKeepAlive
 	case OpLeaseRevoke:
 		opByte = cmdOpLeaseRevoke
+	case OpTxn:
+		opByte = cmdOpTxn
 	}
 	if cmd.ClientID != "" {
 		opByte |= cmdFlagClientID
@@ -69,6 +72,18 @@ func AppendCommand(buf []byte, cmd *Command) []byte {
 		buf = binary.LittleEndian.AppendUint64(buf, cmd.LeaseID)
 		buf = binary.LittleEndian.AppendUint64(buf, uint64(cmd.TTLMs))
 		buf = binary.LittleEndian.AppendUint64(buf, uint64(cmd.ExpiresAt))
+		return buf
+	}
+
+	if cmd.Op == OpTxn {
+		if cmd.ClientID != "" {
+			buf = binary.AppendUvarint(buf, uint64(len(cmd.ClientID)))
+			buf = append(buf, cmd.ClientID...)
+		}
+		if cmd.SequenceNum != 0 {
+			buf = binary.LittleEndian.AppendUint64(buf, cmd.SequenceNum)
+		}
+		buf = appendTxnCommand(buf, cmd.Txn)
 		return buf
 	}
 
@@ -157,6 +172,8 @@ func DecodeCommand(data []byte, out *Command) error {
 		out.Op = OpLeaseKeepAlive
 	case cmdOpLeaseRevoke:
 		out.Op = OpLeaseRevoke
+	case cmdOpTxn:
+		out.Op = OpTxn
 	default:
 		return fmt.Errorf("%w: unknown op code %d", ErrInvalidCommand, opCode)
 	}
@@ -190,6 +207,38 @@ func DecodeCommand(data []byte, out *Command) error {
 		out.LeaseID = binary.LittleEndian.Uint64(data[pos : pos+8])
 		out.TTLMs = int64(binary.LittleEndian.Uint64(data[pos+8 : pos+16]))
 		out.ExpiresAt = int64(binary.LittleEndian.Uint64(data[pos+16 : pos+24]))
+		return nil
+	}
+
+	if opCode == cmdOpTxn {
+		out.Key = ""
+		out.Value = ""
+		out.ExpectedVersion = nil
+		if opAndFlags&cmdFlagClientID != 0 {
+			cidLen, n := binary.Uvarint(data[pos:])
+			if n <= 0 || pos+n+int(cidLen) > len(data) {
+				return fmt.Errorf("%w: invalid txn client id", ErrInvalidCommand)
+			}
+			pos += n
+			out.ClientID = string(data[pos : pos+int(cidLen)])
+			pos += int(cidLen)
+		} else {
+			out.ClientID = ""
+		}
+		if opAndFlags&cmdFlagSeqNum != 0 {
+			if pos+8 > len(data) {
+				return fmt.Errorf("%w: truncated txn sequence num", ErrInvalidCommand)
+			}
+			out.SequenceNum = binary.LittleEndian.Uint64(data[pos : pos+8])
+			pos += 8
+		} else {
+			out.SequenceNum = 0
+		}
+		txn, err := decodeTxnCommand(data[pos:])
+		if err != nil {
+			return err
+		}
+		out.Txn = txn
 		return nil
 	}
 

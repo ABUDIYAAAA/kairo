@@ -1,4 +1,4 @@
-export { KairoClient } from './client.js';
+export { KairoClient, TxnBuilder } from './client.js';
 export { ClusterClient, ClusterEventStream } from './cluster.js';
 export {
   DEFAULT_ENDPOINT_COOLDOWN_MS,
@@ -54,6 +54,12 @@ export {
   type RequestOptions,
   type SnapshotResponse,
   type StatusResponse,
+  type TxnCompare,
+  type TxnCompareOp,
+  type TxnCompareTarget,
+  type TxnOp,
+  type TxnOpResult,
+  type TxnResult,
   type UpdateOptions,
   type WatchEvent,
   type WatchEventType,

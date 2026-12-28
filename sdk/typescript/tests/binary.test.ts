@@ -184,6 +184,35 @@ describe.skipIf(!existsSync(KAIRO_BIN))('KairoClient KRP1 Binary Protocol (live 
       expect(Array.from(binPut.value)).toEqual(Array.from(rawBytes));
       const binGet = await cli.getBytes('bin/raw-blob');
       expect(Array.from(binGet.value)).toEqual(Array.from(rawBytes));
+
+      // 10. Atomic multi-key If / Then / Else transaction over KRP1 OP_TXN
+      await cli.put('txn/a', '100');
+      await cli.put('txn/b', '50');
+      const txnOk = await cli
+        .txn()
+        .if(
+          { key: 'txn/a', target: 'version', op: '==', version: 1n },
+          { key: 'txn/b', target: 'value', op: '==', value: '50' },
+        )
+        .then(
+          { op: 'PUT', key: 'txn/a', value: '60' },
+          { op: 'PUT', key: 'txn/b', value: '90' },
+        )
+        .else({ op: 'GET', key: 'txn/a' })
+        .commit();
+      expect(txnOk.succeeded).toBe(true);
+      expect(txnOk.results).toHaveLength(2);
+      expect((await cli.get('txn/a')).value).toBe('60');
+      expect((await cli.get('txn/b')).value).toBe('90');
+
+      const txnElse = await cli
+        .txn()
+        .if({ key: 'txn/a', target: 'version', op: '==', version: 1n })
+        .then({ op: 'DELETE', key: 'txn/a' })
+        .else({ op: 'GET', key: 'txn/a' }, { op: 'GET', key: 'txn/b' })
+        .commit();
+      expect(txnElse.succeeded).toBe(false);
+      expect(txnElse.results.map((r) => r.value)).toEqual(['60', '90']);
     } finally {
       cli.close();
     }

@@ -16,6 +16,10 @@ import { type HttpTransport, sleepWithSignal } from './transport.js';
 import {
   type KeyValue,
   type RequestOptions,
+  type TxnCompare,
+  type TxnOp,
+  type TxnOpResult,
+  type TxnResult,
   type WatchEvent,
   type WatchEventType,
   type WatchOptions,
@@ -30,6 +34,7 @@ export const OP_BATCH = 6;
 export const OP_WATCH = 7;
 export const OP_UNWATCH = 8;
 export const OP_RANGE = 9;
+export const OP_TXN = 10;
 
 export const STATUS_OK = 0;
 export const STATUS_NOT_FOUND = 1;
@@ -1369,4 +1374,215 @@ export class BinaryTransport {
     }
     throw new NoLeaderError();
   }
+}
+
+
+const TXN_FLAG_CLIENT_ID = 1 << 0;
+const TXN_OP_FLAG_EXPECTED_VERSION = 1 << 0;
+const TXN_OP_FLAG_TTL = 1 << 1;
+const TXN_OP_FLAG_LEASE = 1 << 2;
+
+function txnTargetCode(t: TxnCompare['target']): number {
+  switch (t) {
+    case 'version':
+      return 1;
+    case 'mod_revision':
+      return 2;
+    case 'value':
+      return 3;
+    case 'exists':
+      return 4;
+    case 'lease':
+      return 5;
+  }
+}
+
+function txnCmpOpCode(op: TxnCompare['op']): number {
+  switch (op) {
+    case '==':
+      return 1;
+    case '!=':
+      return 2;
+    case '<':
+      return 3;
+    case '<=':
+      return 4;
+    case '>':
+      return 5;
+    case '>=':
+      return 6;
+  }
+}
+
+function txnOpCode(op: TxnOp['op']): number {
+  switch (op) {
+    case 'GET':
+      return 1;
+    case 'PUT':
+      return 2;
+    case 'DELETE':
+      return 3;
+  }
+}
+
+function txnOpFromCode(code: number): 'GET' | 'PUT' | 'DELETE' {
+  switch (code) {
+    case 1:
+      return 'GET';
+    case 2:
+      return 'PUT';
+    case 3:
+      return 'DELETE';
+    default:
+      throw new KairoError(`kairo: unknown txn op code ${code}`);
+  }
+}
+
+export function encodeTxnReq(
+  cmps: TxnCompare[],
+  thenOps: TxnOp[],
+  elseOps: TxnOp[],
+  clientId?: string,
+  seqNum?: bigint,
+): Uint8Array {
+  const chunks: Uint8Array[] = [];
+  const pushU8 = (v: number) => chunks.push(Uint8Array.of(v));
+  const pushU16 = (v: number) => {
+    const b = new Uint8Array(2);
+    new DataView(b.buffer).setUint16(0, v, false);
+    chunks.push(b);
+  };
+  const pushU32 = (v: number) => {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setUint32(0, v, false);
+    chunks.push(b);
+  };
+  const pushU64 = (v: bigint | number) => {
+    const b = new Uint8Array(8);
+    new DataView(b.buffer).setBigUint64(0, BigInt(v), false);
+    chunks.push(b);
+  };
+  const pushU16Str = (s: string) => {
+    const bytes = textEncoder.encode(s);
+    assertMaxBytes('key', bytes, MAX_KEY_BYTES);
+    pushU16(bytes.length);
+    chunks.push(bytes);
+  };
+  const pushU32Str = (s: string) => {
+    const bytes = textEncoder.encode(s);
+    pushU32(bytes.length);
+    chunks.push(bytes);
+  };
+
+  const hasClient = Boolean(clientId) && seqNum !== undefined && seqNum > 0n;
+  pushU8(hasClient ? TXN_FLAG_CLIENT_ID : 0);
+  if (hasClient) {
+    pushU16Str(clientId!);
+    pushU64(seqNum!);
+  }
+
+  pushU16(cmps.length);
+  for (const c of cmps) {
+    pushU8(txnTargetCode(c.target));
+    pushU8(txnCmpOpCode(c.op));
+    pushU16Str(c.key);
+    switch (c.target) {
+      case 'version':
+        pushU64(c.version ?? 0n);
+        break;
+      case 'mod_revision':
+        pushU64(c.modRevision ?? 0n);
+        break;
+      case 'lease':
+        pushU64(c.leaseId ?? 0n);
+        break;
+      case 'exists':
+        pushU8(c.exists ? 1 : 0);
+        break;
+      case 'value':
+        pushU32Str(c.value ?? '');
+        break;
+    }
+  }
+
+  const pushOps = (ops: TxnOp[]) => {
+    pushU16(ops.length);
+    for (const o of ops) {
+      let flags = 0;
+      if (o.expectedVersion !== undefined) flags |= TXN_OP_FLAG_EXPECTED_VERSION;
+      if (o.ttlMs !== undefined && o.ttlMs > 0) flags |= TXN_OP_FLAG_TTL;
+      if (o.leaseId !== undefined && BigInt(o.leaseId) !== 0n) flags |= TXN_OP_FLAG_LEASE;
+      pushU8(txnOpCode(o.op));
+      pushU8(flags);
+      pushU16Str(o.key);
+      if (o.op === 'PUT') {
+        pushU32Str(o.value ?? '');
+      }
+      if (flags & TXN_OP_FLAG_EXPECTED_VERSION) {
+        pushU64(o.expectedVersion!);
+      }
+      if (flags & TXN_OP_FLAG_TTL) {
+        pushU64(o.ttlMs!);
+      }
+      if (flags & TXN_OP_FLAG_LEASE) {
+        pushU64(o.leaseId!);
+      }
+    }
+  };
+
+  pushOps(thenOps);
+  pushOps(elseOps);
+
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+  return out;
+}
+
+export function decodeTxnResp(payload: Uint8Array): TxnResult {
+  if (payload.length < 11) {
+    throw new KairoError('kairo: truncated binary txn response');
+  }
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const succeeded = payload[0]! !== 0;
+  const revision = view.getBigUint64(1, false);
+  const count = view.getUint16(9, false);
+  let pos = 11;
+  const results: TxnOpResult[] = [];
+  for (let i = 0; i < count; i++) {
+    if (pos + 4 > payload.length) {
+      throw new KairoError('kairo: truncated binary txn op result header');
+    }
+    const op = txnOpFromCode(payload[pos]!);
+    const found = payload[pos + 1]! !== 0;
+    pos += 2;
+    const kLen = view.getUint16(pos, false);
+    pos += 2;
+    if (pos + kLen + 4 > payload.length) {
+      throw new KairoError('kairo: truncated binary txn op result key');
+    }
+    const key = textDecoder.decode(payload.subarray(pos, pos + kLen));
+    pos += kLen;
+    const vLen = view.getUint32(pos, false);
+    pos += 4;
+    if (pos + vLen + 16 > payload.length) {
+      throw new KairoError('kairo: truncated binary txn op result value');
+    }
+    const value = textDecoder.decode(payload.subarray(pos, pos + vLen));
+    pos += vLen;
+    const version = view.getBigUint64(pos, false);
+    const modRevision = view.getBigUint64(pos + 8, false);
+    pos += 16;
+    const item: TxnOpResult = { op, key, found, version, modRevision };
+    if (found) {
+      item.value = value;
+    }
+    results.push(item);
+  }
+  return { succeeded, revision, results };
 }

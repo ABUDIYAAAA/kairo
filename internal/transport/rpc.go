@@ -68,6 +68,7 @@ type ClientForwardArgs struct {
 	LeaseID         uint64
 	ConfChange      *storage.ConfChange
 	BatchOps        []state.Command
+	Txn             *state.TxnCommand
 }
 
 // ForwardErrorCode identifies a canonical domain error returned across ClientForward RPCs,
@@ -94,6 +95,7 @@ const (
 type ClientForwardReply struct {
 	Item       state.Item
 	BatchItems []state.Item
+	TxnResult  *state.TxnResult
 	Status     string
 	ErrorCode  ForwardErrorCode
 	Error      string

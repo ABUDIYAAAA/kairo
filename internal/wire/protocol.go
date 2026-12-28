@@ -19,6 +19,7 @@ const (
 	OpWatch      byte = 7
 	OpUnwatch    byte = 8
 	OpRange      byte = 9
+	OpTxn        byte = 10
 )
 
 const (
@@ -49,6 +50,8 @@ const (
 	RangeFlagStale    byte = 1 << 0
 	RangeFlagKeysOnly byte = 1 << 1
 	RangeRespFlagMore byte = 1 << 0
+
+	TxnFlagClientID byte = 1 << 0
 )
 
 // WatchEventType wire codes matching internal/state.WatchEventType.

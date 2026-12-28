@@ -117,8 +117,9 @@ type leaseRecord struct {
 // ClientResult stores the result of the last command executed by a client,
 // enforcing Raft §8 linearizability deduplication against retried RPCs.
 type ClientResult struct {
-	SequenceNum uint64 `json:"sequence_num"`
-	Item        Item   `json:"item"`
+	SequenceNum uint64     `json:"sequence_num"`
+	Item        Item       `json:"item"`
+	TxnResult   *TxnResult `json:"txn_result,omitempty"`
 }
 
 // OpType represents the operation type of a state machine command.
@@ -129,6 +130,7 @@ const (
 	OpGet            OpType = "GET"
 	OpDelete         OpType = "DELETE"
 	OpBatch          OpType = "BATCH"
+	OpTxn            OpType = "TXN"
 	OpLeaseGrant     OpType = "LEASE_GRANT"
 	OpLeaseKeepAlive OpType = "LEASE_KEEPALIVE"
 	OpLeaseRevoke    OpType = "LEASE_REVOKE"
@@ -136,16 +138,17 @@ const (
 
 // Command represents a state machine operation encoded into Raft log entries.
 type Command struct {
-	Op              OpType    `json:"op"`
-	Key             string    `json:"key,omitempty"`
-	Value           string    `json:"value,omitempty"`
-	ClientID        string    `json:"client_id,omitempty"`
-	SequenceNum     uint64    `json:"sequence_num,omitempty"`
-	ExpectedVersion *uint64   `json:"expected_version,omitempty"`
-	ExpiresAt       int64     `json:"expires_at,omitempty"`
-	LeaseID         uint64    `json:"lease_id,omitempty"`
-	TTLMs           int64     `json:"ttl_ms,omitempty"`
-	BatchOps        []Command `json:"batch_ops,omitempty"`
+	Op              OpType      `json:"op"`
+	Key             string      `json:"key,omitempty"`
+	Value           string      `json:"value,omitempty"`
+	ClientID        string      `json:"client_id,omitempty"`
+	SequenceNum     uint64      `json:"sequence_num,omitempty"`
+	ExpectedVersion *uint64     `json:"expected_version,omitempty"`
+	ExpiresAt       int64       `json:"expires_at,omitempty"`
+	LeaseID         uint64      `json:"lease_id,omitempty"`
+	TTLMs           int64       `json:"ttl_ms,omitempty"`
+	BatchOps        []Command   `json:"batch_ops,omitempty"`
+	Txn             *TxnCommand `json:"txn,omitempty"`
 }
 
 // SnapshotKVEntry stores a single key-value entry in deterministic LRU order.
@@ -1062,42 +1065,55 @@ func (s *KVStore) ApplyWithMeta(cmdBytes []byte) (Item, string, uint64, error) {
 
 // ApplyWithMetaAndBatch executes a single or atomic OpBatch command, returning batch items when Op == OpBatch.
 func (s *KVStore) ApplyWithMetaAndBatch(cmdBytes []byte) (Item, []Item, string, uint64, error) {
+	item, batchItems, _, cid, seq, err := s.ApplyFull(cmdBytes)
+	return item, batchItems, cid, seq, err
+}
+
+// ApplyFull executes any serialized state machine command (including OpBatch and OpTxn).
+func (s *KVStore) ApplyFull(cmdBytes []byte) (Item, []Item, *TxnResult, string, uint64, error) {
 	var cmd Command
 	if err := DecodeCommand(cmdBytes, &cmd); err != nil {
-		return Item{}, nil, "", 0, err
+		return Item{}, nil, nil, "", 0, err
 	}
 
 	switch cmd.Op {
 	case OpPut:
 		item, err := s.PutFull(cmd.ClientID, cmd.SequenceNum, cmd.Key, cmd.Value, cmd.ExpectedVersion, cmd.ExpiresAt, cmd.LeaseID)
-		return item, nil, cmd.ClientID, cmd.SequenceNum, err
+		return item, nil, nil, cmd.ClientID, cmd.SequenceNum, err
 
 	case OpGet:
 		item, err := s.Get(cmd.Key)
-		return item, nil, cmd.ClientID, cmd.SequenceNum, err
+		return item, nil, nil, cmd.ClientID, cmd.SequenceNum, err
 
 	case OpDelete:
 		item, err := s.DeleteWithClient(cmd.ClientID, cmd.SequenceNum, cmd.Key)
-		return item, nil, cmd.ClientID, cmd.SequenceNum, err
+		return item, nil, nil, cmd.ClientID, cmd.SequenceNum, err
 
 	case OpBatch:
 		items, err := s.ApplyBatch(cmd.BatchOps)
-		return Item{}, items, cmd.ClientID, cmd.SequenceNum, err
+		return Item{}, items, nil, cmd.ClientID, cmd.SequenceNum, err
+
+	case OpTxn:
+		res, err := s.ApplyTxn(cmd.ClientID, cmd.SequenceNum, cmd.Txn)
+		if err != nil {
+			return Item{}, nil, nil, cmd.ClientID, cmd.SequenceNum, err
+		}
+		return Item{}, nil, &res, cmd.ClientID, cmd.SequenceNum, nil
 
 	case OpLeaseGrant:
 		info, err := s.GrantLease(cmd.LeaseID, cmd.TTLMs, cmd.ExpiresAt)
-		return Item{LeaseID: info.ID, ExpiresAt: info.ExpiresAt, ModRevision: s.revision.Load()}, nil, cmd.ClientID, cmd.SequenceNum, err
+		return Item{LeaseID: info.ID, ExpiresAt: info.ExpiresAt, ModRevision: s.revision.Load()}, nil, nil, cmd.ClientID, cmd.SequenceNum, err
 
 	case OpLeaseKeepAlive:
 		info, err := s.KeepAliveLease(cmd.LeaseID, cmd.ExpiresAt)
-		return Item{LeaseID: info.ID, ExpiresAt: info.ExpiresAt, ModRevision: s.revision.Load()}, nil, cmd.ClientID, cmd.SequenceNum, err
+		return Item{LeaseID: info.ID, ExpiresAt: info.ExpiresAt, ModRevision: s.revision.Load()}, nil, nil, cmd.ClientID, cmd.SequenceNum, err
 
 	case OpLeaseRevoke:
 		_, err := s.RevokeLease(cmd.LeaseID)
-		return Item{LeaseID: cmd.LeaseID, ModRevision: s.revision.Load()}, nil, cmd.ClientID, cmd.SequenceNum, err
+		return Item{LeaseID: cmd.LeaseID, ModRevision: s.revision.Load()}, nil, nil, cmd.ClientID, cmd.SequenceNum, err
 
 	default:
-		return Item{}, nil, cmd.ClientID, cmd.SequenceNum, fmt.Errorf("unknown operation type: %s", cmd.Op)
+		return Item{}, nil, nil, cmd.ClientID, cmd.SequenceNum, fmt.Errorf("unknown operation type: %s", cmd.Op)
 	}
 }
 

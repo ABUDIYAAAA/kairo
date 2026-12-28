@@ -189,6 +189,16 @@ func (r *ClientRouter) HandleClientForward(args *transport.ClientForwardArgs, re
 		reply.Status = "ok"
 		return nil
 
+	case "TXN":
+		res, err := s.ExecuteTxn(args.ClientID, args.SeqNum, args.Txn)
+		if err != nil {
+			setReplyError(reply, err)
+			return nil
+		}
+		reply.TxnResult = &res
+		reply.Status = "ok"
+		return nil
+
 	case "READ_INDEX":
 		readIndex, err := s.LinearizableReadIndex(s.proposeTimeout)
 		if err != nil {
@@ -268,6 +278,31 @@ func (r *ClientRouter) ExecuteOrForwardPutWithOptions(clientID string, seqNum ui
 // ExecuteOrForwardPutWithClient executes a deduplicated PUT if leader, or forwards to the cluster leader if follower.
 func (r *ClientRouter) ExecuteOrForwardPutWithClient(clientID string, seqNum uint64, key, value string, expectedVersion *uint64) (state.Item, error) {
 	return r.ExecuteOrForwardPutWithOptions(clientID, seqNum, key, value, expectedVersion, 0, 0)
+}
+
+// ExecuteOrForwardTxn executes an atomic multi-key If/Then/Else transaction if leader,
+// or forwards it to the cluster leader if follower.
+func (r *ClientRouter) ExecuteOrForwardTxn(clientID string, seqNum uint64, txn *state.TxnCommand) (state.TxnResult, error) {
+	s := r.server
+	if s.Role() == state.Leader {
+		return s.ExecuteTxn(clientID, seqNum, txn)
+	}
+	reply, err := r.forwardToLeader(transport.ClientForwardArgs{
+		Op:       "TXN",
+		ClientID: clientID,
+		SeqNum:   seqNum,
+		Txn:      txn,
+	})
+	if err != nil {
+		return state.TxnResult{}, err
+	}
+	if reply.ErrorCode != transport.FwdErrNone || reply.Error != "" {
+		return state.TxnResult{}, decodeForwardError(reply.ErrorCode, reply.Error)
+	}
+	if reply.TxnResult == nil {
+		return state.TxnResult{}, nil
+	}
+	return *reply.TxnResult, nil
 }
 
 func (r *ClientRouter) ExecuteOrForwardLeaseGrant(ttlMs int64) (state.LeaseInfo, error) {

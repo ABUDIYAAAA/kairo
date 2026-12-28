@@ -70,9 +70,11 @@ func (rt *Router) routeAuthenticated(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case path == "/watch":
 		rt.routeWatch(w, r)
-	case path == "/get":
+	case path == "/get" || path == "/range":
 		rt.routeGet(w, r)
-	case path == "/put" || path == "/delete" || path == "/snapshot" || strings.HasPrefix(path, "/member/") || strings.HasPrefix(path, "/auth/"):
+	case path == "/put" || path == "/delete" || path == "/txn" || path == "/snapshot" ||
+		strings.HasPrefix(path, "/member/") || strings.HasPrefix(path, "/auth/") ||
+		strings.HasPrefix(path, "/lease/") || path == "/cluster/transfer-leader":
 		rt.routeMutation(w, r)
 	default:
 		// Forward other queries (like /status, /members, /docs, /openapi.yaml) to leader or any healthy node

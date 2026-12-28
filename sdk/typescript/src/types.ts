@@ -419,3 +419,42 @@ export function mapMemberChangeResponse(wire: WireMemberChangeResponse): MemberC
   }
   return res;
 }
+
+
+export type TxnCompareTarget = 'version' | 'mod_revision' | 'value' | 'exists' | 'lease';
+export type TxnCompareOp = '==' | '!=' | '<' | '<=' | '>' | '>=';
+
+export interface TxnCompare {
+  key: string;
+  target: TxnCompareTarget;
+  op: TxnCompareOp;
+  version?: bigint | number;
+  modRevision?: bigint | number;
+  value?: string;
+  exists?: boolean;
+  leaseId?: bigint | number;
+}
+
+export interface TxnOp {
+  op: 'GET' | 'PUT' | 'DELETE';
+  key: string;
+  value?: string;
+  expectedVersion?: bigint | number;
+  ttlMs?: number;
+  leaseId?: bigint | number;
+}
+
+export interface TxnOpResult {
+  op: 'GET' | 'PUT' | 'DELETE';
+  key: string;
+  found: boolean;
+  value?: string;
+  version: bigint;
+  modRevision: bigint;
+}
+
+export interface TxnResult {
+  succeeded: boolean;
+  revision: bigint;
+  results: TxnOpResult[];
+}

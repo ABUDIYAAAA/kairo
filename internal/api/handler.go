@@ -71,6 +71,10 @@ type rangeKVService interface {
 	ExecuteOrForwardLinearizableRange(opts state.RangeOptions) (state.RangeResult, error)
 }
 
+type txnKVService interface {
+	ExecuteOrForwardTxn(clientID string, seqNum uint64, txn *state.TxnCommand) (state.TxnResult, error)
+}
+
 // KVService defines the narrow KV and watch surface required by HTTP endpoints.
 type KVService interface {
 	Get(key string) (state.Item, error)
@@ -145,6 +149,10 @@ func writeDomainError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, state.ErrKeyNotFound):
 		writeCodedError(w, http.StatusNotFound, "KEY_NOT_FOUND", "key not found")
+	case errors.Is(err, state.ErrLeaseNotFound):
+		writeCodedError(w, http.StatusNotFound, "LEASE_NOT_FOUND", "lease not found")
+	case errors.Is(err, state.ErrInvalidCommand):
+		writeCodedError(w, http.StatusBadRequest, "INVALID_COMMAND", err.Error())
 	case errors.Is(err, state.ErrVersionMismatch):
 		writeCodedError(w, http.StatusConflict, "VERSION_MISMATCH", "version mismatch")
 	case errors.Is(err, state.ErrMemoryLimitExceeded):
@@ -635,6 +643,173 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 			Value:       item.Value,
 			Version:     item.Version,
 			ModRevision: item.ModRevision,
+		})
+	})
+
+	mux.HandleFunc("/txn", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		tb, ok := rs.(txnKVService)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, "transactions not supported by backend")
+			return
+		}
+		type httpTxnCompare struct {
+			Key         string                 `json:"key"`
+			Target      state.TxnCompareTarget `json:"target"`
+			Op          state.TxnCompareOp     `json:"op"`
+			Version     uint64                 `json:"version,omitempty"`
+			ModRevision uint64                 `json:"mod_revision,omitempty"`
+			Value       string                 `json:"value,omitempty"`
+			ValueBase64 string                 `json:"value_base64,omitempty"`
+			Exists      bool                   `json:"exists,omitempty"`
+			LeaseID     uint64                 `json:"lease_id,omitempty"`
+		}
+		type httpTxnOp struct {
+			Op              state.OpType `json:"op"`
+			Key             string       `json:"key"`
+			Value           string       `json:"value,omitempty"`
+			ValueBase64     string       `json:"value_base64,omitempty"`
+			ExpectedVersion *uint64      `json:"expected_version,omitempty"`
+			TTLMs           int64        `json:"ttl_ms,omitempty"`
+			LeaseID         uint64       `json:"lease_id,omitempty"`
+		}
+		var req struct {
+			If   []httpTxnCompare `json:"if"`
+			Then []httpTxnOp      `json:"then"`
+			Else []httpTxnOp      `json:"else"`
+		}
+		if tooLarge, err := decodeBoundedJSON(w, r, &req); tooLarge {
+			writeCodedError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
+			return
+		} else if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+
+		u := auth.UserFromContext(r.Context())
+		cmps := make([]state.TxnCompare, len(req.If))
+		for i, c := range req.If {
+			if u != nil && !u.CanRead(c.Key) {
+				writeForbidden(w, r, "txn_if", c.Key)
+				return
+			}
+			val := c.Value
+			if c.ValueBase64 != "" {
+				raw, decErr := base64.StdEncoding.DecodeString(c.ValueBase64)
+				if decErr != nil {
+					writeError(w, http.StatusBadRequest, "invalid value_base64 in txn.if")
+					return
+				}
+				val = string(raw)
+			}
+			cmps[i] = state.TxnCompare{
+				Key:         c.Key,
+				Target:      c.Target,
+				Op:          c.Op,
+				Version:     c.Version,
+				ModRevision: c.ModRevision,
+				Value:       val,
+				Exists:      c.Exists,
+				LeaseID:     c.LeaseID,
+			}
+		}
+
+		convertOps := func(in []httpTxnOp) ([]state.TxnOp, bool) {
+			out := make([]state.TxnOp, len(in))
+			for i, o := range in {
+				if u != nil {
+					if o.Op == state.OpGet {
+						if !u.CanRead(o.Key) {
+							writeForbidden(w, r, "txn_get", o.Key)
+							return nil, false
+						}
+					} else if !u.CanWrite(o.Key) {
+						writeForbidden(w, r, "txn_write", o.Key)
+						return nil, false
+					}
+				}
+				val := o.Value
+				if o.ValueBase64 != "" {
+					raw, decErr := base64.StdEncoding.DecodeString(o.ValueBase64)
+					if decErr != nil {
+						writeError(w, http.StatusBadRequest, "invalid value_base64 in txn op")
+						return nil, false
+					}
+					val = string(raw)
+				}
+				out[i] = state.TxnOp{
+					Op:              o.Op,
+					Key:             o.Key,
+					Value:           val,
+					ExpectedVersion: o.ExpectedVersion,
+					TTLMs:           o.TTLMs,
+					LeaseID:         o.LeaseID,
+				}
+			}
+			return out, true
+		}
+
+		thenOps, ok := convertOps(req.Then)
+		if !ok {
+			return
+		}
+		elseOps, ok := convertOps(req.Else)
+		if !ok {
+			return
+		}
+
+		clientID, seqNum, hdrErr := parseClientDedupHeaders(r)
+		if hdrErr != nil {
+			writeError(w, http.StatusBadRequest, hdrErr.Error())
+			return
+		}
+
+		res, err := tb.ExecuteOrForwardTxn(clientID, seqNum, &state.TxnCommand{
+			If:   cmps,
+			Then: thenOps,
+			Else: elseOps,
+		})
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+
+		useBase64 := r.URL.Query().Get("encoding") == "base64"
+		type httpTxnOpResult struct {
+			Op          state.OpType `json:"op"`
+			Key         string       `json:"key"`
+			Found       bool         `json:"found"`
+			Value       string       `json:"value,omitempty"`
+			ValueBase64 string       `json:"value_base64,omitempty"`
+			Version     uint64       `json:"version,omitempty"`
+			ModRevision uint64       `json:"mod_revision,omitempty"`
+		}
+		outResults := make([]httpTxnOpResult, len(res.Results))
+		for i, rr := range res.Results {
+			itemResp := httpTxnOpResult{
+				Op:          rr.Op,
+				Key:         rr.Key,
+				Found:       rr.Found,
+				Version:     rr.Item.Version,
+				ModRevision: rr.Item.ModRevision,
+			}
+			if rr.Found {
+				if useBase64 {
+					itemResp.ValueBase64 = base64.StdEncoding.EncodeToString([]byte(rr.Item.Value))
+				} else {
+					itemResp.Value = rr.Item.Value
+				}
+			}
+			outResults[i] = itemResp
+		}
+
+		writeJSON(w, http.StatusOK, map[string]any{
+			"succeeded": res.Succeeded,
+			"revision":  res.Revision,
+			"results":   outResults,
 		})
 	})
 

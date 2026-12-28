@@ -489,7 +489,7 @@ func (s *RaftServer) applyWorker() {
 					}
 				} else if len(entry.Data) > 0 {
 					tApply := time.Now()
-					item, batchItems, clientID, seqNum, applyErr := s.kv.ApplyWithMetaAndBatch(entry.Data)
+					item, batchItems, txnResult, clientID, seqNum, applyErr := s.kv.ApplyFull(entry.Data)
 					applyNs := uint64(time.Since(tApply).Nanoseconds())
 					s.applyLatencyNs.Add(applyNs)
 					s.totalApplies.Add(1)
@@ -507,6 +507,7 @@ func (s *RaftServer) applyWorker() {
 							isClient:   true,
 							item:       item,
 							batchItems: batchItems,
+							txnResult:  txnResult,
 							err:        applyErr,
 						})
 					} else if seqNum != 0 {
@@ -514,6 +515,7 @@ func (s *RaftServer) applyWorker() {
 							anonSeq:    seqNum,
 							item:       item,
 							batchItems: batchItems,
+							txnResult:  txnResult,
 							err:        applyErr,
 						})
 					}
@@ -1606,6 +1608,93 @@ func (s *RaftServer) Watch(ctx context.Context, key string, prefix bool, sinceRe
 	}()
 
 	return w.Events, replayed, cancel, nil
+}
+
+// ExecuteTxn proposes an atomic multi-key If / Then / Else transaction through Raft consensus.
+func (s *RaftServer) ExecuteTxn(clientID string, seqNum uint64, txn *state.TxnCommand) (state.TxnResult, error) {
+	if err := state.ValidateTxn(txn); err != nil {
+		return state.TxnResult{}, err
+	}
+	if s.Role() != state.Leader {
+		return state.TxnResult{}, ErrNotLeader
+	}
+
+	// Copy and deterministically stamp absolute ExpiresAt for any PUT with relative TTLMs.
+	nowMs := time.Now().UnixMilli()
+	cloned := &state.TxnCommand{
+		If:   txn.If,
+		Then: make([]state.TxnOp, len(txn.Then)),
+		Else: make([]state.TxnOp, len(txn.Else)),
+	}
+	copy(cloned.Then, txn.Then)
+	for i := range cloned.Then {
+		if cloned.Then[i].Op == state.OpPut && cloned.Then[i].TTLMs > 0 && cloned.Then[i].ExpiresAt == 0 {
+			cloned.Then[i].ExpiresAt = nowMs + cloned.Then[i].TTLMs
+		}
+	}
+	copy(cloned.Else, txn.Else)
+	for i := range cloned.Else {
+		if cloned.Else[i].Op == state.OpPut && cloned.Else[i].TTLMs > 0 && cloned.Else[i].ExpiresAt == 0 {
+			cloned.Else[i].ExpiresAt = nowMs + cloned.Else[i].TTLMs
+		}
+	}
+
+	cmd := state.Command{
+		Op:          state.OpTxn,
+		ClientID:    clientID,
+		SequenceNum: seqNum,
+		Txn:         cloned,
+	}
+
+	var ch chan proposalResult
+	var anonSeq uint64
+	var clientKey clientPropKey
+	useClient := cmd.ClientID != "" && cmd.SequenceNum != 0
+	if useClient {
+		clientKey = clientPropKey{clientID: cmd.ClientID, seqNum: cmd.SequenceNum}
+		ch = s.proposals.registerClient(clientKey)
+	} else {
+		anonSeq, ch = s.proposals.registerAnon()
+		cmd.SequenceNum = anonSeq
+	}
+
+	data := state.EncodeCommand(&cmd)
+	if err := s.node.Propose(data); err != nil {
+		if useClient {
+			s.proposals.cancelClient(clientKey, ch)
+		} else {
+			s.proposals.cancelAnon(anonSeq)
+		}
+		return state.TxnResult{}, err
+	}
+
+	timer := time.NewTimer(s.proposeTimeout)
+	defer timer.Stop()
+
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			return state.TxnResult{}, res.err
+		}
+		if res.txnResult == nil {
+			return state.TxnResult{}, nil
+		}
+		return *res.txnResult, nil
+	case <-timer.C:
+		if useClient {
+			s.proposals.cancelClient(clientKey, ch)
+		} else {
+			s.proposals.cancelAnon(anonSeq)
+		}
+		return state.TxnResult{}, ErrTimeout
+	case <-s.stopCh:
+		return state.TxnResult{}, s.stoppedErr()
+	}
+}
+
+// ExecuteOrForwardTxn executes an atomic multi-key transaction locally if leader, or forwards to the leader.
+func (s *RaftServer) ExecuteOrForwardTxn(clientID string, seqNum uint64, txn *state.TxnCommand) (state.TxnResult, error) {
+	return s.router.ExecuteOrForwardTxn(clientID, seqNum, txn)
 }
 
 // Revision returns the current applied state machine revision.
