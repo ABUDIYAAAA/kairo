@@ -1,7 +1,10 @@
 package multiraft
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -12,6 +15,14 @@ import (
 	"github.com/ABUDIYAAAA/kairo/internal/storage"
 )
 
+const rangeCatalogFile = "ranges.json"
+
+type persistedCatalog struct {
+	Version     int               `json:"version"`
+	NextRangeID uint64            `json:"next_range_id"`
+	Ranges      []RangeDescriptor `json:"ranges"`
+}
+
 // NodeConfig configures a Multi-Raft node hosting multiple independent Raft range groups.
 type NodeConfig struct {
 	NodeID        int
@@ -20,39 +31,140 @@ type NodeConfig struct {
 }
 
 // MultiRaftNode multiplexes multiple independent contiguous key-range Raft groups on a single
-// physical node, routing KV operations and cross-range scans via RangeRouter and supporting
-// live zero-downtime keyspace splitting (SplitRange).
+// physical node, routing KV operations and linearizable cross-range scans via RangeRouter,
+// persisting shard topology to ranges.json, and supporting lossless live SplitRange.
 type MultiRaftNode struct {
 	cfg         NodeConfig
 	router      *RangeRouter
+	splitMu     sync.RWMutex // RLock for normal ops; Lock during SplitRange to prevent lost concurrent writes
 	mu          sync.RWMutex
 	groups      map[uint64]*raft.RaftServer
 	nextRangeID atomic.Uint64
 }
 
-// NewMultiRaftNode boots a MultiRaftNode with initial Range 1 covering the full keyspace ["", "").
+func saveCatalog(dir string, nextID uint64, ranges []RangeDescriptor) error {
+	if dir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(persistedCatalog{
+		Version:     1,
+		NextRangeID: nextID,
+		Ranges:      ranges,
+	}, "", "  ")
+	if err != nil {
+		return err
+	}
+	finalPath := filepath.Join(dir, rangeCatalogFile)
+	tmpPath := finalPath + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if d, derr := os.Open(dir); derr == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
+func loadCatalog(dir string) (persistedCatalog, bool, error) {
+	if dir == "" {
+		return persistedCatalog{}, false, nil
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, rangeCatalogFile))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return persistedCatalog{}, false, nil
+		}
+		return persistedCatalog{}, false, err
+	}
+	var cat persistedCatalog
+	if err := json.Unmarshal(raw, &cat); err != nil {
+		return persistedCatalog{}, false, err
+	}
+	if len(cat.Ranges) == 0 {
+		return persistedCatalog{}, false, errors.New("multiraft: empty ranges.json catalog")
+	}
+	return cat, true, nil
+}
+
+// NewMultiRaftNode boots a MultiRaftNode, reloading all persisted range groups from ranges.json
+// when present or initializing Range 1 covering ["", "").
 func NewMultiRaftNode(cfg NodeConfig) (*MultiRaftNode, error) {
 	if cfg.NodeID <= 0 {
 		cfg.NodeID = 1
 	}
-	m := &MultiRaftNode{
-		cfg: cfg,
-		router: NewRangeRouter(RangeDescriptor{
+
+	cat, hasCat, err := loadCatalog(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+
+	var initialRanges []RangeDescriptor
+	var nextID uint64 = 1
+	if hasCat {
+		initialRanges = cat.Ranges
+		nextID = cat.NextRangeID
+		for _, r := range initialRanges {
+			if r.RangeID > nextID {
+				nextID = r.RangeID
+			}
+		}
+	} else {
+		initialRanges = []RangeDescriptor{{
 			RangeID:  1,
 			StartKey: "",
 			EndKey:   "",
 			Epoch:    1,
 			Replicas: []int{cfg.NodeID},
-		}),
-		groups: make(map[uint64]*raft.RaftServer),
+		}}
 	}
-	m.nextRangeID.Store(1)
 
-	srv, err := m.startRangeGroup(1)
-	if err != nil {
-		return nil, err
+	router := &RangeRouter{ranges: initialRanges}
+	m := &MultiRaftNode{
+		cfg:    cfg,
+		router: router,
+		groups: make(map[uint64]*raft.RaftServer, len(initialRanges)),
 	}
-	m.groups[1] = srv
+	m.nextRangeID.Store(nextID)
+
+	for _, desc := range initialRanges {
+		srv, err := m.startRangeGroup(desc.RangeID)
+		if err != nil {
+			m.Stop()
+			return nil, err
+		}
+		m.groups[desc.RangeID] = srv
+	}
+
+	if !hasCat && cfg.DataDir != "" {
+		if err := saveCatalog(cfg.DataDir, nextID, initialRanges); err != nil {
+			m.Stop()
+			return nil, err
+		}
+	}
+
 	return m, nil
 }
 
@@ -117,6 +229,9 @@ func (m *MultiRaftNode) groupForKey(key string) (*raft.RaftServer, RangeDescript
 
 // Put routes a write to the Raft group owning key.
 func (m *MultiRaftNode) Put(key, value string) (state.Item, error) {
+	m.splitMu.RLock()
+	defer m.splitMu.RUnlock()
+
 	srv, _, err := m.groupForKey(key)
 	if err != nil {
 		return state.Item{}, err
@@ -124,8 +239,23 @@ func (m *MultiRaftNode) Put(key, value string) (state.Item, error) {
 	return srv.Put(key, value)
 }
 
+// PutWithTTL routes a TTL write to the Raft group owning key.
+func (m *MultiRaftNode) PutWithTTL(key, value string, ttlMs int64) (state.Item, error) {
+	m.splitMu.RLock()
+	defer m.splitMu.RUnlock()
+
+	srv, _, err := m.groupForKey(key)
+	if err != nil {
+		return state.Item{}, err
+	}
+	return srv.PutFull("", 0, key, value, nil, ttlMs, 0)
+}
+
 // Get routes a linearizable read to the Raft group owning key.
 func (m *MultiRaftNode) Get(key string) (state.Item, error) {
+	m.splitMu.RLock()
+	defer m.splitMu.RUnlock()
+
 	srv, _, err := m.groupForKey(key)
 	if err != nil {
 		return state.Item{}, err
@@ -135,6 +265,9 @@ func (m *MultiRaftNode) Get(key string) (state.Item, error) {
 
 // Delete routes a delete to the Raft group owning key.
 func (m *MultiRaftNode) Delete(key string) (state.Item, error) {
+	m.splitMu.RLock()
+	defer m.splitMu.RUnlock()
+
 	srv, _, err := m.groupForKey(key)
 	if err != nil {
 		return state.Item{}, err
@@ -142,9 +275,12 @@ func (m *MultiRaftNode) Delete(key string) (state.Item, error) {
 	return srv.Delete(key)
 }
 
-// Range fans out a sorted half-open [StartKey, EndKey) scan across all overlapping Raft range
-// groups in ascending keyspace order, respecting Cursor, Limit, KeysOnly, and Filter.
+// Range fans out a linearizable, sorted half-open [StartKey, EndKey) scan across all overlapping
+// Raft range groups in ascending keyspace order, respecting Cursor, Limit, KeysOnly, and Filter.
 func (m *MultiRaftNode) Range(opts state.RangeOptions) (state.RangeResult, error) {
+	m.splitMu.RLock()
+	defer m.splitMu.RUnlock()
+
 	start := opts.StartKey
 	if opts.Cursor != "" && (start == "" || opts.Cursor >= start) {
 		start = opts.Cursor
@@ -175,8 +311,7 @@ func (m *MultiRaftNode) Range(opts state.RangeOptions) (state.RangeResult, error
 		if opts.Limit > 0 {
 			remLimit = opts.Limit - len(all)
 			if remLimit <= 0 {
-				// Probe 1 key to determine if more keys exist in subsequent ranges.
-				probe := srv.Range(state.RangeOptions{
+				probe, err := srv.ExecuteOrForwardLinearizableRange(state.RangeOptions{
 					StartKey: subStart,
 					EndKey:   subEnd,
 					Cursor:   opts.Cursor,
@@ -184,6 +319,9 @@ func (m *MultiRaftNode) Range(opts state.RangeOptions) (state.RangeResult, error
 					KeysOnly: true,
 					Filter:   opts.Filter,
 				})
+				if err != nil {
+					return state.RangeResult{}, err
+				}
 				if len(probe.Entries) > 0 {
 					more = true
 					break
@@ -192,7 +330,7 @@ func (m *MultiRaftNode) Range(opts state.RangeOptions) (state.RangeResult, error
 			}
 		}
 
-		res := srv.Range(state.RangeOptions{
+		res, err := srv.ExecuteOrForwardLinearizableRange(state.RangeOptions{
 			StartKey: subStart,
 			EndKey:   subEnd,
 			Cursor:   opts.Cursor,
@@ -200,6 +338,9 @@ func (m *MultiRaftNode) Range(opts state.RangeOptions) (state.RangeResult, error
 			KeysOnly: opts.KeysOnly,
 			Filter:   opts.Filter,
 		})
+		if err != nil {
+			return state.RangeResult{}, err
+		}
 		if res.Revision > maxRev {
 			maxRev = res.Revision
 		}
@@ -222,12 +363,17 @@ func (m *MultiRaftNode) Range(opts state.RangeOptions) (state.RangeResult, error
 	}, nil
 }
 
-// SplitRange performs a live keyspace split of rangeID at splitKey:
-//  1. Boots a new independent Raft group for [splitKey, oldEnd).
-//  2. Migrates all keys >= splitKey from rangeID into the new group.
-//  3. Atomically updates RangeRouter so future reads/writes route to the split groups.
-//  4. Cleans up migrated keys from the left group.
+// SplitRange performs a lossless, write-serialized live keyspace split of rangeID at splitKey:
+//  1. Acquires splitMu.Lock() so zero concurrent writes to [splitKey, oldEnd) can be lost.
+//  2. Exports a lossless v2 snapshot of [splitKey, oldEnd) preserving Version, ModRevision,
+//     ExpiresAt, LeaseID, and active leases.
+//  3. Boots a new Raft group for [splitKey, oldEnd), imports & snapshots the exported state.
+//  4. Atomically updates RangeRouter and persists ranges.json before cleaning up migrated keys
+//     from the left group.
 func (m *MultiRaftNode) SplitRange(rangeID uint64, splitKey string) (left, right RangeDescriptor, err error) {
+	m.splitMu.Lock()
+	defer m.splitMu.Unlock()
+
 	m.mu.RLock()
 	leftSrv, ok := m.groups[rangeID]
 	m.mu.RUnlock()
@@ -235,7 +381,6 @@ func (m *MultiRaftNode) SplitRange(rangeID uint64, splitKey string) (left, right
 		return RangeDescriptor{}, RangeDescriptor{}, ErrRangeNotFound
 	}
 
-	// Validate split bounds before spawning new group.
 	var orig RangeDescriptor
 	found := false
 	for _, d := range m.router.Ranges() {
@@ -258,19 +403,18 @@ func (m *MultiRaftNode) SplitRange(rangeID uint64, splitKey string) (left, right
 		return RangeDescriptor{}, RangeDescriptor{}, err
 	}
 
-	// Copy all keys in [splitKey, orig.EndKey) to the new right Raft group.
-	toMove := leftSrv.Range(state.RangeOptions{
+	// Export lossless snapshot of [splitKey, orig.EndKey) preserving Version/ModRevision/ExpiresAt/LeaseID.
+	snapBytes := leftSrv.ExportRangeSnapshot(splitKey, orig.EndKey)
+	toDelete := leftSrv.Range(state.RangeOptions{
 		StartKey: splitKey,
 		EndKey:   orig.EndKey,
+		KeysOnly: true,
 	})
-	for _, e := range toMove.Entries {
-		if _, err := rightSrv.Put(e.Key, e.Item.Value); err != nil {
-			rightSrv.Stop()
-			return RangeDescriptor{}, RangeDescriptor{}, fmt.Errorf("multiraft: split migrate key %q failed: %w", e.Key, err)
-		}
+	if err := rightSrv.ImportRangeSnapshot(snapBytes); err != nil {
+		rightSrv.Stop()
+		return RangeDescriptor{}, RangeDescriptor{}, fmt.Errorf("multiraft: split import snapshot failed: %w", err)
 	}
 
-	// Register right group and atomically update RangeRouter.
 	m.mu.Lock()
 	m.groups[newID] = rightSrv
 	m.mu.Unlock()
@@ -284,8 +428,12 @@ func (m *MultiRaftNode) SplitRange(rangeID uint64, splitKey string) (left, right
 		return RangeDescriptor{}, RangeDescriptor{}, err
 	}
 
-	// Clean up migrated keys from the left group (no longer routed there).
-	for _, e := range toMove.Entries {
+	// Persist updated range catalog to ranges.json BEFORE removing migrated keys from leftSrv.
+	if err := saveCatalog(m.cfg.DataDir, m.nextRangeID.Load(), m.router.Ranges()); err != nil {
+		return RangeDescriptor{}, RangeDescriptor{}, fmt.Errorf("multiraft: failed to persist ranges.json: %w", err)
+	}
+
+	for _, e := range toDelete.Entries {
 		_, _ = leftSrv.Delete(e.Key)
 	}
 

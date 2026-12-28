@@ -1348,6 +1348,21 @@ func (s *RaftServer) CompactMVCC(beforeRev uint64) (int, error) {
 	return s.kv.CompactMVCC(beforeRev)
 }
 
+// ExportRangeSnapshot encodes a lossless v2 snapshot of keys in [startKey, endKey),
+// preserving Version, ModRevision, ExpiresAt, LeaseID, and active leases for Multi-Raft splits.
+func (s *RaftServer) ExportRangeSnapshot(startKey, endKey string) []byte {
+	return state.EncodeSnapshot(s.kv.CaptureRangeSnapshotState(startKey, endKey))
+}
+
+// ImportRangeSnapshot restores an exported range snapshot directly into the local state machine
+// and persists a Raft snapshot so the migrated metadata survives restarts.
+func (s *RaftServer) ImportRangeSnapshot(snapBytes []byte) error {
+	if err := s.kv.Restore(snapBytes); err != nil {
+		return err
+	}
+	return s.Snapshot()
+}
+
 func (s *RaftServer) Range(opts state.RangeOptions) state.RangeResult {
 	return s.kv.Range(opts)
 }

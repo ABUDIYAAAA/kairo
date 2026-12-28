@@ -1289,6 +1289,42 @@ func (s *KVStore) ApplyFull(cmdBytes []byte) (Item, []Item, *TxnResult, string, 
 	}
 }
 
+// CaptureRangeSnapshotState captures a point-in-time SnapshotState restricted to keys in
+// half-open [startKey, endKey), preserving exact Version, ModRevision, ExpiresAt, LeaseID,
+// and active leases for lossless Multi-Raft range splits.
+func (s *KVStore) CaptureRangeSnapshotState(startKey, endKey string) *SnapshotState {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	entries := make([]SnapshotKVEntry, 0)
+	for node := s.lruHead; node != nil; node = node.next {
+		if node.key < startKey || (endKey != "" && node.key >= endKey) {
+			continue
+		}
+		sh := &s.shards[shardIndex(node.key)]
+		sh.mu.RLock()
+		item, ok := sh.data[node.key]
+		sh.mu.RUnlock()
+		if ok {
+			entries = append(entries, SnapshotKVEntry{Key: node.key, Item: item})
+		}
+	}
+
+	leases := make([]LeaseInfo, 0, len(s.leases))
+	for _, lr := range s.leases {
+		leases = append(leases, lr.info)
+	}
+	sort.Slice(leases, func(i, j int) bool { return leases[i].ID < leases[j].ID })
+
+	return &SnapshotState{
+		Entries:     entries,
+		Revision:    s.revision.Load(),
+		Leases:      leases,
+		NextLeaseID: s.nextLeaseID,
+		AuthData:    append([]byte(nil), s.authData...),
+	}
+}
+
 // CaptureSnapshotState captures an immutable point-in-time SnapshotState under a brief writeMu lock
 // (copying Go string headers without serializing bytes) so EncodeSnapshot can run off the apply path.
 func (s *KVStore) CaptureSnapshotState() *SnapshotState {

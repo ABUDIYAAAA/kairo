@@ -96,3 +96,87 @@ func TestMultiRaftShardingLiveSplitAndCrossRangeScan(t *testing.T) {
 		}
 	}
 }
+
+
+func TestMultiRaftSplitPreservesMetadataConcurrentWritesAndRestart(t *testing.T) {
+	dir := t.TempDir()
+	node, err := NewMultiRaftNode(NodeConfig{
+		NodeID:        1,
+		DataDir:       dir,
+		StorageEngine: "lsm",
+	})
+	if err != nil {
+		t.Fatalf("NewMultiRaftNode: %v", err)
+	}
+
+	// Write z/meta 3 times with TTL so Version==3 and ExpiresAt > 0.
+	if _, err := node.Put("z/meta", "v1"); err != nil {
+		t.Fatalf("Put v1: %v", err)
+	}
+	if _, err := node.Put("z/meta", "v2"); err != nil {
+		t.Fatalf("Put v2: %v", err)
+	}
+	it3, err := node.PutWithTTL("z/meta", "v3", 60_000)
+	if err != nil || it3.Version != 3 || it3.ExpiresAt == 0 {
+		t.Fatalf("PutWithTTL v3: (%+v, %v)", it3, err)
+	}
+	if _, err := node.Put("a/left", "stay-left"); err != nil {
+		t.Fatalf("Put a/left: %v", err)
+	}
+
+	// Concurrent writer writing keys into [m/, ∞) while SplitRange executes.
+	doneCh := make(chan error, 1)
+	go func() {
+		for i := 0; i < 20; i++ {
+			k := fmt.Sprintf("z/conc-%02d", i)
+			if _, err := node.Put(k, "ok"); err != nil {
+				doneCh <- err
+				return
+			}
+		}
+		doneCh <- nil
+	}()
+
+	if _, _, err := node.SplitRange(1, "m/"); err != nil {
+		t.Fatalf("SplitRange(1, m/): %v", err)
+	}
+	if err := <-doneCh; err != nil {
+		t.Fatalf("concurrent writer failed during split: %v", err)
+	}
+
+	// 1. Metadata preserved on migrated key z/meta (Version == 3, ExpiresAt == it3.ExpiresAt).
+	gotMeta, err := node.Get("z/meta")
+	if err != nil || gotMeta.Value != "v3" || gotMeta.Version != 3 || gotMeta.ExpiresAt != it3.ExpiresAt {
+		t.Fatalf("split wiped metadata on z/meta: got %+v want Version=3 ExpiresAt=%d (err=%v)", gotMeta, it3.ExpiresAt, err)
+	}
+	// 2. Zero concurrent writes lost.
+	for i := 0; i < 20; i++ {
+		k := fmt.Sprintf("z/conc-%02d", i)
+		if got, err := node.Get(k); err != nil || got.Value != "ok" {
+			t.Fatalf("lost concurrent write %s across split: (%+v, %v)", k, got, err)
+		}
+	}
+
+	// 3. Restart durability: Stop and reopen on same DataDir -> both ranges reload from ranges.json!
+	node.Stop()
+
+	node2, err := NewMultiRaftNode(NodeConfig{
+		NodeID:        1,
+		DataDir:       dir,
+		StorageEngine: "lsm",
+	})
+	if err != nil {
+		t.Fatalf("Reopen MultiRaftNode: %v", err)
+	}
+	defer node2.Stop()
+
+	if len(node2.Router().Ranges()) != 2 {
+		t.Fatalf("expected 2 persisted ranges after restart, got %d", len(node2.Router().Ranges()))
+	}
+	if got, err := node2.Get("a/left"); err != nil || got.Value != "stay-left" {
+		t.Fatalf("a/left missing after restart: (%+v, %v)", got, err)
+	}
+	if got, err := node2.Get("z/meta"); err != nil || got.Value != "v3" || got.Version != 3 {
+		t.Fatalf("z/meta missing or corrupted after restart: (%+v, %v)", got, err)
+	}
+}
