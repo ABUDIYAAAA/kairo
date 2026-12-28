@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ABUDIYAAAA/kairo/internal/auth"
+	"github.com/ABUDIYAAAA/kairo/internal/metrics"
 )
 
 var copyBufPool = sync.Pool{
@@ -56,9 +58,13 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Proxy-local inspection endpoints validate against the proxy's own auth manager.
+	// Proxy-local inspection & Prometheus metrics endpoints validate against the proxy's own auth manager.
 	if path == "/proxy/status" || path == "/proxy/nodes" {
 		rt.authMgr.Middleware(http.HandlerFunc(rt.handleProxyStatus)).ServeHTTP(w, r)
+		return
+	}
+	if path == "/proxy/metrics" || path == "/metrics" {
+		rt.authMgr.Middleware(http.HandlerFunc(rt.handleProxyMetrics)).ServeHTTP(w, r)
 		return
 	}
 
@@ -358,6 +364,31 @@ func (rt *Router) proxyToNode(w http.ResponseWriter, r *http.Request, node *Node
 	w.Header().Set("X-Kairo-Target-Role", node.GetRole())
 
 	node.ReverseProxy.ServeHTTP(w, r)
+}
+
+func (rt *Router) handleProxyMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeProxyError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "GET required")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	metrics.WritePrometheus(w, nil)
+	nodes := rt.tracker.Nodes()
+	if len(nodes) > 0 {
+		fmt.Fprintf(w, "# HELP kairo_proxy_backend_healthy Backend node health observed by kairo-proxy (1 = healthy).\n# TYPE kairo_proxy_backend_healthy gauge\n")
+		fmt.Fprintf(w, "# HELP kairo_proxy_backend_requests_total Total requests routed to each backend node.\n# TYPE kairo_proxy_backend_requests_total counter\n")
+		fmt.Fprintf(w, "# HELP kairo_proxy_backend_active_watches Active watch streams routed to each backend node.\n# TYPE kairo_proxy_backend_active_watches gauge\n")
+		for _, n := range nodes {
+			h := 0
+			if n.IsHealthy() {
+				h = 1
+			}
+			fmt.Fprintf(w, "kairo_proxy_backend_healthy{node_id=\"%d\",role=\"%s\"} %d\n", n.GetID(), n.GetRole(), h)
+			fmt.Fprintf(w, "kairo_proxy_backend_requests_total{node_id=\"%d\"} %d\n", n.GetID(), n.TotalRequests.Load())
+			fmt.Fprintf(w, "kairo_proxy_backend_active_watches{node_id=\"%d\"} %d\n", n.GetID(), n.ActiveWatches.Load())
+		}
+	}
 }
 
 func (rt *Router) handleProxyStatus(w http.ResponseWriter, _ *http.Request) {

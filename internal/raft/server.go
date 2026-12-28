@@ -1812,6 +1812,9 @@ func (s *RaftServer) ExecuteOrForwardAuthRotatePassword(username, newHash string
 // Revision returns the current applied state machine revision.
 func (s *RaftServer) Revision() uint64 { return s.kv.Revision() }
 
+// CommitIndex returns the highest committed Raft log index.
+func (s *RaftServer) CommitIndex() uint64 { return s.node.CommitIndex() }
+
 // LatencyMetrics returns average commit latency, max commit latency, total commits,
 // and average apply latency, max apply latency, and total applies.
 func (s *RaftServer) LatencyMetrics() (avgCommit, maxCommit time.Duration, totalCommits uint64, avgApply, maxApply time.Duration, totalApplies uint64) {

@@ -9,6 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
+
+	"github.com/ABUDIYAAAA/kairo/internal/metrics"
 )
 
 const (
@@ -531,10 +534,14 @@ func (fs *FileStorage) Append(entries ...LogEntry) error {
 	if _, err := seg.file.WriteAt(fs.writeBuf, baseOffset); err != nil {
 		return fmt.Errorf("failed to write WAL batch: %w", err)
 	}
+	metrics.WALAppendsTotal.Add(1)
 	if !fs.disableSync {
+		tSync := time.Now()
 		if err := seg.file.Sync(); err != nil {
 			return fmt.Errorf("failed to fsync WAL batch: %w", err)
 		}
+		metrics.WALFsyncCountTotal.Add(1)
+		metrics.WALFsyncDurationNs.Add(uint64(time.Since(tSync).Nanoseconds()))
 	}
 
 	// Only mutate in-memory metadata index and LRU cache after disk write and fsync succeed.

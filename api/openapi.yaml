@@ -1355,6 +1355,48 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /metrics:
+    get:
+      operationId: getMetrics
+      summary: Prometheus metrics exposition
+      description: Exposes Raft consensus, WAL fsync latency, replication apply lag, auth/Argon2id saturation, HTTP/KRP1 throughput, and Go runtime memory metrics in Prometheus text format (0.0.4).
+      responses:
+        '200':
+          description: Prometheus text exposition payload
+          content:
+            text/plain:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          description: Method not allowed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /debug/pprof:
+    get:
+      operationId: getPprofIndex
+      summary: Go runtime pprof profiling index (Admin only)
+      description: Serves Go runtime profiling endpoints (`/debug/pprof/`, `profile`, `heap`, `goroutine`, `trace`, `cmdline`, `symbol`). Restricted to authenticated `admin` users.
+      responses:
+        '200':
+          description: pprof profiling output
+          content:
+            text/plain:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin role required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /docs:
     get:
       operationId: getApiDocs

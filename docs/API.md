@@ -4808,6 +4808,366 @@ To perform this operation, you must be authenticated by means of one of the foll
 basicAuth
 </aside>
 
+## Prometheus metrics exposition
+
+<a id="opIdgetMetrics"></a>
+
+> Code samples
+
+```shell
+# You can also use wget
+curl -X GET http://127.0.0.1:9001/metrics \
+  -H 'Accept: text/plain'
+
+```
+
+```http
+GET http://127.0.0.1:9001/metrics HTTP/1.1
+Host: 127.0.0.1:9001
+Accept: text/plain
+
+```
+
+```javascript
+
+const headers = {
+  'Accept':'text/plain'
+};
+
+fetch('http://127.0.0.1:9001/metrics',
+{
+  method: 'GET',
+
+  headers: headers
+})
+.then(function(res) {
+    return res.json();
+}).then(function(body) {
+    console.log(body);
+});
+
+```
+
+```ruby
+require 'rest-client'
+require 'json'
+
+headers = {
+  'Accept' => 'text/plain'
+}
+
+result = RestClient.get 'http://127.0.0.1:9001/metrics',
+  params: {
+  }, headers: headers
+
+p JSON.parse(result)
+
+```
+
+```python
+import requests
+headers = {
+  'Accept': 'text/plain'
+}
+
+r = requests.get('http://127.0.0.1:9001/metrics', headers = headers)
+
+print(r.json())
+
+```
+
+```php
+<?php
+
+require 'vendor/autoload.php';
+
+$headers = array(
+    'Accept' => 'text/plain',
+);
+
+$client = new \GuzzleHttp\Client();
+
+// Define array of request body.
+$request_body = array();
+
+try {
+    $response = $client->request('GET','http://127.0.0.1:9001/metrics', array(
+        'headers' => $headers,
+        'json' => $request_body,
+       )
+    );
+    print_r($response->getBody()->getContents());
+ }
+ catch (\GuzzleHttp\Exception\BadResponseException $e) {
+    // handle exception or api errors.
+    print_r($e->getMessage());
+ }
+
+ // ...
+
+```
+
+```java
+URL obj = new URL("http://127.0.0.1:9001/metrics");
+HttpURLConnection con = (HttpURLConnection) obj.openConnection();
+con.setRequestMethod("GET");
+int responseCode = con.getResponseCode();
+BufferedReader in = new BufferedReader(
+    new InputStreamReader(con.getInputStream()));
+String inputLine;
+StringBuffer response = new StringBuffer();
+while ((inputLine = in.readLine()) != null) {
+    response.append(inputLine);
+}
+in.close();
+System.out.println(response.toString());
+
+```
+
+```go
+package main
+
+import (
+       "bytes"
+       "net/http"
+)
+
+func main() {
+
+    headers := map[string][]string{
+        "Accept": []string{"text/plain"},
+    }
+
+    data := bytes.NewBuffer([]byte{jsonReq})
+    req, err := http.NewRequest("GET", "http://127.0.0.1:9001/metrics", data)
+    req.Header = headers
+
+    client := &http.Client{}
+    resp, err := client.Do(req)
+    // ...
+}
+
+```
+
+`GET /metrics`
+
+Exposes Raft consensus, WAL fsync latency, replication apply lag, auth/Argon2id saturation, HTTP/KRP1 throughput, and Go runtime memory metrics in Prometheus text format (0.0.4).
+
+> Example responses
+
+> 200 Response
+
+```
+"string"
+```
+
+> 401 Response
+
+```json
+{
+  "error": "key not found"
+}
+```
+
+<h3 id="prometheus-metrics-exposition-responses">Responses</h3>
+
+|Status|Meaning|Description|Schema|
+|---|---|---|---|
+|200|[OK](https://tools.ietf.org/html/rfc7231#section-6.3.1)|Prometheus text exposition payload|string|
+|401|[Unauthorized](https://tools.ietf.org/html/rfc7235#section-3.1)|Missing or invalid HTTP Basic Authentication credentials|[ErrorResponse](#schemaerrorresponse)|
+|405|[Method Not Allowed](https://tools.ietf.org/html/rfc7231#section-6.5.5)|Method not allowed|[ErrorResponse](#schemaerrorresponse)|
+
+### Response Headers
+
+|Status|Header|Type|Format|Description|
+|---|---|---|---|---|
+|401|WWW-Authenticate|string||none|
+
+<aside class="warning">
+To perform this operation, you must be authenticated by means of one of the following methods:
+basicAuth
+</aside>
+
+## Go runtime pprof profiling index (Admin only)
+
+<a id="opIdgetPprofIndex"></a>
+
+> Code samples
+
+```shell
+# You can also use wget
+curl -X GET http://127.0.0.1:9001/debug/pprof \
+  -H 'Accept: text/plain'
+
+```
+
+```http
+GET http://127.0.0.1:9001/debug/pprof HTTP/1.1
+Host: 127.0.0.1:9001
+Accept: text/plain
+
+```
+
+```javascript
+
+const headers = {
+  'Accept':'text/plain'
+};
+
+fetch('http://127.0.0.1:9001/debug/pprof',
+{
+  method: 'GET',
+
+  headers: headers
+})
+.then(function(res) {
+    return res.json();
+}).then(function(body) {
+    console.log(body);
+});
+
+```
+
+```ruby
+require 'rest-client'
+require 'json'
+
+headers = {
+  'Accept' => 'text/plain'
+}
+
+result = RestClient.get 'http://127.0.0.1:9001/debug/pprof',
+  params: {
+  }, headers: headers
+
+p JSON.parse(result)
+
+```
+
+```python
+import requests
+headers = {
+  'Accept': 'text/plain'
+}
+
+r = requests.get('http://127.0.0.1:9001/debug/pprof', headers = headers)
+
+print(r.json())
+
+```
+
+```php
+<?php
+
+require 'vendor/autoload.php';
+
+$headers = array(
+    'Accept' => 'text/plain',
+);
+
+$client = new \GuzzleHttp\Client();
+
+// Define array of request body.
+$request_body = array();
+
+try {
+    $response = $client->request('GET','http://127.0.0.1:9001/debug/pprof', array(
+        'headers' => $headers,
+        'json' => $request_body,
+       )
+    );
+    print_r($response->getBody()->getContents());
+ }
+ catch (\GuzzleHttp\Exception\BadResponseException $e) {
+    // handle exception or api errors.
+    print_r($e->getMessage());
+ }
+
+ // ...
+
+```
+
+```java
+URL obj = new URL("http://127.0.0.1:9001/debug/pprof");
+HttpURLConnection con = (HttpURLConnection) obj.openConnection();
+con.setRequestMethod("GET");
+int responseCode = con.getResponseCode();
+BufferedReader in = new BufferedReader(
+    new InputStreamReader(con.getInputStream()));
+String inputLine;
+StringBuffer response = new StringBuffer();
+while ((inputLine = in.readLine()) != null) {
+    response.append(inputLine);
+}
+in.close();
+System.out.println(response.toString());
+
+```
+
+```go
+package main
+
+import (
+       "bytes"
+       "net/http"
+)
+
+func main() {
+
+    headers := map[string][]string{
+        "Accept": []string{"text/plain"},
+    }
+
+    data := bytes.NewBuffer([]byte{jsonReq})
+    req, err := http.NewRequest("GET", "http://127.0.0.1:9001/debug/pprof", data)
+    req.Header = headers
+
+    client := &http.Client{}
+    resp, err := client.Do(req)
+    // ...
+}
+
+```
+
+`GET /debug/pprof`
+
+Serves Go runtime profiling endpoints (`/debug/pprof/`, `profile`, `heap`, `goroutine`, `trace`, `cmdline`, `symbol`). Restricted to authenticated `admin` users.
+
+> Example responses
+
+> 200 Response
+
+```
+"string"
+```
+
+> 401 Response
+
+```json
+{
+  "error": "key not found"
+}
+```
+
+<h3 id="go-runtime-pprof-profiling-index-(admin-only)-responses">Responses</h3>
+
+|Status|Meaning|Description|Schema|
+|---|---|---|---|
+|200|[OK](https://tools.ietf.org/html/rfc7231#section-6.3.1)|pprof profiling output|string|
+|401|[Unauthorized](https://tools.ietf.org/html/rfc7235#section-3.1)|Missing or invalid HTTP Basic Authentication credentials|[ErrorResponse](#schemaerrorresponse)|
+|403|[Forbidden](https://tools.ietf.org/html/rfc7231#section-6.5.3)|Admin role required|[ErrorResponse](#schemaerrorresponse)|
+
+### Response Headers
+
+|Status|Header|Type|Format|Description|
+|---|---|---|---|---|
+|401|WWW-Authenticate|string||none|
+
+<aside class="warning">
+To perform this operation, you must be authenticated by means of one of the following methods:
+basicAuth
+</aside>
+
 ## Interactive API documentation (Scalar)
 
 <a id="opIdgetApiDocs"></a>

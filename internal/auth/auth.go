@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ABUDIYAAAA/kairo/internal/metrics"
 	"golang.org/x/crypto/argon2"
 )
 
@@ -180,14 +181,17 @@ var argonSem = make(chan struct{}, maxConcurrentArgon2)
 func tryAcquireArgonSlot() bool {
 	select {
 	case argonSem <- struct{}{}:
+		metrics.AuthArgon2Inflight.Add(1)
 		return true
 	default:
+		metrics.AuthSaturatedTotal.Add(1)
 		return false
 	}
 }
 
 func releaseArgonSlot() {
 	<-argonSem
+	metrics.AuthArgon2Inflight.Add(-1)
 }
 
 // HashPassword hashes a plaintext password with Argon2id and a random 16-byte salt.
@@ -999,6 +1003,10 @@ func (m *Manager) IsRateLimited(remoteAddr string) bool {
 func (m *Manager) RecordAuthFailure(remoteAddr, protocol, user string) bool {
 	ip := extractIP(remoteAddr)
 	blocked := m.limiter.recordFailure(ip)
+	metrics.AuthFailuresTotal.Add(1)
+	if blocked {
+		metrics.AuthRateLimitedTotal.Add(1)
+	}
 	slog.Warn("audit: authentication failed",
 		slog.String("ip", ip),
 		slog.String("protocol", protocol),

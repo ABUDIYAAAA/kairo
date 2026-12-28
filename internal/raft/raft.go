@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"sort"
 
+	"github.com/ABUDIYAAAA/kairo/internal/metrics"
 	"github.com/ABUDIYAAAA/kairo/internal/state"
 	"github.com/ABUDIYAAAA/kairo/internal/storage"
 )
@@ -1074,6 +1075,7 @@ func (r *Raft) sendAppendTo(peer int) {
 }
 
 func (r *Raft) becomeCandidate() {
+	metrics.RaftElectionsTotal.Add(1)
 	r.role = state.Candidate
 	r.currentTerm++
 	r.votedFor = r.id

@@ -1450,6 +1450,8 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "rotated", "username": req.Username})
 	})
 
+	registerObservabilityRoutes(mux, rs)
+
 	metadataMiddleware := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if rs != nil {
 			meta := rs.Meta()
@@ -1464,7 +1466,7 @@ func NewHandler(rs NodeBackend, authMgr ...*auth.Manager) http.Handler {
 		mux.ServeHTTP(w, r)
 	})
 
-	return mgr.Middleware(metadataMiddleware)
+	return tracingAndMetricsMiddleware(mgr.Middleware(metadataMiddleware))
 }
 
 func parseClientDedupHeaders(r *http.Request) (string, uint64, error) {

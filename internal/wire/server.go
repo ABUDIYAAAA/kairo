@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ABUDIYAAAA/kairo/internal/auth"
+	"github.com/ABUDIYAAAA/kairo/internal/metrics"
 	"github.com/ABUDIYAAAA/kairo/internal/raft"
 	"github.com/ABUDIYAAAA/kairo/internal/state"
 )
@@ -329,6 +330,7 @@ readLoop:
 		if err != nil {
 			break
 		}
+		metrics.KRP1RequestsTotal.Add(1)
 
 		// Ultra-fast inline path for Ping and zero-RTT Leader Lease GET / stale GET (zero goroutine spawn, zero resp alloc!)
 		if opCode == OpPing {
@@ -942,6 +944,7 @@ func (s *Server) tryTrackConn(c net.Conn) bool {
 		return false
 	}
 	s.conns[c] = &connAuthMeta{}
+	metrics.KRP1ActiveConns.Add(1)
 	return true
 }
 
@@ -1088,8 +1091,10 @@ func (s *Server) trackConn(c net.Conn, add bool) {
 	defer s.mu.Unlock()
 	if add {
 		s.conns[c] = &connAuthMeta{}
-	} else {
+		metrics.KRP1ActiveConns.Add(1)
+	} else if _, ok := s.conns[c]; ok {
 		delete(s.conns, c)
+		metrics.KRP1ActiveConns.Add(-1)
 	}
 }
 
