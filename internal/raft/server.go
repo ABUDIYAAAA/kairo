@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,8 +44,45 @@ type applyBatch struct {
 type snapCapture struct {
 	index     uint64
 	confState storage.ConfState
-	data      []byte
+	snapState *state.SnapshotState
 	noop      bool
+}
+
+type snapshotReceiver struct {
+	mu        sync.Mutex
+	active    bool
+	term      uint64
+	leaderID  int
+	lastIndex uint64
+	lastTerm  uint64
+	confState storage.ConfState
+	offset    uint64
+	file      *os.File
+	path      string
+}
+
+func (r *snapshotReceiver) resetLocked() {
+	if r.file != nil {
+		_ = r.file.Close()
+		r.file = nil
+	}
+	if r.path != "" {
+		_ = os.Remove(r.path)
+		r.path = ""
+	}
+	r.active = false
+	r.term = 0
+	r.leaderID = 0
+	r.lastIndex = 0
+	r.lastTerm = 0
+	r.confState = storage.ConfState{}
+	r.offset = 0
+}
+
+func (r *snapshotReceiver) close() {
+	r.mu.Lock()
+	r.resetLocked()
+	r.mu.Unlock()
 }
 
 type snapCaptureResp struct {
@@ -70,9 +109,10 @@ type ServerConfig struct {
 	ProposeTimeout     time.Duration // Max duration for proposals/linearizable reads before returning ErrTimeout (defaults to 500ms)
 	DisablePreVote     bool          // If true, disables the Raft §9.6 Pre-Vote protocol (defaults to false / enabled)
 	DisableLeaderLease bool          // If true, disables zero-RTT Leader Leases and forces batched ReadIndex
-	MaxMemoryBytes     int64         // Maximum in-memory footprint for KV store (0 = unlimited)
-	EvictionPolicy     string        // Eviction policy: "reject" (default) or "lru"
-	OnFatalError       func(error)   // Optional hook invoked asynchronously when a fatal storage persistence error halts the node
+	MaxMemoryBytes         int64        // Maximum in-memory footprint for KV store (0 = unlimited)
+	EvictionPolicy         string       // Eviction policy: "reject" (default) or "lru"
+	WatcherHistoryCapacity int          // Event replay ring buffer capacity (0 defaults to 65,536)
+	OnFatalError           func(error)  // Optional hook invoked asynchronously when a fatal storage persistence error halts the node
 }
 
 // RaftServer coordinates the Ready persistence/apply loop around the pure Raft FSM,
@@ -101,6 +141,7 @@ type RaftServer struct {
 	lastApplied       atomic.Uint64
 	snapshotting      atomic.Bool
 	compactMu         sync.Mutex
+	snapRecv          snapshotReceiver
 
 	// Leader Lease state (lock-free fast path for linearizable reads)
 	leaseUntilNano atomic.Int64
@@ -138,6 +179,9 @@ func NewRaftServer(cfg ServerConfig) (*RaftServer, error) {
 	}
 	if cfg.MaxMemoryBytes > 0 || cfg.EvictionPolicy != "" {
 		kv.SetMemoryLimit(cfg.MaxMemoryBytes, state.EvictionPolicy(cfg.EvictionPolicy))
+	}
+	if cfg.WatcherHistoryCapacity > 0 {
+		kv.SetWatcherHub(state.NewWatcherHub(cfg.WatcherHistoryCapacity))
 	}
 
 	// Restore snapshot if available in storage
@@ -348,8 +392,8 @@ func (s *RaftServer) extendLeaseUntil(newUntil int64, commitIdx uint64) {
 	s.leaseCommitIdx.Store(commitIdx)
 }
 
-// captureSnapshotOnApplyWorker captures (lastApplied, ConfState, kv.Snapshot()) atomically
-// on the applyWorker goroutine between apply batches, eliminating snapshot-index skew.
+// captureSnapshotOnApplyWorker captures (lastApplied, ConfState, immutable SnapshotState)
+// under a brief writeMu lock on applyWorker; binary encoding runs off applyWorker in persistSnapshot.
 func (s *RaftServer) captureSnapshotOnApplyWorker() (snapCapture, error) {
 	snapIndex := s.lastApplied.Load()
 	if snapIndex <= s.lastSnapshotIndex.Load() {
@@ -358,15 +402,11 @@ func (s *RaftServer) captureSnapshotOnApplyWorker() (snapCapture, error) {
 	confState := s.node.ConfState()
 	confState.Peers = s.directory.PeersCopy()
 	confState.ClientPeers = s.directory.ClientPeersCopy()
-	data, err := s.kv.Snapshot()
-	if err != nil {
-		slog.Error("failed to serialize KV snapshot", slog.Any("error", err))
-		return snapCapture{}, err
-	}
+	snapState := s.kv.CaptureSnapshotState()
 	return snapCapture{
 		index:     snapIndex,
 		confState: confState,
-		data:      data,
+		snapState: snapState,
 	}, nil
 }
 
@@ -663,18 +703,21 @@ func (s *RaftServer) persistSnapshot(cap snapCapture) error {
 		return err
 	}
 
+	// Encode SnapshotState off the applyWorker hot path.
+	data := state.EncodeSnapshot(cap.snapState)
+
 	meta := storage.SnapshotMeta{
 		LastIncludedIndex: cap.index,
 		LastIncludedTerm:  snapTerm,
 		ConfState:         cap.confState,
 	}
 
-	if err := s.storage.SaveSnapshot(meta, cap.data); err != nil {
+	if err := s.storage.SaveSnapshot(meta, data); err != nil {
 		slog.Error("failed to save snapshot in storage", slog.Any("error", err))
 		return err
 	}
 
-	s.node.CompactLog(meta, cap.data)
+	s.node.CompactLog(meta, data)
 	s.lastSnapshotIndex.Store(cap.index)
 
 	slog.Info("log compacted and snapshot saved",
@@ -797,8 +840,83 @@ func (s *RaftServer) AppendEntries(args *transport.AppendEntriesArgs, reply *tra
 	}
 }
 
-// InstallSnapshot handles an incoming InstallSnapshot RPC from network transport (Raft §7).
+// InstallSnapshot handles an incoming InstallSnapshot RPC (single-shot or 1 MB chunked stream)
+// from network transport (Raft §7). Chunked transfers stream directly to a temporary staging file
+// on disk before being passed to the Raft state machine on Done=true.
 func (s *RaftServer) InstallSnapshot(args *transport.InstallSnapshotArgs, reply *transport.InstallSnapshotReply) error {
+	snapData := args.Data
+	snapConf := args.ConfState
+
+	if args.Chunked {
+		curTerm := s.Term()
+		if args.Term < curTerm {
+			reply.Term = curTerm
+			return nil
+		}
+
+		s.snapRecv.mu.Lock()
+		if args.Offset == 0 {
+			s.snapRecv.resetLocked()
+			f, err := os.CreateTemp("", "kairo-snap-recv-*")
+			if err != nil {
+				s.snapRecv.mu.Unlock()
+				return fmt.Errorf("failed to create snapshot staging file: %w", err)
+			}
+			s.snapRecv.active = true
+			s.snapRecv.term = args.Term
+			s.snapRecv.leaderID = args.LeaderId
+			s.snapRecv.lastIndex = args.LastIncludedIndex
+			s.snapRecv.lastTerm = args.LastIncludedTerm
+			s.snapRecv.confState = args.ConfState
+			s.snapRecv.offset = 0
+			s.snapRecv.file = f
+			s.snapRecv.path = f.Name()
+		} else {
+			if !s.snapRecv.active ||
+				s.snapRecv.term != args.Term ||
+				s.snapRecv.leaderID != args.LeaderId ||
+				s.snapRecv.lastIndex != args.LastIncludedIndex ||
+				s.snapRecv.offset != args.Offset {
+				expected := s.snapRecv.offset
+				s.snapRecv.mu.Unlock()
+				return fmt.Errorf("out-of-order snapshot chunk: got offset %d, expected %d", args.Offset, expected)
+			}
+			if len(args.ConfState.Voters) > 0 || len(args.ConfState.Learners) > 0 || len(args.ConfState.Peers) > 0 {
+				s.snapRecv.confState = args.ConfState
+			}
+		}
+
+		if len(args.Data) > 0 {
+			if _, err := s.snapRecv.file.Write(args.Data); err != nil {
+				s.snapRecv.resetLocked()
+				s.snapRecv.mu.Unlock()
+				return fmt.Errorf("failed to stage snapshot chunk: %w", err)
+			}
+			s.snapRecv.offset += uint64(len(args.Data))
+		}
+
+		if !args.Done {
+			s.snapRecv.mu.Unlock()
+			reply.Term = s.Term()
+			return nil
+		}
+
+		// Final chunk received: read staged snapshot payload and clean up temp file.
+		if _, err := s.snapRecv.file.Seek(0, io.SeekStart); err != nil {
+			s.snapRecv.resetLocked()
+			s.snapRecv.mu.Unlock()
+			return fmt.Errorf("failed to seek snapshot staging file: %w", err)
+		}
+		assembled, err := io.ReadAll(s.snapRecv.file)
+		snapConf = s.snapRecv.confState
+		s.snapRecv.resetLocked()
+		s.snapRecv.mu.Unlock()
+		if err != nil {
+			return fmt.Errorf("failed to read staged snapshot: %w", err)
+		}
+		snapData = assembled
+	}
+
 	reqID, ch := s.rpcs.registerSnap()
 
 	msg := Message{
@@ -811,9 +929,9 @@ func (s *RaftServer) InstallSnapshot(args *transport.InstallSnapshotArgs, reply 
 			Metadata: storage.SnapshotMeta{
 				LastIncludedIndex: args.LastIncludedIndex,
 				LastIncludedTerm:  args.LastIncludedTerm,
-				ConfState:         args.ConfState,
+				ConfState:         snapConf,
 			},
-			Data: args.Data,
+			Data: snapData,
 		},
 	}
 
@@ -822,7 +940,7 @@ func (s *RaftServer) InstallSnapshot(args *transport.InstallSnapshotArgs, reply 
 		return err
 	}
 
-	timer := time.NewTimer(2 * time.Second)
+	timer := time.NewTimer(30 * time.Second)
 	defer timer.Stop()
 
 	select {
@@ -832,6 +950,7 @@ func (s *RaftServer) InstallSnapshot(args *transport.InstallSnapshotArgs, reply 
 			slog.Int("node_id", s.id),
 			slog.Int("leader_id", args.LeaderId),
 			slog.Uint64("snapshot_index", args.LastIncludedIndex),
+			slog.Int("bytes", len(snapData)),
 		)
 		return nil
 	case <-timer.C:
@@ -1203,10 +1322,12 @@ func (s *RaftServer) LatencyMetrics() (avgCommit, maxCommit time.Duration, total
 	return avgCommit, maxCommit, totalCommits, avgApply, maxApply, totalApplies
 }
 
-// Stop gracefully shuts down the server, node loop, and transports.
+// Stop gracefully shuts down the server, node loop, staging files, watcher hub, and transports.
 func (s *RaftServer) Stop() {
 	s.closeStopCh()
 	s.node.Stop()
 	_ = s.transport.Close()
 	s.wg.Wait()
+	s.snapRecv.close()
+	s.kv.Close()
 }

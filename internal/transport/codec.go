@@ -269,7 +269,7 @@ func encodeInstallSnapshotArgs(a *InstallSnapshotArgs) []byte {
 	if len(a.ConfState.Voters) > 0 || len(a.ConfState.Learners) > 0 || len(a.ConfState.Peers) > 0 || len(a.ConfState.ClientPeers) > 0 {
 		csBytes, _ = json.Marshal(a.ConfState)
 	}
-	buf := make([]byte, 36+len(a.Data)+4+len(csBytes))
+	buf := make([]byte, 36+len(a.Data)+4+len(csBytes)+9)
 	binary.LittleEndian.PutUint64(buf[0:8], a.Term)
 	binary.LittleEndian.PutUint64(buf[8:16], uint64(int64(a.LeaderId)))
 	binary.LittleEndian.PutUint64(buf[16:24], a.LastIncludedIndex)
@@ -278,9 +278,21 @@ func encodeInstallSnapshotArgs(a *InstallSnapshotArgs) []byte {
 	copy(buf[36:36+len(a.Data)], a.Data)
 	pos := 36 + len(a.Data)
 	binary.LittleEndian.PutUint32(buf[pos:pos+4], uint32(len(csBytes)))
+	pos += 4
 	if len(csBytes) > 0 {
-		copy(buf[pos+4:], csBytes)
+		copy(buf[pos:pos+len(csBytes)], csBytes)
+		pos += len(csBytes)
 	}
+	binary.LittleEndian.PutUint64(buf[pos:pos+8], a.Offset)
+	pos += 8
+	var flags byte
+	if a.Done {
+		flags |= 1 << 0
+	}
+	if a.Chunked {
+		flags |= 1 << 1
+	}
+	buf[pos] = flags
 	return buf
 }
 
@@ -313,7 +325,14 @@ func decodeInstallSnapshotArgs(b []byte, a *InstallSnapshotArgs) error {
 			if err := json.Unmarshal(b[pos:pos+csLen], &a.ConfState); err != nil {
 				return errors.New("invalid InstallSnapshotArgs confState")
 			}
+			pos += csLen
 		}
+	}
+	if pos+9 <= len(b) {
+		a.Offset = binary.LittleEndian.Uint64(b[pos : pos+8])
+		flags := b[pos+8]
+		a.Done = flags&(1<<0) != 0
+		a.Chunked = flags&(1<<1) != 0
 	}
 	return nil
 }

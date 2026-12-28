@@ -44,7 +44,10 @@ type InstallSnapshotArgs struct {
 	LastIncludedIndex uint64            // snapshot replaces all entries up through and including this index
 	LastIncludedTerm  uint64            // term of LastIncludedIndex
 	ConfState         storage.ConfState // active cluster membership and peer addresses at snapshot index
-	Data              []byte            // raw snapshot data
+	Data              []byte            // raw snapshot data (full payload or chunk slice)
+	Offset            uint64            // byte offset where this chunk belongs in the snapshot stream
+	Done              bool              // true if this is the final chunk
+	Chunked           bool              // true when sent as a multi-chunk stream
 }
 
 // InstallSnapshotReply is the response to an InstallSnapshot RPC.

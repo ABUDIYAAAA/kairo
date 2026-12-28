@@ -546,25 +546,54 @@ func (d *ClusterDirectory) sendRPC(m Message, addr string) {
 		if len(cs.ClientPeers) == 0 {
 			cs.ClientPeers = d.ClientPeersCopy()
 		}
-		args := transport.InstallSnapshotArgs{
-			Term:              m.Term,
-			LeaderId:          m.From,
-			LastIncludedIndex: m.Snapshot.Metadata.LastIncludedIndex,
-			LastIncludedTerm:  m.Snapshot.Metadata.LastIncludedTerm,
-			ConfState:         cs,
-			Data:              m.Snapshot.Data,
-		}
+
+		const snapshotChunkSize = 1 << 20 // 1 MB per InstallSnapshot chunk
+		total := len(m.Snapshot.Data)
 		var reply transport.InstallSnapshotReply
-		if err := d.transport.InstallSnapshot(addr, &args, &reply); err == nil {
+		for offset := 0; ; offset += snapshotChunkSize {
+			end := offset + snapshotChunkSize
+			if end > total {
+				end = total
+			}
+			done := end >= total
+			args := transport.InstallSnapshotArgs{
+				Term:              m.Term,
+				LeaderId:          m.From,
+				LastIncludedIndex: m.Snapshot.Metadata.LastIncludedIndex,
+				LastIncludedTerm:  m.Snapshot.Metadata.LastIncludedTerm,
+				Data:              m.Snapshot.Data[offset:end],
+				Offset:            uint64(offset),
+				Done:              done,
+				Chunked:           true,
+			}
+			if offset == 0 || done {
+				args.ConfState = cs
+			}
+			if err := d.transport.InstallSnapshot(addr, &args, &reply); err != nil {
+				d.UpdatePeerLiveness(m.To, false)
+				return
+			}
 			d.UpdatePeerLiveness(m.To, true)
-			_ = d.node.Step(Message{
-				Type: MsgSnapResp,
-				From: m.To,
-				To:   m.From,
-				Term: reply.Term,
-			})
-		} else {
-			d.UpdatePeerLiveness(m.To, false)
+			if reply.Term > m.Term {
+				_ = d.node.Step(Message{
+					Type:   MsgSnapResp,
+					From:   m.To,
+					To:     m.From,
+					Term:   reply.Term,
+					Reject: true,
+				})
+				return
+			}
+			if done {
+				break
+			}
 		}
+
+		_ = d.node.Step(Message{
+			Type: MsgSnapResp,
+			From: m.To,
+			To:   m.From,
+			Term: reply.Term,
+		})
 	}
 }

@@ -242,6 +242,7 @@ func TestWatcherHubSlowConsumerEviction(t *testing.T) {
 		Key:         "slow/key",
 		ModRevision: uint64(DefaultWatcherChanCap + 1),
 	})
+	hub.Flush()
 
 	// Watcher should have been evicted and closed
 	if err := w.Err(); !errors.Is(err, ErrSlowWatcher) {

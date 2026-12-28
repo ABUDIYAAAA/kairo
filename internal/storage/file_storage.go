@@ -15,12 +15,138 @@ const (
 	stateFileName        = "state.bin"
 	snapshotMetaFileName = "snapshot.meta"
 	snapshotDataFileName = "snapshot.dat"
+	defaultEntryCacheCap = 8192
 )
+
+type entryMeta struct {
+	index  uint64
+	term   uint64
+	segID  uint64
+	offset int64
+	recLen uint32
+}
+
+type cachedEntryNode struct {
+	entry LogEntry
+	prev  *cachedEntryNode
+	next  *cachedEntryNode
+}
+
+// entryLRUCache bounds in-memory WAL LogEntry payloads to cap entries.
+type entryLRUCache struct {
+	mu    sync.Mutex
+	cap   int
+	items map[uint64]*cachedEntryNode
+	head  *cachedEntryNode // oldest
+	tail  *cachedEntryNode // newest
+}
+
+func newEntryLRUCache(capacity int) *entryLRUCache {
+	if capacity <= 0 {
+		capacity = defaultEntryCacheCap
+	}
+	return &entryLRUCache{
+		cap:   capacity,
+		items: make(map[uint64]*cachedEntryNode, min(capacity, 1024)),
+	}
+}
+
+func (c *entryLRUCache) get(index uint64) (LogEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	node, ok := c.items[index]
+	if !ok {
+		return LogEntry{}, false
+	}
+	c.moveToTailLocked(node)
+	return node.entry, true
+}
+
+func (c *entryLRUCache) put(entry LogEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if node, ok := c.items[entry.Index]; ok {
+		node.entry = entry
+		c.moveToTailLocked(node)
+		return
+	}
+	node := &cachedEntryNode{entry: entry}
+	c.items[entry.Index] = node
+	c.appendTailLocked(node)
+	for len(c.items) > c.cap && c.head != nil {
+		oldest := c.head
+		c.removeLocked(oldest)
+		delete(c.items, oldest.entry.Index)
+	}
+}
+
+func (c *entryLRUCache) deleteFrom(fromIndex uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for idx, node := range c.items {
+		if idx >= fromIndex {
+			c.removeLocked(node)
+			delete(c.items, idx)
+		}
+	}
+}
+
+func (c *entryLRUCache) deleteUpTo(maxIndex uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for idx, node := range c.items {
+		if idx <= maxIndex {
+			c.removeLocked(node)
+			delete(c.items, idx)
+		}
+	}
+}
+
+func (c *entryLRUCache) len() int {
+	c.mu.Lock()
+	n := len(c.items)
+	c.mu.Unlock()
+	return n
+}
+
+func (c *entryLRUCache) moveToTailLocked(node *cachedEntryNode) {
+	if node == c.tail {
+		return
+	}
+	c.removeLocked(node)
+	c.appendTailLocked(node)
+}
+
+func (c *entryLRUCache) appendTailLocked(node *cachedEntryNode) {
+	node.prev = c.tail
+	node.next = nil
+	if c.tail != nil {
+		c.tail.next = node
+	} else {
+		c.head = node
+	}
+	c.tail = node
+}
+
+func (c *entryLRUCache) removeLocked(node *cachedEntryNode) {
+	if node.prev != nil {
+		node.prev.next = node.next
+	} else {
+		c.head = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else {
+		c.tail = node.prev
+	}
+	node.prev = nil
+	node.next = nil
+}
 
 // FileStorage is a disk-backed, crash-recoverable, synchronous segmented WAL implementation of Storage.
 // All writes to the log, snapshot, and state files are flushed to physical disk via fsync
-// before returning, ensuring strict adherence to Raft persistence invariants while batching
-// into a single Write + Sync syscall per Append call and performing O(1) segment-unlink compaction.
+// before returning. Only compact entry metadata (index, term, segment offset) and a bounded
+// LRU cache of recent LogEntry payloads are kept in RAM; cold entries are read via pread.
 type FileStorage struct {
 	mu sync.RWMutex
 
@@ -28,14 +154,15 @@ type FileStorage struct {
 	maxSegmentBytes int64
 
 	segments  []*walSegment
+	segByID   map[uint64]*walSegment
 	activeSeg *walSegment
 
-	// entries stores in-memory cached entries for O(1) reads.
-	// entries[0] is the sentinel / snapshot baseline entry (Index: baseIndex, Term: baseTerm).
-	entries []LogEntry
+	// meta stores compact per-entry metadata (no payload bytes).
+	// meta[0] is the sentinel / snapshot baseline entry (index: baseIndex, term: baseTerm).
+	meta []entryMeta
 
-	// locs tracks the segment ID and byte offset where each entry begins.
-	locs []entryLocation
+	// Bounded LRU cache of hot LogEntry payloads to avoid holding the entire uncompacted WAL in RAM.
+	cache *entryLRUCache
 
 	// Reusable scratch buffer for single-Write batched WAL encoding (zero allocs per Append).
 	writeBuf []byte
@@ -49,10 +176,19 @@ type FileStorage struct {
 
 // OpenFileStorage creates or opens a segmented WAL FileStorage in the specified directory.
 func OpenFileStorage(dir string) (*FileStorage, error) {
-	return openFileStorageWithSegmentSize(dir, defaultSegmentBytes)
+	return openFileStorageWithOptions(dir, defaultSegmentBytes, defaultEntryCacheCap)
 }
 
 func openFileStorageWithSegmentSize(dir string, maxSegmentBytes int64) (*FileStorage, error) {
+	return openFileStorageWithOptions(dir, maxSegmentBytes, defaultEntryCacheCap)
+}
+
+// OpenFileStorageWithOptions opens a segmented WAL FileStorage with custom segment size and entry cache capacity.
+func OpenFileStorageWithOptions(dir string, maxSegmentBytes int64, entryCacheCap int) (*FileStorage, error) {
+	return openFileStorageWithOptions(dir, maxSegmentBytes, entryCacheCap)
+}
+
+func openFileStorageWithOptions(dir string, maxSegmentBytes int64, entryCacheCap int) (*FileStorage, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create storage directory %s: %w", dir, err)
 	}
@@ -63,8 +199,9 @@ func openFileStorageWithSegmentSize(dir string, maxSegmentBytes int64) (*FileSto
 	fs := &FileStorage{
 		dir:             dir,
 		maxSegmentBytes: maxSegmentBytes,
-		entries:         []LogEntry{{Index: 0, Term: 0, Data: nil}},
-		locs:            []entryLocation{{segID: 0, offset: 0}},
+		segByID:         make(map[uint64]*walSegment),
+		meta:            []entryMeta{{index: 0, term: 0}},
+		cache:           newEntryLRUCache(entryCacheCap),
 		writeBuf:        make([]byte, 0, 64*1024),
 		state:           HardState{CurrentTerm: 0, VotedFor: NoVote},
 	}
@@ -91,11 +228,16 @@ func openFileStorageWithSegmentSize(dir string, maxSegmentBytes int64) (*FileSto
 func (fs *FileStorage) closeSegmentsLocked() {
 	for _, seg := range fs.segments {
 		if seg.file != nil {
-			_ = seg.file.Close()
-			seg.file = nil
+			if seg == fs.activeSeg {
+				_ = seg.sealAndClose()
+			} else {
+				_ = seg.file.Close()
+				seg.file = nil
+			}
 		}
 	}
 	fs.segments = nil
+	clear(fs.segByID)
 	fs.activeSeg = nil
 }
 
@@ -142,10 +284,9 @@ func (fs *FileStorage) recoverSnapshotMeta() error {
 	}
 
 	fs.snapshotMeta = &meta
-	fs.entries[0] = LogEntry{
-		Index: meta.LastIncludedIndex,
-		Term:  meta.LastIncludedTerm,
-		Data:  nil,
+	fs.meta[0] = entryMeta{
+		index: meta.LastIncludedIndex,
+		term:  meta.LastIncludedTerm,
 	}
 	return nil
 }
@@ -162,11 +303,12 @@ func (fs *FileStorage) recoverSegments() error {
 			return err
 		}
 		fs.segments = []*walSegment{seg}
+		fs.segByID[seg.id] = seg
 		fs.activeSeg = seg
 		return nil
 	}
 
-	baseIndex := fs.entries[0].Index
+	baseIndex := fs.meta[0].index
 	lenBuf := make([]byte, 4)
 
 	for segIdx, id := range ids {
@@ -230,18 +372,26 @@ func (fs *FileStorage) recoverSegments() error {
 			seg.lastIndex = index
 
 			if index > baseIndex {
-				expectedIndex := fs.entries[len(fs.entries)-1].Index + 1
+				expectedIndex := fs.meta[len(fs.meta)-1].index + 1
 				if index != expectedIndex {
 					torn = true
 					break
 				}
+				recLen := 4 + payloadLen
+				fs.meta = append(fs.meta, entryMeta{
+					index:  index,
+					term:   term,
+					segID:  id,
+					offset: validOffset,
+					recLen: recLen,
+				})
 				var data []byte
 				if dataLen > 0 {
 					data = make([]byte, dataLen)
 					copy(data, payload[25:25+dataLen])
 				}
-				fs.locs = append(fs.locs, entryLocation{segID: id, offset: validOffset})
-				fs.entries = append(fs.entries, LogEntry{
+				// Bounded LRU cache automatically retains only the hottest tail entries.
+				fs.cache.put(LogEntry{
 					Index: index,
 					Term:  term,
 					Type:  entryType,
@@ -263,6 +413,7 @@ func (fs *FileStorage) recoverSegments() error {
 			}
 			seg.size = validOffset
 			fs.segments = append(fs.segments, seg)
+			fs.segByID[seg.id] = seg
 			fs.activeSeg = seg
 			return nil
 		}
@@ -280,15 +431,8 @@ func (fs *FileStorage) recoverSegments() error {
 			seg.size = validOffset
 		}
 		fs.segments = append(fs.segments, seg)
+		fs.segByID[seg.id] = seg
 		fs.activeSeg = seg
-	}
-
-	// Keep only active segment's file handle open for writes; closed segments are read-only (already in memory)
-	for i := 0; i < len(fs.segments)-1; i++ {
-		if fs.segments[i].file != nil {
-			_ = fs.segments[i].file.Close()
-			fs.segments[i].file = nil
-		}
 	}
 
 	return nil
@@ -296,7 +440,7 @@ func (fs *FileStorage) recoverSegments() error {
 
 func (fs *FileStorage) rotateSegmentLocked() error {
 	if fs.activeSeg != nil {
-		if err := fs.activeSeg.sealAndClose(); err != nil {
+		if err := fs.activeSeg.seal(); err != nil {
 			return err
 		}
 	}
@@ -310,6 +454,7 @@ func (fs *FileStorage) rotateSegmentLocked() error {
 		return err
 	}
 	fs.segments = append(fs.segments, seg)
+	fs.segByID[seg.id] = seg
 	fs.activeSeg = seg
 	return nil
 }
@@ -323,10 +468,10 @@ func (fs *FileStorage) Append(entries ...LogEntry) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	baseIndex := fs.entries[0].Index
+	baseIndex := fs.meta[0].index
 
 	// Check if the first entry conflicts with existing entries and requires truncation
-	if entries[0].Index <= fs.entries[len(fs.entries)-1].Index {
+	if entries[0].Index <= fs.meta[len(fs.meta)-1].index {
 		if entries[0].Index <= baseIndex {
 			return fmt.Errorf("%w: cannot overwrite compacted index %d", ErrIndexOutOfBounds, entries[0].Index)
 		}
@@ -336,7 +481,7 @@ func (fs *FileStorage) Append(entries ...LogEntry) error {
 	}
 
 	// Validate contiguity and check for internal conflicts
-	expected := fs.entries[len(fs.entries)-1].Index + 1
+	expected := fs.meta[len(fs.meta)-1].index + 1
 	for _, e := range entries {
 		if e.Index != expected {
 			return fmt.Errorf("%w: expected index %d, got %d", ErrIndexGap, expected, e.Index)
@@ -354,12 +499,19 @@ func (fs *FileStorage) Append(entries ...LogEntry) error {
 	seg := fs.activeSeg
 	baseOffset := seg.size
 	fs.writeBuf = fs.writeBuf[:0]
-	pendingLocs := make([]entryLocation, len(entries))
+	pendingMeta := make([]entryMeta, len(entries))
 
 	for i, entry := range entries {
-		recOffset := baseOffset + int64(len(fs.writeBuf))
+		beforeLen := len(fs.writeBuf)
+		recOffset := baseOffset + int64(beforeLen)
 		fs.writeBuf = appendEncodedEntry(fs.writeBuf, entry)
-		pendingLocs[i] = entryLocation{segID: seg.id, offset: recOffset}
+		pendingMeta[i] = entryMeta{
+			index:  entry.Index,
+			term:   entry.Term,
+			segID:  seg.id,
+			offset: recOffset,
+			recLen: uint32(len(fs.writeBuf) - beforeLen),
+		}
 	}
 
 	if _, err := seg.file.WriteAt(fs.writeBuf, baseOffset); err != nil {
@@ -369,9 +521,11 @@ func (fs *FileStorage) Append(entries ...LogEntry) error {
 		return fmt.Errorf("failed to fsync WAL batch: %w", err)
 	}
 
-	// Only mutate in-memory log index after disk write and fsync succeed.
-	fs.locs = append(fs.locs, pendingLocs...)
-	fs.entries = append(fs.entries, entries...)
+	// Only mutate in-memory metadata index and LRU cache after disk write and fsync succeed.
+	fs.meta = append(fs.meta, pendingMeta...)
+	for _, entry := range entries {
+		fs.cache.put(entry)
+	}
 
 	seg.size = baseOffset + int64(len(fs.writeBuf))
 	if seg.size > seg.allocated {
@@ -393,29 +547,29 @@ func (fs *FileStorage) Truncate(fromIndex uint64) error {
 }
 
 func (fs *FileStorage) truncateLocked(fromIndex uint64) error {
-	baseIndex := fs.entries[0].Index
+	baseIndex := fs.meta[0].index
 	if fromIndex <= baseIndex {
 		return fmt.Errorf("%w: cannot truncate at or before baseline index %d", ErrIndexOutOfBounds, baseIndex)
 	}
 
-	lastIdx := fs.entries[len(fs.entries)-1].Index
+	lastIdx := fs.meta[len(fs.meta)-1].index
 	if fromIndex > lastIdx {
 		return nil
 	}
 
 	sliceIdx := fromIndex - baseIndex
-	loc := fs.locs[sliceIdx]
+	m := fs.meta[sliceIdx]
 
 	// Find target segment
 	targetPos := -1
 	for i, seg := range fs.segments {
-		if seg.id == loc.segID {
+		if seg.id == m.segID {
 			targetPos = i
 			break
 		}
 	}
 	if targetPos < 0 {
-		return fmt.Errorf("segment %d not found for index %d", loc.segID, fromIndex)
+		return fmt.Errorf("segment %d not found for index %d", m.segID, fromIndex)
 	}
 
 	// Remove all segments strictly after targetPos
@@ -425,11 +579,12 @@ func (fs *FileStorage) truncateLocked(fromIndex uint64) error {
 			_ = seg.file.Close()
 			seg.file = nil
 		}
+		delete(fs.segByID, seg.id)
 		_ = os.Remove(seg.path)
 	}
 	fs.segments = fs.segments[:targetPos+1]
 
-	// Ensure target segment is open for writing and truncate to loc.offset
+	// Ensure target segment is open for writing and truncate to m.offset
 	targetSeg := fs.segments[targetPos]
 	if targetSeg.file == nil {
 		f, err := os.OpenFile(targetSeg.path, os.O_RDWR, 0644)
@@ -438,16 +593,16 @@ func (fs *FileStorage) truncateLocked(fromIndex uint64) error {
 		}
 		targetSeg.file = f
 	}
-	if err := targetSeg.truncateTo(loc.offset, fs.maxSegmentBytes); err != nil {
-		return fmt.Errorf("failed to truncate segment at offset %d: %w", loc.offset, err)
+	if err := targetSeg.truncateTo(m.offset, fs.maxSegmentBytes); err != nil {
+		return fmt.Errorf("failed to truncate segment at offset %d: %w", m.offset, err)
 	}
 
 	fs.activeSeg = targetSeg
-	fs.entries = fs.entries[:sliceIdx]
-	fs.locs = fs.locs[:sliceIdx]
+	fs.meta = fs.meta[:sliceIdx]
+	fs.cache.deleteFrom(fromIndex)
 
-	if len(fs.entries) > 1 {
-		targetSeg.lastIndex = fs.entries[len(fs.entries)-1].Index
+	if len(fs.meta) > 1 {
+		targetSeg.lastIndex = fs.meta[len(fs.meta)-1].index
 		if targetSeg.lastIndex < targetSeg.firstIndex {
 			targetSeg.firstIndex = 0
 			targetSeg.lastIndex = 0
@@ -460,16 +615,35 @@ func (fs *FileStorage) truncateLocked(fromIndex uint64) error {
 	return nil
 }
 
-// GetEntry retrieves the log entry at the given 1-based index.
+func (fs *FileStorage) readEntryLocked(m entryMeta) (LogEntry, error) {
+	if entry, ok := fs.cache.get(m.index); ok {
+		return entry, nil
+	}
+	seg, ok := fs.segByID[m.segID]
+	if !ok {
+		return LogEntry{}, fmt.Errorf("%w: segment %d missing for index %d", ErrEntryNotFound, m.segID, m.index)
+	}
+	entry, err := seg.readEntryAt(m.offset, m.recLen)
+	if err != nil {
+		return LogEntry{}, err
+	}
+	fs.cache.put(entry)
+	return entry, nil
+}
+
+// GetEntry retrieves the log entry at the given 1-based index (from LRU cache or pread from WAL).
 func (fs *FileStorage) GetEntry(index uint64) (*LogEntry, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
-	baseIndex := fs.entries[0].Index
-	if index <= baseIndex || index >= baseIndex+uint64(len(fs.entries)) {
+	baseIndex := fs.meta[0].index
+	if index <= baseIndex || index >= baseIndex+uint64(len(fs.meta)) {
 		return nil, ErrEntryNotFound
 	}
-	entry := fs.entries[index-baseIndex]
+	entry, err := fs.readEntryLocked(fs.meta[index-baseIndex])
+	if err != nil {
+		return nil, err
+	}
 	return &entry, nil
 }
 
@@ -478,15 +652,21 @@ func (fs *FileStorage) GetEntries(fromIndex, toIndex uint64) ([]LogEntry, error)
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
-	baseIndex := fs.entries[0].Index
-	if fromIndex <= baseIndex || fromIndex > toIndex || toIndex > baseIndex+uint64(len(fs.entries)) {
+	baseIndex := fs.meta[0].index
+	if fromIndex <= baseIndex || fromIndex > toIndex || toIndex > baseIndex+uint64(len(fs.meta)) {
 		return nil, ErrIndexOutOfBounds
 	}
 
 	start := fromIndex - baseIndex
 	end := toIndex - baseIndex
 	res := make([]LogEntry, end-start)
-	copy(res, fs.entries[start:end])
+	for i := start; i < end; i++ {
+		entry, err := fs.readEntryLocked(fs.meta[i])
+		if err != nil {
+			return nil, err
+		}
+		res[i-start] = entry
+	}
 	return res, nil
 }
 
@@ -495,8 +675,8 @@ func (fs *FileStorage) LastLog() (uint64, uint64, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
-	last := fs.entries[len(fs.entries)-1]
-	return last.Index, last.Term, nil
+	last := fs.meta[len(fs.meta)-1]
+	return last.index, last.term, nil
 }
 
 // Term returns the term of the entry at index.
@@ -504,25 +684,30 @@ func (fs *FileStorage) Term(index uint64) (uint64, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
-	baseIndex := fs.entries[0].Index
-	if index < baseIndex || index >= baseIndex+uint64(len(fs.entries)) {
+	baseIndex := fs.meta[0].index
+	if index < baseIndex || index >= baseIndex+uint64(len(fs.meta)) {
 		return 0, ErrEntryNotFound
 	}
-	return fs.entries[index-baseIndex].Term, nil
+	return fs.meta[index-baseIndex].term, nil
 }
 
 // FirstIndex returns the first valid index available in the active log.
 func (fs *FileStorage) FirstIndex() uint64 {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	return fs.entries[0].Index + 1
+	return fs.meta[0].index + 1
 }
 
 // LastIndex returns the last valid index in the log.
 func (fs *FileStorage) LastIndex() uint64 {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	return fs.entries[len(fs.entries)-1].Index
+	return fs.meta[len(fs.meta)-1].index
+}
+
+// CachedEntryCount returns the current number of WAL entries held in the bounded LRU cache.
+func (fs *FileStorage) CachedEntryCount() int {
+	return fs.cache.len()
 }
 
 // SaveState persists currentTerm and votedFor to stable storage synchronously.
@@ -687,48 +872,42 @@ func (fs *FileStorage) Compact(compactIndex uint64) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	baseIndex := fs.entries[0].Index
+	baseIndex := fs.meta[0].index
 	if compactIndex <= baseIndex {
 		return nil
 	}
-	lastIdx := fs.entries[len(fs.entries)-1].Index
+	lastIdx := fs.meta[len(fs.meta)-1].index
 	if compactIndex > lastIdx {
 		return fmt.Errorf("%w: compact index %d exceeds last log index %d", ErrIndexOutOfBounds, compactIndex, lastIdx)
 	}
 
-	compactTerm := fs.entries[compactIndex-baseIndex].Term
+	compactTerm := fs.meta[compactIndex-baseIndex].term
 	return fs.compactLocked(compactIndex, compactTerm)
 }
 
-// compactLocked trims in-memory entries and unlinks fully-compacted WAL segments in O(1)
+// compactLocked trims in-memory metadata and unlinks fully-compacted WAL segments in O(1)
 // without rewriting the active segment.
 func (fs *FileStorage) compactLocked(compactIndex, compactTerm uint64) error {
-	baseIndex := fs.entries[0].Index
+	baseIndex := fs.meta[0].index
 	if compactIndex <= baseIndex {
 		return nil
 	}
 
-	lastIdx := fs.entries[len(fs.entries)-1].Index
-	var retained []LogEntry
-	var retainedLocs []entryLocation
+	lastIdx := fs.meta[len(fs.meta)-1].index
+	var retained []entryMeta
 	if compactIndex < lastIdx {
 		start := compactIndex - baseIndex + 1
-		retained = make([]LogEntry, len(fs.entries[start:]))
-		copy(retained, fs.entries[start:])
-		retainedLocs = make([]entryLocation, len(fs.locs[start:]))
-		copy(retainedLocs, fs.locs[start:])
+		retained = make([]entryMeta, len(fs.meta[start:]))
+		copy(retained, fs.meta[start:])
 	}
 
-	// Update in-memory entries: entries[0] becomes the new baseline sentinel
-	newEntries := make([]LogEntry, 1+len(retained))
-	newEntries[0] = LogEntry{Index: compactIndex, Term: compactTerm}
-	copy(newEntries[1:], retained)
+	// Update in-memory metadata: meta[0] becomes the new baseline sentinel
+	newMeta := make([]entryMeta, 1+len(retained))
+	newMeta[0] = entryMeta{index: compactIndex, term: compactTerm}
+	copy(newMeta[1:], retained)
 
-	newLocs := make([]entryLocation, 1+len(retainedLocs))
-	copy(newLocs[1:], retainedLocs)
-
-	fs.entries = newEntries
-	fs.locs = newLocs
+	fs.meta = newMeta
+	fs.cache.deleteUpTo(compactIndex)
 
 	// Unlink all closed segments whose lastIndex <= compactIndex
 	unlinked := false
@@ -739,6 +918,7 @@ func (fs *FileStorage) compactLocked(compactIndex, compactTerm uint64) error {
 				_ = seg.file.Close()
 				seg.file = nil
 			}
+			delete(fs.segByID, seg.id)
 			if err := os.Remove(seg.path); err == nil {
 				unlinked = true
 			}
@@ -755,6 +935,11 @@ func (fs *FileStorage) compactLocked(compactIndex, compactTerm uint64) error {
 		if err := fs.rotateSegmentLocked(); err != nil {
 			return err
 		}
+		if oldSeg.file != nil {
+			_ = oldSeg.file.Close()
+			oldSeg.file = nil
+		}
+		delete(fs.segByID, oldSeg.id)
 		if err := os.Remove(oldSeg.path); err == nil {
 			unlinked = true
 		}
@@ -777,13 +962,26 @@ func (fs *FileStorage) compactLocked(compactIndex, compactTerm uint64) error {
 	return nil
 }
 
-// Close flushes, trims unused pre-allocated tail, and closes the active WAL segment handle.
+// Close flushes, trims unused pre-allocated tail, and closes all open WAL segment handles.
 func (fs *FileStorage) Close() error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	if fs.activeSeg != nil {
-		return fs.activeSeg.sealAndClose()
+	var firstErr error
+	for _, seg := range fs.segments {
+		if seg.file == nil {
+			continue
+		}
+		if seg == fs.activeSeg {
+			if err := seg.sealAndClose(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			if err := seg.file.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			seg.file = nil
+		}
 	}
-	return nil
+	return firstErr
 }

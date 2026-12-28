@@ -182,6 +182,10 @@ type KVStore struct {
 	lruHead *lruNode // oldest modified
 	lruTail *lruNode // newest modified
 
+	// Compressed radix tree key index for O(len(prefix) + K) ScanPrefix
+	indexMu  sync.RWMutex
+	keyIndex *radixTree[struct{}]
+
 	// Real-time key/prefix subscription dispatcher
 	hubMu sync.RWMutex
 	hub   *WatcherHub
@@ -206,13 +210,21 @@ func NewKVStore() *KVStore {
 	s := &KVStore{
 		clientSessions: make(map[string]*sessionEntry),
 		lruMap:         make(map[string]*lruNode),
-		hub:            NewWatcherHub(1000),
+		keyIndex:       newRadixTree[struct{}](),
+		hub:            NewWatcherHub(DefaultWatcherHistoryCapacity),
 		evictionPolicy: EvictionPolicyReject,
 	}
 	for i := range s.shards {
 		s.shards[i].data = make(map[string]Item)
 	}
 	return s
+}
+
+// Close shuts down background resources owned by the KVStore (such as the async WatcherHub dispatcher).
+func (s *KVStore) Close() {
+	if hub := s.getHub(); hub != nil {
+		hub.Close()
+	}
 }
 
 // SetMemoryLimit configures the maximum memory allowance in bytes and the eviction policy.
@@ -236,11 +248,15 @@ func (s *KVStore) MemoryStats() (usedBytes int64, maxBytes int64, policy Evictio
 	return s.usedMemoryBytes.Load(), s.maxMemoryBytes.Load(), pol
 }
 
-// SetWatcherHub configures a custom WatcherHub.
+// SetWatcherHub configures a custom WatcherHub, closing any previously attached hub.
 func (s *KVStore) SetWatcherHub(hub *WatcherHub) {
 	s.hubMu.Lock()
+	old := s.hub
 	s.hub = hub
 	s.hubMu.Unlock()
+	if old != nil && old != hub {
+		old.Close()
+	}
 	if hub != nil {
 		if rev := s.revision.Load(); rev > 0 {
 			hub.SetCurrentRevision(rev)
@@ -275,19 +291,21 @@ func (s *KVStore) Get(key string) (Item, error) {
 	return item, nil
 }
 
-// ScanPrefix returns all items whose key starts with the specified prefix.
+// ScanPrefix returns all items whose key starts with the specified prefix
+// in O(len(prefix) + K) time using the compressed radix tree index.
 func (s *KVStore) ScanPrefix(prefix string) map[string]Item {
 	results := make(map[string]Item)
-	for i := range s.shards {
-		sh := &s.shards[i]
+	s.indexMu.RLock()
+	s.keyIndex.WalkPrefix(prefix, func(k string, _ struct{}) bool {
+		sh := &s.shards[shardIndex(k)]
 		sh.mu.RLock()
-		for k, item := range sh.data {
-			if strings.HasPrefix(k, prefix) {
-				results[k] = item
-			}
+		if item, ok := sh.data[k]; ok {
+			results[k] = item
 		}
 		sh.mu.RUnlock()
-	}
+		return true
+	})
+	s.indexMu.RUnlock()
 	return results
 }
 
@@ -435,6 +453,10 @@ func (s *KVStore) putLocked(key, value string) (Item, error) {
 				delete(vShard.data, victimKey)
 				vShard.mu.Unlock()
 
+				s.indexMu.Lock()
+				s.keyIndex.Delete(victimKey)
+				s.indexMu.Unlock()
+
 				s.usedMemoryBytes.Add(-itemSize(victimKey, evicted.Value))
 
 				if hub != nil {
@@ -469,6 +491,12 @@ func (s *KVStore) putLocked(key, value string) (Item, error) {
 	sh.mu.Lock()
 	sh.data[key] = item
 	sh.mu.Unlock()
+
+	if !exists {
+		s.indexMu.Lock()
+		s.keyIndex.Insert(key, struct{}{})
+		s.indexMu.Unlock()
+	}
 
 	// Only maintain LRU list nodes if memory limit / LRU eviction could be used, or always in O(1)
 	s.lruTouchLocked(key)
@@ -558,6 +586,10 @@ func (s *KVStore) deleteLocked(key string) (Item, error) {
 	delete(sh.data, key)
 	sh.mu.Unlock()
 
+	s.indexMu.Lock()
+	s.keyIndex.Delete(key)
+	s.indexMu.Unlock()
+
 	s.lruDeleteLocked(key)
 
 	newRev := s.revision.Add(1)
@@ -643,9 +675,9 @@ func (s *KVStore) ApplyWithMeta(cmdBytes []byte) (Item, string, uint64, error) {
 	}
 }
 
-// Snapshot serializes the complete state for Raft snapshotting / log compaction in v2 binary format,
-// preserving exact LRU eviction order (oldest to newest) and client session order.
-func (s *KVStore) Snapshot() ([]byte, error) {
+// CaptureSnapshotState captures an immutable point-in-time SnapshotState under a brief writeMu lock
+// (copying Go string headers without serializing bytes) so EncodeSnapshot can run off the apply path.
+func (s *KVStore) CaptureSnapshotState() *SnapshotState {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -668,17 +700,21 @@ func (s *KVStore) Snapshot() ([]byte, error) {
 		})
 	}
 
-	snap := SnapshotState{
+	return &SnapshotState{
 		Entries:      entries,
 		Revision:     s.revision.Load(),
 		SessionOrder: sessions,
 	}
+}
 
-	return EncodeSnapshot(&snap), nil
+// Snapshot serializes the complete state for Raft snapshotting / log compaction in v2 binary format,
+// preserving exact LRU eviction order (oldest to newest) and client session order.
+func (s *KVStore) Snapshot() ([]byte, error) {
+	return EncodeSnapshot(s.CaptureSnapshotState()), nil
 }
 
 // Restore restores the state machine from a v2 binary snapshot payload,
-// reconstructing the exact LRU and client session doubly-linked list order.
+// reconstructing the exact LRU, radix key index, and client session doubly-linked list order.
 func (s *KVStore) Restore(data []byte) error {
 	snap, err := DecodeSnapshot(data)
 	if err != nil {
@@ -695,19 +731,26 @@ func (s *KVStore) Restore(data []byte) error {
 		sh.mu.Unlock()
 	}
 
+	s.indexMu.Lock()
+	s.keyIndex.Clear()
+	s.indexMu.Unlock()
+
 	s.lruMap = make(map[string]*lruNode, len(snap.Entries))
 	s.lruHead = nil
 	s.lruTail = nil
 
 	var used int64
+	s.indexMu.Lock()
 	for _, entry := range snap.Entries {
 		sh := &s.shards[shardIndex(entry.Key)]
 		sh.mu.Lock()
 		sh.data[entry.Key] = entry.Item
 		sh.mu.Unlock()
+		s.keyIndex.Insert(entry.Key, struct{}{})
 		s.lruTouchLocked(entry.Key)
 		used += itemSize(entry.Key, entry.Item.Value)
 	}
+	s.indexMu.Unlock()
 	s.usedMemoryBytes.Store(used)
 	s.revision.Store(snap.Revision)
 

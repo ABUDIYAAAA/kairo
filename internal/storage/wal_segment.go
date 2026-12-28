@@ -159,6 +159,62 @@ func (s *walSegment) truncateTo(offset int64, preallocBytes int64) error {
 	return s.file.Sync()
 }
 
+// seal trims unused pre-allocated tail and fsyncs the segment while keeping
+// the file descriptor open for concurrent ReadAt (pread) of cold WAL entries.
+func (s *walSegment) seal() error {
+	if s.file == nil {
+		return nil
+	}
+	if s.allocated > s.size {
+		if err := s.file.Truncate(s.size); err != nil {
+			return err
+		}
+		s.allocated = s.size
+	}
+	return s.file.Sync()
+}
+
+// readEntryAt reads and verifies a single WAL record at offset using pread (ReadAt).
+func (s *walSegment) readEntryAt(offset int64, recLen uint32) (LogEntry, error) {
+	if s.file == nil {
+		return LogEntry{}, fmt.Errorf("wal segment %d is closed", s.id)
+	}
+	if recLen < 4+walHeaderOverhead {
+		return LogEntry{}, fmt.Errorf("invalid WAL record length %d", recLen)
+	}
+	buf := make([]byte, recLen)
+	if _, err := s.file.ReadAt(buf, offset); err != nil {
+		return LogEntry{}, fmt.Errorf("failed to pread WAL record at offset %d: %w", offset, err)
+	}
+	payloadLen := binary.LittleEndian.Uint32(buf[0:4])
+	if 4+payloadLen != recLen || payloadLen < walHeaderOverhead {
+		return LogEntry{}, fmt.Errorf("WAL record length mismatch at offset %d", offset)
+	}
+	payload := buf[4:]
+	storedCRC := binary.LittleEndian.Uint32(payload[0:4])
+	if crc32.Checksum(payload[4:], crc32cTable) != storedCRC {
+		return LogEntry{}, fmt.Errorf("corrupt WAL record checksum at offset %d", offset)
+	}
+	index := binary.LittleEndian.Uint64(payload[4:12])
+	term := binary.LittleEndian.Uint64(payload[12:20])
+	entryType := EntryType(payload[20])
+	dataLen := binary.LittleEndian.Uint32(payload[21:25])
+	if uint32(len(payload[25:])) != dataLen {
+		return LogEntry{}, fmt.Errorf("WAL record data length mismatch at offset %d", offset)
+	}
+	var data []byte
+	if dataLen > 0 {
+		data = make([]byte, dataLen)
+		copy(data, payload[25:25+dataLen])
+	}
+	return LogEntry{
+		Index: index,
+		Term:  term,
+		Type:  entryType,
+		Data:  data,
+	}, nil
+}
+
 func (s *walSegment) sealAndClose() error {
 	if s.file == nil {
 		return nil

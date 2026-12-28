@@ -12,11 +12,12 @@ import (
 )
 
 const (
-	tcpBufferSize      = 256 * 1024
-	writeChanCap       = 1024
-	defaultMaxConns    = 4096
-	maxInflightPerConn = 1024
-	handshakeTimeout   = 5 * time.Second
+	tcpBufferSize       = 256 * 1024
+	writeChanCap        = 1024
+	defaultMaxConns     = 4096
+	maxInflightPerConn  = 1024
+	handshakeTimeout    = 5 * time.Second
+	snapshotRPCTimeout  = 30 * time.Second
 )
 
 // Options configures authentication, mTLS, and DoS limits for Raft peer transport.
@@ -537,9 +538,14 @@ func (c *Client) AppendEntries(addr string, args *AppendEntriesArgs, reply *Appe
 	return decodeAppendEntriesReply(resp, reply)
 }
 
-// InstallSnapshot sends an InstallSnapshot RPC to the peer at addr.
+// InstallSnapshot sends an InstallSnapshot RPC (chunk or full snapshot) to the peer at addr
+// using a dedicated 30s per-chunk timeout rather than the short heartbeat timeout.
 func (c *Client) InstallSnapshot(addr string, args *InstallSnapshotArgs, reply *InstallSnapshotReply) error {
-	resp, err := c.call(addr, false, msgInstallSnapshot, encodeInstallSnapshotArgs(args))
+	to := c.timeout
+	if to < snapshotRPCTimeout {
+		to = snapshotRPCTimeout
+	}
+	resp, err := c.callWithTimeout(addr, false, msgInstallSnapshot, encodeInstallSnapshotArgs(args), to)
 	if err != nil {
 		return err
 	}
@@ -615,12 +621,16 @@ func (c *Client) removeClient(addr string, isForward bool, failed *peerConn) {
 }
 
 func (c *Client) call(addr string, isForward bool, msgType byte, payload []byte) ([]byte, error) {
+	return c.callWithTimeout(addr, isForward, msgType, payload, c.timeout)
+}
+
+func (c *Client) callWithTimeout(addr string, isForward bool, msgType byte, payload []byte, timeout time.Duration) ([]byte, error) {
 	pc, err := c.getOrCreateClient(addr, isForward)
 	if err != nil {
 		return nil, err
 	}
 
-	resp, isAppErr, err := pc.call(msgType, payload, c.timeout)
+	resp, isAppErr, err := pc.call(msgType, payload, timeout)
 	if err != nil {
 		if !isAppErr {
 			c.removeClient(addr, isForward, pc)

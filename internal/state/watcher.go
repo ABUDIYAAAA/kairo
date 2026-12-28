@@ -25,6 +25,12 @@ var (
 
 	// DefaultMaxWatchers is the default maximum number of concurrent active watchers allowed.
 	DefaultMaxWatchers = 10000
+
+	// DefaultWatcherHistoryCapacity is the default replay ring buffer size (65,536 events).
+	DefaultWatcherHistoryCapacity = 65536
+
+	// DefaultWatcherQueueCap is the bounded async dispatch channel size between applyWorker and WatcherHub.
+	DefaultWatcherQueueCap = 65536
 )
 
 // WatchEventType defines the type of a key-value mutation event.
@@ -73,16 +79,22 @@ func (w *Watcher) Close() {
 	}
 }
 
-// WatcherHub coordinates key subscriptions, prefix routing, and historical event replay.
+type watchDispatchItem struct {
+	ev      WatchEvent
+	barrier chan struct{}
+}
+
+// WatcherHub coordinates key subscriptions, radix-trie prefix routing, async fanout,
+// and configurable historical event replay without blocking the Raft apply hot path.
 type WatcherHub struct {
 	mu sync.RWMutex
 
 	nextID uint64
 
 	// Watcher registries
-	allWatchers    map[uint64]*Watcher
-	exactWatchers  map[string]map[uint64]*Watcher
-	prefixWatchers map[string]map[uint64]*Watcher
+	allWatchers   map[uint64]*Watcher
+	exactWatchers map[string]map[uint64]*Watcher
+	prefixTrie    *radixTree[map[uint64]*Watcher]
 
 	// Capacity limits
 	maxWatchers int
@@ -95,21 +107,63 @@ type WatcherHub struct {
 	maxRev      uint64
 	currentRev  uint64
 
+	// Async dispatch pipeline
+	publishCh    chan watchDispatchItem
+	doneCh       chan struct{}
+	dispatchDone chan struct{}
+	closeOnce    sync.Once
+
 	closed bool
 }
 
-// NewWatcherHub initializes a new WatcherHub with a configurable event history capacity.
+// NewWatcherHub initializes a new WatcherHub with a configurable event history capacity
+// and starts its dedicated async event dispatcher goroutine.
 func NewWatcherHub(capacity int) *WatcherHub {
 	if capacity <= 0 {
-		capacity = 1000
+		capacity = DefaultWatcherHistoryCapacity
 	}
-	return &WatcherHub{
-		allWatchers:    make(map[uint64]*Watcher),
-		exactWatchers:  make(map[string]map[uint64]*Watcher),
-		prefixWatchers: make(map[string]map[uint64]*Watcher),
-		maxWatchers:    DefaultMaxWatchers,
-		capacity:       capacity,
-		history:        make([]WatchEvent, capacity),
+	h := &WatcherHub{
+		allWatchers:   make(map[uint64]*Watcher),
+		exactWatchers: make(map[string]map[uint64]*Watcher),
+		prefixTrie:    newRadixTree[map[uint64]*Watcher](),
+		maxWatchers:   DefaultMaxWatchers,
+		capacity:      capacity,
+		history:       make([]WatchEvent, capacity),
+		publishCh:     make(chan watchDispatchItem, DefaultWatcherQueueCap),
+		doneCh:        make(chan struct{}),
+		dispatchDone:  make(chan struct{}),
+	}
+	go h.dispatchLoop()
+	return h
+}
+
+func (h *WatcherHub) dispatchLoop() {
+	defer close(h.dispatchDone)
+	for {
+		select {
+		case <-h.doneCh:
+			return
+		case item := <-h.publishCh:
+			if item.barrier != nil {
+				close(item.barrier)
+				continue
+			}
+			h.applyPublishedEvent(item.ev)
+		}
+	}
+}
+
+// Flush blocks until all previously published events have been recorded in history and dispatched.
+func (h *WatcherHub) Flush() {
+	barrier := make(chan struct{})
+	select {
+	case h.publishCh <- watchDispatchItem{barrier: barrier}:
+	case <-h.doneCh:
+		return
+	}
+	select {
+	case <-barrier:
+	case <-h.doneCh:
 	}
 }
 
@@ -134,6 +188,7 @@ func (h *WatcherHub) SetCurrentRevision(rev uint64) {
 
 // Reset clears history and closes all active watchers with ErrCompacted (called on InstallSnapshot).
 func (h *WatcherHub) Reset(currentRev uint64) {
+	h.Flush()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -157,7 +212,7 @@ func (h *WatcherHub) Reset(currentRev uint64) {
 
 	h.allWatchers = make(map[uint64]*Watcher)
 	h.exactWatchers = make(map[string]map[uint64]*Watcher)
-	h.prefixWatchers = make(map[string]map[uint64]*Watcher)
+	h.prefixTrie.Clear()
 
 	// Reset ring buffer
 	h.historyHead = 0
@@ -170,6 +225,7 @@ func (h *WatcherHub) Reset(currentRev uint64) {
 // Watch registers a new watcher for an exact key or string prefix.
 // If sinceRev > 0, historical events with ModRevision > sinceRev are returned first for replay.
 func (h *WatcherHub) Watch(key string, prefix bool, sinceRev uint64) (*Watcher, []WatchEvent, error) {
+	h.Flush()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -240,10 +296,12 @@ func (h *WatcherHub) Watch(key string, prefix bool, sinceRev uint64) (*Watcher, 
 
 	h.allWatchers[w.ID] = w
 	if prefix {
-		if _, ok := h.prefixWatchers[key]; !ok {
-			h.prefixWatchers[key] = make(map[uint64]*Watcher)
+		group, ok := h.prefixTrie.Get(key)
+		if !ok {
+			group = make(map[uint64]*Watcher)
+			h.prefixTrie.Insert(key, group)
 		}
-		h.prefixWatchers[key][w.ID] = w
+		group[w.ID] = w
 	} else {
 		if _, ok := h.exactWatchers[key]; !ok {
 			h.exactWatchers[key] = make(map[uint64]*Watcher)
@@ -269,10 +327,10 @@ func (h *WatcherHub) unwatchLocked(id uint64) {
 	delete(h.allWatchers, id)
 
 	if w.Prefix {
-		if group, exists := h.prefixWatchers[w.Key]; exists {
+		if group, exists := h.prefixTrie.Get(w.Key); exists {
 			delete(group, id)
 			if len(group) == 0 {
-				delete(h.prefixWatchers, w.Key)
+				h.prefixTrie.Delete(w.Key)
 			}
 		}
 	} else {
@@ -285,9 +343,16 @@ func (h *WatcherHub) unwatchLocked(id uint64) {
 	}
 }
 
-// Publish records a mutation event in the historical buffer and fans it out
-// to all matching exact and prefix watchers.
+// Publish enqueues a mutation event for asynchronous recording and radix-trie fanout,
+// keeping the Raft apply hot path completely decoupled from watcher locks and fanout.
 func (h *WatcherHub) Publish(ev WatchEvent) {
+	select {
+	case h.publishCh <- watchDispatchItem{ev: ev}:
+	case <-h.doneCh:
+	}
+}
+
+func (h *WatcherHub) applyPublishedEvent(ev WatchEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -324,15 +389,14 @@ func (h *WatcherHub) Publish(ev WatchEvent) {
 		}
 	}
 
-	// Prefix watchers (strings.HasPrefix)
-	if len(h.prefixWatchers) > 0 {
-		for prefixKey, group := range h.prefixWatchers {
-			if strings.HasPrefix(ev.Key, prefixKey) {
-				for _, w := range group {
-					targets = append(targets, w)
-				}
+	// Prefix watchers via compressed radix trie: O(len(ev.Key)) regardless of watcher count.
+	if h.prefixTrie.Len() > 0 {
+		h.prefixTrie.WalkMatchingPrefixes(ev.Key, func(_ string, group map[uint64]*Watcher) bool {
+			for _, w := range group {
+				targets = append(targets, w)
 			}
-		}
+			return true
+		})
 	}
 
 	// 3. Non-blocking fanout to watcher event channels with slow-consumer eviction
@@ -366,8 +430,13 @@ func (h *WatcherHub) Publish(ev WatchEvent) {
 	}
 }
 
-// Close closes all active watchers and shuts down the hub.
+// Close stops the async dispatcher goroutine, closes all active watchers, and shuts down the hub.
 func (h *WatcherHub) Close() {
+	h.closeOnce.Do(func() {
+		close(h.doneCh)
+	})
+	<-h.dispatchDone
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -383,5 +452,5 @@ func (h *WatcherHub) Close() {
 	}
 	h.allWatchers = nil
 	h.exactWatchers = nil
-	h.prefixWatchers = nil
+	h.prefixTrie.Clear()
 }
